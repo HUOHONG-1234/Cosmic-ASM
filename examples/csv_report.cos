@@ -3,15 +3,12 @@
 #% Run from this directory so the relative path matches `open_file`:
 #%
 #%     cd examples
-#%     python -m cosmic_interpreter.cli csv_report.cos
-#%
-#% When the package is not installed, point PYTHONPATH at the repository root
-#% (PowerShell: $env:PYTHONPATH=".." / cmd: set PYTHONPATH=..).
+#%     cosmic run csv_report.cos
 #%
 #% Compiled build (same working directory, same output):
 #%
 #%     cd examples
-#%     python -m cosmic_interpreter.compiler csv_report.cos -o csv_report.exe
+#%     cosmic build csv_report.cos -o csv_report.exe --x64
 #%     .\csv_report.exe
 #%
 #% HOP `open_file` / `write_file` use the current working directory, just like

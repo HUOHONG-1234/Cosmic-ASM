@@ -31,6 +31,8 @@ packaging/bin/
 # 由 .cos 生成的 C 源码
 examples/*.c
 build/*.c
+# v11 字节码
+*.cbc
 
 # ---- 临时测试文件 ----
 _*.cos
@@ -63,3 +65,22 @@ data/
 !examples/data/**
 config.local.php
 .env
+
+# ---- v12.1: 编译产物一律不进仓库（走 GitHub Releases，见 .github/workflows/release.yml） ----
+dist/
+artifacts/
+native/build/
+*.zip
+*.tar.gz
+*.msi
+*.pack
+*.dll
+*.dll.a
+*.a
+*.lib
+# 本地临时/分析目录（仅在本机存在，不入库）
+tmp_*/
+fuzz_report*.json
+
+# v14: 本地归档（Python 解释器 / C11 后端等，已被移除，仅本机保留）
+/archive/

@@ -1,0 +1,22 @@
+function sum_odds(limit)
+{
+    let total = 0
+    let i = 0
+    while (i < limit)
+    {
+        set i = i + 1
+        if (i % 2 == 0)
+        {
+            continue
+        }
+        if (i > limit - 1)
+        {
+            break
+        }
+        set total = total + i
+    }
+    return total
+}
+math_run sum_odds(10) = ? -int64
+if up = (ok) goto (push ({odds} = {(in = up}))
+print (<{odds}>)

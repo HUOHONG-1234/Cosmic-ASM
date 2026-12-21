@@ -1,0 +1,56 @@
+{
+  "form_version": 1,
+  "name": "hello",
+  "title": "Cosmic GUI Hello",
+  "width": 420,
+  "height": 220,
+  "controls": [
+    {
+      "id": "label_name",
+      "type": "label",
+      "text": "Your name:",
+      "x": 16,
+      "y": 20,
+      "width": 100,
+      "height": 24
+    },
+    {
+      "id": "input_name",
+      "type": "textbox",
+      "text": "Cosmic",
+      "x": 120,
+      "y": 18,
+      "width": 260,
+      "height": 26,
+      "on_change": "on_name_changed"
+    },
+    {
+      "id": "button_hello",
+      "type": "button",
+      "text": "Greet",
+      "x": 120,
+      "y": 60,
+      "width": 110,
+      "height": 30,
+      "on_click": "on_greet"
+    },
+    {
+      "id": "check_shout",
+      "type": "checkbox",
+      "text": "0",
+      "x": 250,
+      "y": 64,
+      "width": 110,
+      "height": 24
+    },
+    {
+      "id": "label_output",
+      "type": "label",
+      "text": "Hello, Cosmic!",
+      "x": 16,
+      "y": 120,
+      "width": 380,
+      "height": 60
+    }
+  ]
+}

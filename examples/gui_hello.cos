@@ -1,0 +1,38 @@
+#% v11 GUI 示例：.cgui 窗体 + 事件函数（由虚拟机 GUI 运行时显示）
+#% 运行：cosmic run examples/gui_hello.cos   （Windows 上弹出窗口，Close 结束）
+#% 控件 id 在 .cgui 里定义；按钮 / 勾选框触发 on_click，文本框编辑触发 on_change。
+#gui
+call = (GUI)
+
+function on_name_changed()
+{
+    gui_set("label_output", text_concat("Typing: ", gui_get("input_name")))
+    return 1
+}
+
+function on_greet()
+{
+    let msg = text_concat("Hello, ", gui_get("input_name"))
+    if (gui_get("check_shout") == "1")
+    {
+        set msg = upper(msg)
+    }
+    gui_set("label_output", msg)
+    return 1
+}
+
+math_run gui_load("examples/gui_hello.cgui") = ?
+if up = (ok) goto (push ({loaded} = {(in = up)}))
+math_run gui_get("input_name") = ?
+if up = (ok) goto (push ({initial} = {(in = up)}))
+print (<{"form loaded, initial name = "} (and) {initial}>)
+
+math_run gui_set("input_name", "World") = ?
+if up = (ok) goto (push ({renamed} = {(in = up)}))
+math_run gui_get("input_name") = ?
+if up = (ok) goto (push ({current} = {(in = up)}))
+print (<{"after gui_set = "} (and) {current}>)
+
+math_run gui_run() = ?
+if up = (ok) goto (push ({closed} = {(in = up)}))
+print (<{"window closed"}>)

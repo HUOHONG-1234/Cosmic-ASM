@@ -1,0 +1,34 @@
+# cosmic_vm CMake package config (shipped inside the cosmic-embed-* release bundle).
+#
+#   find_package(cosmic_vm REQUIRED)
+#   target_link_libraries(my_app PRIVATE cosmic_vm::cosmic_vm_shared)
+#
+# Replacements are done by scripts/package_release.py when the bundle is built.
+
+set(cosmic_vm_VERSION "@COSMIC_VM_VERSION@")
+get_filename_component(_cosmic_vm_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+
+set(cosmic_vm_INCLUDE_DIRS "${_cosmic_vm_root}/include")
+set(cosmic_vm_LIBRARIES "")
+
+if(EXISTS "${_cosmic_vm_root}/lib/@COSMIC_VM_STATIC@")
+  add_library(cosmic_vm::cosmic_vm STATIC IMPORTED)
+  set_target_properties(cosmic_vm::cosmic_vm PROPERTIES
+    IMPORTED_LOCATION "${_cosmic_vm_root}/lib/@COSMIC_VM_STATIC@"
+    INTERFACE_INCLUDE_DIRECTORIES "${cosmic_vm_INCLUDE_DIRS}")
+  list(APPEND cosmic_vm_LIBRARIES cosmic_vm::cosmic_vm)
+endif()
+
+if(EXISTS "${_cosmic_vm_root}/lib/@COSMIC_VM_SHARED@")
+  add_library(cosmic_vm::cosmic_vm_shared SHARED IMPORTED)
+  set_target_properties(cosmic_vm::cosmic_vm_shared PROPERTIES
+    IMPORTED_LOCATION "${_cosmic_vm_root}/lib/@COSMIC_VM_SHARED@"
+    INTERFACE_INCLUDE_DIRECTORIES "${cosmic_vm_INCLUDE_DIRS}")
+  if(NOT "@COSMIC_VM_IMPLIB@" STREQUAL "" AND EXISTS "${_cosmic_vm_root}/lib/@COSMIC_VM_IMPLIB@")
+    set_target_properties(cosmic_vm::cosmic_vm_shared PROPERTIES
+      IMPORTED_IMPLIB "${_cosmic_vm_root}/lib/@COSMIC_VM_IMPLIB@")
+  endif()
+  list(APPEND cosmic_vm_LIBRARIES cosmic_vm::cosmic_vm_shared)
+endif()
+
+unset(_cosmic_vm_root)

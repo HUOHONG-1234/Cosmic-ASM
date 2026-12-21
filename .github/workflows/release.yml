@@ -1,0 +1,95 @@
+name: Release
+
+# v12.1: compiled artefacts are published here, not stored in the repository.
+# A tag `v4.1.0` (matching `cosmic --version`) builds win-x64 + linux-x64,
+# runs the native test-suite and uploads the release archives:
+#   cosmic-<ver>-<platform>.zip|tar.gz          toolchain + docs
+#   cosmic-embed-<ver>-<platform>.zip|tar.gz    embeddable VM (header + libs + cmake config + example)
+#   SHA256SUMS.txt
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: package (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win-x64
+          - os: ubuntu-latest
+            platform: linux-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (CMake + Ninja)
+        shell: bash
+        run: cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: bash
+        run: cmake --build native/build
+
+      - name: Test
+        shell: bash
+        run: |
+          cd native/build
+          ctest --output-on-failure
+
+      - name: Check the tag matches the built version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: python scripts/check_release_version.py "${{ github.ref_name }}" --native-dir native/build
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          python scripts/package_release.py \
+            --platform ${{ matrix.platform }} \
+            --native-dir native/build \
+            --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Rebuild SHA256SUMS over all platforms
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib
+          dist = pathlib.Path("dist")
+          lines = []
+          for path in sorted(dist.iterdir()):
+              if path.name.endswith((".zip", ".tar.gz")):
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  lines.append(f"{digest}  {path.name}")
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print((dist / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

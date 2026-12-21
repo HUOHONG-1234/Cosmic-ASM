@@ -1,9 +1,13 @@
 name: CI
 
-# 最小可行 CI：
-#   1. 三平台矩阵跑测试（验证"纯 Python 可移植"）
-#   2. C 后端编译冒烟（gcc 存在才跑，探测不到就跳过，不硬失败）
-# 显式不做：自动发版、覆盖率门槛。
+# v14 (6.0.0 / Nyx) CI: pure native toolchain verification.
+#   1. Build cosmicc / cosmicvm / cosmic / cosp / cosmic_vm with CMake + Ninja
+#   2. ctest (C unit + end-to-end tests; Windows also runs installer_roundtrip)
+#   3. pytest (native golden tests only; the Python interpreter was removed in v14)
+#   4. bytecode / JIT / AOT / cosp / portable-smoke checks
+#   5. bootstrap parity: stage0 -O0 == stage1 -O0 (examples) and -O2 semantic parity
+#   6. stage0 vs stage1 optimiser byte parity (-O1 / -O2)
+# Explicitly out of scope: automatic releases, coverage gates.
 
 on:
   push:
@@ -11,78 +15,20 @@ on:
   pull_request:
   workflow_dispatch:
 
-# 同一分支/PR 的新推送取消旧的运行，避免排队堆积
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# 只读权限：CI 只需要读代码
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: test (${{ matrix.os }} / py${{ matrix.python-version }})
+  native:
+    name: native (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false # 三平台互不阻塞，一次就能看全所有平台的失败
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.13"]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: 升级 pip
-        run: python -m pip install --upgrade pip
-
-      - name: 安装依赖（如存在 requirements 文件）
-        # 统一用 bash：windows-latest 默认是 pwsh，跨平台判断写起来容易踩坑
-        shell: bash
-        run: |
-          if [ -f requirements-dev.txt ]; then
-            echo "发现 requirements-dev.txt，安装其中依赖"
-            python -m pip install -r requirements-dev.txt
-          elif [ -f requirements.txt ]; then
-            echo "发现 requirements.txt，安装其中依赖"
-            python -m pip install -r requirements.txt
-          else
-            echo "仓库根目录没有 requirements-dev.txt / requirements.txt，跳过依赖安装（项目仅依赖标准库）"
-          fi
-
-      - name: 确保 pytest 可用
-        # setup-python 提供的 CPython 不自带 pytest；仅在缺失时安装，避免覆盖
-        # requirements 里可能钉住的版本。
-        shell: bash
-        run: python -c "import pytest" 2>/dev/null || python -m pip install pytest
-
-      - name: 运行测试
-        # 已知风险：tests/test_compiler.py 里的 WSL 交叉编译集成用例只按
-        # shutil.which("wsl.exe") 判断是否跳过。windows-latest 带 wsl.exe 但默认
-        # 没有 Ubuntu-22.04 发行版，该用例在 Windows runner 上可能失败；正确的修法
-        # 是收紧测试的 skip 条件（本任务只新增 workflow，不动测试）。
-        run: python -m pytest -q
-
-      - name: 语法编译检查
-        run: python -m compileall -q cosmic_interpreter tests
-
-      - name: 空白字符检查
-        # 干净检出时工作区无改动，此处不会报错；若将来行尾被转换导致误报，
-        # 可改为：git diff --check -- . ':!examples/demo.cos'
-        run: git diff --check
-
-  gcc-smoke:
-    name: gcc-smoke (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      # 只跑 ubuntu + windows：这两个 runner 上 gcc 可用性有实际意义，
-      # macOS 上的 /usr/bin/gcc 只是 clang 的别名，冒烟价值低且易产生噪音。
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
@@ -92,47 +38,119 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: 探测 gcc
-        # 不假设 runner 一定自带 gcc（windows-latest 尤其不确定），探测结果写入
-        # steps.gcc.outputs.found，后续步骤据此决定跑还是跳过，绝不硬失败。
-        id: gcc
+      - name: Ensure pytest is available
+        shell: bash
+        run: python -c "import pytest" 2>/dev/null || python -m pip install pytest
+
+      - name: Configure (CMake + Ninja)
         shell: bash
         run: |
-          if command -v gcc >/dev/null 2>&1; then
-            echo "找到 gcc：$(command -v gcc)"
-            gcc --version | head -n 1
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "没找到 gcc，将跳过 C 后端编译冒烟"
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          fi
+          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: 提示跳过
-        if: steps.gcc.outputs.found != 'true'
-        run: echo "::notice::未探测到 gcc，跳过 C 后端编译冒烟（不属于失败）"
+      - name: Build native toolchain (cosmicc / cosmicvm / cosmic / cosp / cosmic_core)
+        shell: bash
+        run: cmake --build native/build
 
-      - name: 编译 examples/demo.cos
-        if: steps.gcc.outputs.found == 'true'
-        id: compile
+      - name: ctest (C unit + end-to-end tests; Windows also runs installer_roundtrip)
         shell: bash
         run: |
-          # 输出名按平台区分：Windows 用 .exe，类 Unix 不带后缀
-          exe="build/demo"
+          cd native/build
+          ctest --output-on-failure
+
+      - name: pytest (native golden test suite)
+        shell: bash
+        run: python -m pytest -q
+
+      - name: Bytecode smoke (compile + run examples)
+        shell: bash
+        run: |
+          mkdir -p build
+          exe="native/build/cosmic"
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="native/build/cosmic.exe"; fi
+          for name in fibonacci v9_delta v10_omega sha256 aes128 full_syntax gui_hello; do
+            file="examples/$name.cos"
+            [ -f "$file" ] || continue
+            if [ "$name" = "gui_hello" ]; then
+              # GUI example opens a window on Windows; only compile-check it in CI
+              "$exe" check "$file"
+              continue
+            fi
+            "$exe" run "$file" > /dev/null
+          done
+          "$exe" build examples/demo.cos -o demo.cbc
+          "$exe" run demo.cbc > /dev/null
+
+      - name: JIT / AOT smoke (-O0 vs -O2, JIT on vs off)
+        shell: bash
+        run: |
+          exe="native/build/cosmic"
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="native/build/cosmic.exe"; fi
+          for name in basel pi_leibniz nbody full_syntax; do
+            file="examples/$name.cos"
+            [ -f "$file" ] || continue
+            "$exe" run "$file" --no-jit -O0 > "nojit_$name.txt"
+            "$exe" run "$file" --jit -O2 > "jit_$name.txt"
+            diff -u "nojit_$name.txt" "jit_$name.txt"
+          done
           if [ "$RUNNER_OS" = "Windows" ]; then
-            exe="build/demo.exe"
+            for name in basel full_syntax demo sha256; do
+              file="examples/$name.cos"
+              [ -f "$file" ] || continue
+              "$exe" build --x64 "$file" -o "aot_$name.exe"
+              "./aot_$name.exe" > "aot_$name.txt"
+              "$exe" run "$file" --no-jit > "vm_$name.txt"
+              diff -u "vm_$name.txt" "aot_$name.txt"
+            done
+            python scripts/bench_startup.py --repeat 3 --budget-ms 5
           fi
-          python -m cosmic_interpreter.compiler examples/demo.cos -o "$exe"
-          echo "产物：$exe"
-          echo "exe=$exe" >> "$GITHUB_OUTPUT"
 
-      - name: 运行产物并断言输出非空
-        if: steps.gcc.outputs.found == 'true'
+      - name: cosp smoke (scaffold)
         shell: bash
         run: |
-          exe="${{ steps.compile.outputs.exe }}"
-          output="$("$exe")"
-          printf '程序输出：\n%s\n' "$output"
-          if [ -z "$output" ]; then
-            echo "::error::编译出的可执行文件没有任何输出"
-            exit 1
+          root="$(pwd)"
+          cosp="$root/native/build/cosp"
+          if [ "$RUNNER_OS" = "Windows" ]; then cosp="$root/native/build/cosp.exe"; fi
+          rm -rf build/cosp-smoke && mkdir -p build/cosp-smoke
+          cd build/cosp-smoke
+          "$cosp" new demo
+          cd demo
+          "$cosp" run
+          "$cosp" build -o out.cbc
+          test -f out.cbc
+
+      - name: Portable bytecode + embed library + repo hygiene
+        shell: bash
+        run: |
+          exe="native/build/cosmic"
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="native/build/cosmic.exe"; fi
+          "$exe" build examples/demo.cos -o portable.cbc
+          python -c "d=open('portable.cbc','rb').read(); assert d[12]==0, d[12]; print('portable target ok')"
+          "$exe" build --target host examples/demo.cos -o host.cbc
+          python -c "d=open('host.cbc','rb').read(); assert d[12] in (1,2), d[12]; print('host target ok')"
+          "$exe" run portable.cbc > /dev/null
+          if [ "$RUNNER_OS" = "Windows" ]; then ls native/build/cosmic_vm.dll; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then ls native/build/libcosmic_vm.so*; fi
+          if git ls-files | grep -Eq '\.(exe|dll|cbc|zip|msi|pack)$|(^|/)dist/'; then
+            echo "compiled artefacts must not be committed (use GitHub Releases)"; exit 1
           fi
+          echo "repository is source-only"
+
+      - name: Bootstrap parity (stage0 -O0 == stage1 -O0, corpus + examples)
+        shell: bash
+        run: python scripts/parity_bootstrap.py --examples
+
+      - name: Optimised behaviour parity (-O2 semantic equals -O0)
+        shell: bash
+        run: python scripts/parity_bootstrap.py --corpus native/tests/bootstrap --opt 2 --semantic
+
+      - name: stage0 vs stage1 optimiser byte parity (-O1 / -O2)
+        shell: bash
+        run: |
+          if [ -f scripts/opt_parity_stage0.py ]; then
+            python scripts/opt_parity_stage0.py --level 1
+            python scripts/opt_parity_stage0.py --level 2
+          fi
+
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check

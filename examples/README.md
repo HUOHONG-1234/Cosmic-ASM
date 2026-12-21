@@ -1,15 +1,14 @@
 # 示例索引
 
-25 个可运行程序，每一个都经过测试。全部用解释器跑通，其中大部分也验证过编译版输出一致。
+32 个可运行程序，每一个都经过测试：用原生 `cosmic run`（默认 `-O2` + JIT）跑通，多数也验证过 AOT 编译版输出一致。
 
 ## 怎么跑
 
-```powershell
-# 解释执行
-python -m cosmic_interpreter.cli examples\demo.cos
-
-# 编译成 exe
-python -m cosmic_interpreter.compiler examples\demo.cos -o demo.exe
+```
+cosmic run examples\demo.cos                    # 默认 -O2 + 混合 JIT
+cosmic build examples\demo.cos -o demo.cbc      # portable 字节码
+cosmic build --x64 examples\demo.cos -o demo.exe   # win-x64 原生 exe
+cosmic run examples\demo.cos --no-jit          # 关闭 JIT 对拍
 ```
 
 ---
@@ -64,7 +63,7 @@ dog(main) = {stop}
 
 两个都只处理大写字母。玩的作用是练 `chr` / `ord` / `char_at` / 字符串拼接。
 
-> 古典密码不是密码学。真加密见 [sha256.cos](./sha256.cos) / [aes128.cos](./aes128.cos) 或者走 DLL。
+> 古典密码不是密码学。真加密见 [crypto_demo.cos](./crypto_demo.cos)（v13 原生密码学内置：AEAD、Ed25519、X25519、KDF）或者走 DLL；[sha256.cos](./sha256.cos) / [aes128.cos](./aes128.cos) 只是查表演示。
 
 ---
 
@@ -213,10 +212,11 @@ nuclear_reactor {main} = {chain}
 
 | 文件 | 内容 | 大小 |
 |---|---|---|
-| [`sha256.cos`](./sha256.cos) | SHA-256 完整实现 | 58 KB |
-| [`aes128.cos`](./aes128.cos) | AES-128 单块加密（FIPS-197） | 56 KB |
+| [`crypto_demo.cos`](./crypto_demo.cos) | v13 原生密码学内置演示（哈希/MAC/KDF、AEAD、X25519/Ed25519、编码、secure_zero），仅原生 VM/JIT/AOT 可运行 | 2.6 KB |
+| [`sha256.cos`](./sha256.cos) | SHA-256 完整实现（查表教学演示，非恒定时间） | 58 KB |
+| [`aes128.cos`](./aes128.cos) | AES-128 单块加密（FIPS-197，查表教学演示，非恒定时间） | 56 KB |
 
-这两个文件很大，因为 K 常量表和 S-box 都是硬编码的数组字面量。
+后两个文件很大，因为 K 常量表和 S-box 都是硬编码的数组字面量；真正可用的密码学实现在 v13 内置里（`native/crypto/`，见手册 v13 章）。
 
 ```asm
 #%math = uint32

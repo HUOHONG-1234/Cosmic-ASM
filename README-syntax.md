@@ -1,3 +1,137 @@
+# Cosmic ASM 完整手册
+
+> 唯一手册：语法参考 → 字节码规范 → 包管理器 → 报错排查 → 构建/测试/发布 → 版本与架构 → v12.2 自举。
+> 项目简介与版本速览看 [README.md](./README.md)。
+>
+> **v14（6.0.0 / Nyx）现状**：Python 参考解释器、C11 后端与 REPL/TUI 已于 v14 整体移除（仅本地归档，不入库）；当前工具链为纯原生 `cosmic` / `cosmicc` / `cosmicvm` / `cosp`。下文带「已于 v14 移除」横幅的章节只作历史参考；当前实现、优化器与 CLI 参考见文末 v14 章。
+
+## 目录
+
+- [Cosmic ASM 完整语法参考](#cosmic-asm-完整语法参考)
+  - [运行](#运行)
+  - [编译为原生程序](#编译为原生程序)
+  - [自己打包成单个 EXE](#自己打包成单个-exe)
+  - [基础（v1–v3）：变量、状态机、执行块](#基础v1v3变量状态机执行块)
+  - [v4：并发（atom）与 C DLL](#v4并发atom与-c-dll)
+  - [v5：位运算、uint32、字节数组、矩阵与数值计算](#v5位运算uint32字节数组矩阵与数值计算)
+  - [v6：内存回收、内联汇编与支持等级](#v6内存回收内联汇编与支持等级)
+  - [v7：拆分文件、命名空间、错误处理、内存策略](#v7拆分文件命名空间错误处理内存策略)
+  - [v8：动词优先语法（HOP）](#v8动词优先语法hop)
+  - [v9：文本、数组、记录成一等值](#v9文本数组记录成一等值)
+  - [v10：函数内输出、循环局部变量、文本拼接](#v10函数内输出循环局部变量文本拼接)
+  - [其余语法速查](#其余语法速查)
+  - [执行和数据规则](#执行和数据规则)
+  - [图灵完备性与资源保护](#图灵完备性与资源保护)
+  - [v11：GUI 窗体（`#gui` + `.cgui`）](#v11gui-窗体gui--cgui)
+  - [运行测试](#运行测试)
+- [CBС1 字节码规范（v1）](#cbс1-字节码规范v1)
+  - [1. 头部（64 字节）](#1-头部64-字节)
+  - [2. 常量池](#2-常量池)
+  - [3. 函数表](#3-函数表)
+  - [4. 行表](#4-行表)
+  - [5. 代码段](#5-代码段)
+  - [6. 操作码表](#6-操作码表)
+  - [7. 最小示例](#7-最小示例)
+- [cosp：Cosmic Package Manager](#cospcosmic-package-manager)
+  - [创建项目](#创建项目)
+  - [清单和依赖](#清单和依赖)
+  - [远端索引与 GitHub 来源](#远端索引与-github-来源)
+  - [其他命令](#其他命令)
+  - [泛型表达式函数](#泛型表达式函数)
+- [报错排查手册](#报错排查手册)
+  - [一、立刻能修的五个坑](#一立刻能修的五个坑)
+  - [二、声明与导入](#二声明与导入)
+  - [三、流程控制](#三流程控制)
+  - [四、数学](#四数学)
+  - [五、函数](#五函数)
+  - [六、并发（v4）](#六并发v4)
+  - [七、DLL](#七dll)
+  - [八、输出与编码](#八输出与编码)
+  - [九、编译相关](#九编译相关)
+  - [十、v4 / v5 已修复的旧问题](#十v4--v5-已修复的旧问题)
+  - [十一、快速对照](#十一快速对照)
+- [构建、测试与发布](#构建测试与发布)
+  - [仓库结构](#仓库结构)
+  - [构建原生工具链（CMake）](#构建原生工具链cmake)
+  - [测试](#测试)
+  - [发布（产物不进仓库）](#发布产物不进仓库)
+  - [CLI 一览（`cosmic`）](#cli-一览cosmic)
+  - [Quick start (English)](#quick-start-english)
+- [已知限制](#已知限制)
+  - [它适合做什么](#它适合做什么)
+  - [版本号与代号](#版本号与代号)
+- [v11 Harald](#v11-harald)
+  - [目录结构](#目录结构)
+  - [构建](#构建)
+  - [语言语义（与解释器对齐）](#语言语义与解释器对齐)
+  - [C11 后端：冻结为历史](#c11-后端冻结为历史)
+  - [包管理器 cosp（C 版）](#包管理器-cospc-版)
+  - [GUI：`.cgui` 与虚拟机 GUI 运行时](#guicgui-与虚拟机-gui-运行时)
+  - [IDE：插件与窗体设计器](#ide插件与窗体设计器)
+  - [测试与对比](#测试与对比)
+- [v11.1 — C11 后端的最后一次调优（3.1.0 / Harald）](#v111--c11-后端的最后一次调优310--harald)
+  - [优化清单（全部在生成的 C 里，语言层看不见）](#优化清单全部在生成的-c-里语言层看不见)
+  - [基准（`python scripts\bench_c11.py --repeat 3`，只算编译出来的 EXE 的运行时间）](#基准python-scriptsbench_c11py---repeat-3只算编译出来的-exe-的运行时间)
+  - [验证](#验证)
+  - [原生安装器（`native/installer/`）](#原生安装器nativeinstaller)
+  - [CosmicIDE MSI](#cosmicide-msi)
+- [v12 Tabby Cat（4.0.0）— x86-64 机器码 AOT 编译器（全语法）+ 内嵌运行时 + 亚毫秒启动](#v12-tabby-cat400-x86-64-机器码-aot-编译器全语法-内嵌运行时--亚毫秒启动)
+  - [1. x86-64 发射器（`native/arch/x64.h|.c`）](#1-x86-64-发射器nativearchx64hc)
+  - [2. AOT 编译器（`native/back/`）](#2-aot-编译器nativeback)
+  - [3. 混合循环 JIT（`native/vm/jit.c`）](#3-混合循环-jitnativevmjitc)
+  - [4. 亚毫秒启动](#4-亚毫秒启动)
+  - [5. 基准（`scripts/bench_v12.py`）](#5-基准scriptsbench_v12py)
+  - [6. 这一版顺手修掉的 bug](#6-这一版顺手修掉的-bug)
+  - [7. 版本与兼容性](#7-版本与兼容性)
+- [v12.1 — 跨平台可嵌入虚拟机 + 产物独立发行（4.1.0 / Tabby Cat）](#v121--跨平台可嵌入虚拟机--产物独立发行410--tabby-cat)
+  - [1. 跨平台字节码：`TARGET_PORTABLE`](#1-跨平台字节码target_portable)
+  - [2. 可嵌入虚拟机](#2-可嵌入虚拟机)
+  - [3. 产物独立发行（GitHub Releases）](#3-产物独立发行github-releases)
+  - [4. 顺带修掉的一个 bug](#4-顺带修掉的一个-bug)
+  - [5. 版本](#5-版本)
+- [v12.2（4.2.0）— 编译器自举](#v122420-编译器自举)
+  - [进度](#进度)
+  - [为什么先补 VM/语言能力（M0）](#为什么先补-vm语言能力m0)
+  - [自举编译器 `native/front/asm/cosmicc.cos`](#自举编译器-nativefrontasmcosmicccos)
+    - [数据模型（Cosmic ASM 里怎么摆编译器状态）](#数据模型cosmic-asm-里怎么摆编译器状态)
+    - [管线](#管线)
+    - [坑清单（都踩过）](#坑清单都踩过)
+    - [stage1 的 CLI（与 `cosmicc_main.c` 对齐）](#stage1-的-cli与-cosmicc_mainc-对齐)
+  - [差分对拍 `scripts/parity_bootstrap.py`](#差分对拍-scriptsparity_bootstrappy)
+  - [等价性结果](#等价性结果)
+  - [已知限制](#已知限制-1)
+  - [版本](#版本)
+- [v12.3（4.3.0）— 自举编译器的 C1 / C2 优化](#v123430-自举编译器的-c1--c2-优化)
+  - [层次与契约](#层次与契约)
+  - [IR：用「发射边界」而不是操作数长度表](#ir用发射边界而不是操作数长度表)
+  - [C1 passes（`-O1`）](#c1-passes-o1)
+  - [C2 passes（`-O2`）](#c2-passes-o2)
+  - [为什么不做「x + 0 → x」这类代数化简](#为什么不做x--0--x这类代数化简)
+  - [CLI 与后端打通](#cli-与后端打通)
+  - [验证与指标](#验证与指标)
+  - [已知限制](#已知限制-2)
+- [v13 Lynx（5.0.0）— 可靠密码学 + 侧信道缓解 + API 扩充](#v13-lynx500-可靠密码学--侧信道缓解--api-扩充)
+  - [范围与保证矩阵](#范围与保证矩阵)
+  - [密码学内置 API](#密码学内置-api)
+  - [通用 API 扩充（v13）](#通用-api-扩充v13)
+  - [标准测试向量](#标准测试向量)
+  - [侧信道自测与吞吐](#侧信道自测与吞吐)
+  - [验证与指标](#验证与指标-1)
+  - [已知限制](#已知限制-3)
+- [v14 Nyx（6.0.0）— 优化器 v2 + 自举提速 + 原生 CLI + 119 新 API + 严格模式 + 移除 Python 解释器](#v14-nyx600-优化器-v2--自举提速--原生-cli--119-新-api--严格模式--移除-python-解释器)
+  - [总览与移除清单](#总览与移除清单)
+  - [优化器 v2（O1 / O2）](#优化器-v2o1--o2)
+    - [O1 passes（轻量清理）](#o1-passes轻量清理)
+    - [O2 passes（预计算与折叠）](#o2-passes预计算与折叠)
+    - [`#%no-precompute` 与 `#%no-precompute-next`](#no-precompute-与-no-precompute-next)
+    - [C stage0 优化器与 stage0/stage1 一致性](#c-stage0-优化器与-stage0stage1-一致性)
+  - [自举编译器 / VM / JIT 提速](#自举编译器--vm--jit-提速)
+  - [原生 CLI 参考](#原生-cli-参考)
+  - [测试与 CI](#测试与-ci)
+  - [验证结果](#验证结果)
+  - [已知限制](#已知限制-4)
+---
+
 # Cosmic ASM 完整语法参考
 
 > 本文是逐条语法说明。快速上手看 [README.md](./README.md)。
@@ -7,24 +141,16 @@
 
 ## 运行
 
-在项目目录中运行：
+`cosmic run` 是最常用入口：`.cos` 源码会先编译成 CBC1 字节码（默认 `-O2`，带字节码缓存）再交给原生 VM（默认开启混合循环 JIT）；`.cbc` 字节码直接运行。
 
-```powershell
-python -m cosmic_interpreter.cli 路径\到\程序.cos
 ```
-
-### 编译目标
-
-默认目标为 `host`。可在源文件开头声明交叉编译目标：
-
-```cos
-#%target = riscv64-linux-gnu
-#%target = aarch64-linux-gnu
+cosmic run 路径\到\程序.cos
+cosmic run 路径\到\程序.cbc
+cosmic run examples\demo.cos
+cosmic run examples\scientific_tape.cos
+cosmic run examples\bubble_sort.cos
+cosmic run examples\pi_machin.cos
 ```
-
-RISC-V：编译器选择 `riscv64-linux-gnu-gcc`，传入 `-march=rv64gc -mabi=lp64d`。
-ARM64（v8 新增）：选择 `aarch64-linux-gnu-gcc`，传入 `-march=armv8-a`。
-两者都需要先安装对应交叉工具链；没有该工具链时会明确报错，不会回退到本机 GCC。Windows 上走 WSL 转换路径（`--gcc` 可覆盖工具链名）。当前支持集不包含裸机 MCU，也不包含 Windows on ARM。
 
 源文件可用相对路径包含其他 `.cos` 文件，路径相对于声明所在文件。支持单行写法，也兼容其后带 `#include` 标签的两行写法：
 
@@ -35,311 +161,52 @@ ARM64（v8 新增）：选择 `aarch64-linux-gnu-gcc`，传入 `-march=armv8-a`�
 
 绝对路径、循环包含及超过 16 层的包含会报错。跨文件重复声明相同的 `#%math` / `#%precision` 时仅保留首次声明；值不同时会报告冲突。
 
-运行仓库附带的示例：
+常用运行选项：`-O0/-O1/-O2/-O/--opt=N`（优化级别，默认 `-O2`；`-O0` 关闭优化）、`--no-jit`、`--jit-stats`、`--jit-threshold N`、`--no-cache`、`--boot-trace`、`--no-external-commands`、`--no-input`、`--max-loop-iterations N`、`--no-color`。`--` 之后（或文件之后）的参数作为程序参数，通过 `args_count()` / `args_at(i)` 读取；未知选项报错并以退出码 2 结束。
 
-```powershell
-python -m cosmic_interpreter.cli examples\demo.cos
+### 编译目标
+
+`cosmic build` 默认产出 portable 字节码（`TARGET_PORTABLE`，所有平台 VM 都能跑）；`--target host` 把宿主平台写进头部；源内 `#%target` 声明支持 `win-x64` / `linux-x64`（别名 `win64`、`host` 等，其它值在编译期报错）。
+
+```
+cosmic build examples\demo.cos -o demo.cbc
+cosmic build --target host examples\demo.cos -o host.cbc
+cosmic dump demo.cbc
+cosmic check examples\demo.cos
 ```
 
-新的科学计算、循环和磁带示例：
-
-```powershell
-python -m cosmic_interpreter.cli examples\scientific_tape.cos
-```
-
-四个整数的冒泡排序示例：
-
-```powershell
-python -m cosmic_interpreter.cli examples\bubble_sort.cos
-```
-
-用反正切公式计算圆周率：
-
-```powershell
-python -m cosmic_interpreter.cli examples\pi_machin.cos
-```
+调试/检查选项：`cosmic check <src> [--json]`（文本诊断带源码行 + 插入符；JSON 为 `{"diagnostics":[...]}`）、`cosmic dump <src|.cbc>`（`.cos` 输入默认 `-O0` 便于看原始字节码，可加 `-O2`）。
 
 ### 标准输入
 
-`ask` 从标准输入读取一行并赋给变量；提示文本可选。输入最多保留 4096 个编码后字节，超出部分会被截断并令状态为 `error`。EOF 将变量设为空字符串并令状态为 `error`，空行则是成功输入。
+`ask ({name})` / English verb 表单在启用输入时从标准输入读取一行；`--no-input` 时立即返回错误状态（`last` 为 error、`err_count()` 增加）。`--no-external-commands` 拒绝 `bash` 语句。
 
-```cos
-ask ({name}) (<{"Name: "}>)
-print (<{name}>)
+### 编译为原生程序
+
+`cosmic build --x64`（等价 `--native`）把字节码交给内置 x86-64 AOT 后端，生成自带运行时的 Windows x64 PE 可执行文件（仅 win-x64 宿主可运行）：
+
+```
+cosmic build --x64 examples\demo.cos -o build\demo.exe
+build\demo.exe
 ```
 
-使用 `--no-input` 可禁用标准输入读取，`ask` 会按 EOF 处理：
+也可以先产出 `.cbc` 再交给 AOT 后端，或直接给 AOT 后端喂已优化字节码：
 
-```powershell
-python -m cosmic_interpreter.cli 程序.cos --no-input
-python -m cosmic_interpreter.compiler 程序.cos --no-input
+```
+cosmic build examples\demo.cos -o build\demo.cbc
+cosmic build --x64 build\demo.cbc -o build\demo.exe
 ```
 
-### 字符串函数
+`--x64` 成功摘要与字节码摘要都走 stderr（`Generated x64 executable: ...` / `Generated bytecode: ...`）；`-q`/`--quiet` 静默成功摘要，错误始终打印。AOT 后端与 VM/JIT 共享同一份 VM 语义（详见 v12 章）。
 
-数学表达式支持以下字符串操作：
+### 自己打包成单个 EXE
 
-```cos
-math_run substr_bytes("Cosmic", 1, 3) = ?  # 字节起点与长度，越界截断
-math_run find("Cosmic ASM", "ASM") = ?     # 字节下标；未找到为 -1
-math_run trim("  Cosmic  ") = ?            # 去除首尾空格、制表符、CR/LF
-math_run upper("Cosmic") = ?               # Unicode 大小写映射
-math_run lower("COSMIC") = ?
-math_run replace("cosmic cosmic", "cosmic", "star") = ?
+仓库只提供源码，不附带预编译产物。要单个可执行文件请用 AOT 后端：
+
+```
+cosmic build --x64 程序.cos -o 程序.exe
 ```
 
-`substr_bytes` 和 `find` 使用 UTF-8 字节偏移，不是 Unicode 字符下标。截出的字节若不是完整 UTF-8 序列，解释器会以替代字符呈现；编译后的程序保留原始字节。`upper`/`lower` 对每个 Unicode 码点分别执行大小写映射，映射可能展开为多个码点；它不做 locale 敏感转换或上下文相关的希腊终 sigma 处理。编译后端根据编译时 Python 的 Unicode 数据生成映射表。`replace` 替换所有匹配项，空的源字符串会报错。
-
-数值数组还支持 `array_fill(length, value)` 创建填充值数组，以及 `array_copy(array)` 创建独立副本：
-
-```cos
-array values = array_fill(4, 3)
-array duplicate = array_copy(values)
-```
-
-`array_fill` 的长度必须是 0 到 1,000,000 之间的整数；`array_copy` 保留数组元素类型和值，不共享可变存储。
-
-UTF-8 字符串与数值字节数组可显式转换：
-
-```cos
-array encoded = bytes_from_str("宇宙")
-math_run str_from_bytes(encoded) = ?
-```
-
-`bytes_from_str` 返回 UTF-8 字节数组；`str_from_bytes` 要求每个元素是 0..255 的整数，且字节序列必须是有效 UTF-8。由于现有字符串以 NUL 结尾存储，两项转换都拒绝嵌入 NUL。
-
-Unicode 字符与码点互转：
-
-```powershell
-python -m cosmic_interpreter.cli examples\unicode_conversion.cos
-```
-
-复数、函数、数组和矩阵示例：
-
-```powershell
-python -m cosmic_interpreter.cli examples\advanced_math.cos
-python -m cosmic_interpreter.compiler examples\advanced_math.cos --simd -o build\advanced_math.exe
-```
-
-字符串长度与取字符示例（本仓库语法支持 `strlen` 和 `char_at`）：
-
-```cos
-var word = {"你好"}
-math_run strlen({word}) = ? -int32
-math_run char_at({word}, 0) = ?
-```
-
-`strlen` 按 Unicode 字符计数；`char_at` 使用从 `0` 开始的索引，因此上例长度为 `2`、第 `0` 个字符为“你”。
-
-函数、递归、数组与矩阵计算：
-
-```cos
-function factorial(n) = choose(n <= 1, 1, n * factorial(n - 1))
-math_run factorial(10) = ?
-math_run dot([1, 2, 3], [4, 5, 6]) = ?
-math_run matrix2_det([[1, 2], [3, 4]]) = ?
-math_run matrix2_mul_entry([[1, 2], [3, 4]], [[5, 6], [7, 8]], 1, 0) = ?
-```
-
-`function name(params) = expression` 定义数值表达式函数；`choose(condition, a, b)` 惰性选择分支，因此可用于递归基线。也可以写线性的多语句函数，用 `let name = expression` 声明局部数值名，并以 `return expression` 结束：
-
-```cos
-function transform(value)
-{
-    let doubled = value * 2
-    let adjusted = doubled + 3
-    return adjusted
-}
-```
-
-函数体支持按顺序的 `let`（声明局部名）、`set`（给已有局部名或参数赋值）、`return`、`if`/`else`，以及可嵌套的 `while` 循环；`while` 内可用 `break` 和 `continue`。局部名必须写在函数体最外层、任何 `if`/`while` 之前；函数体结束前没有执行到 `return` 时返回 `0`。下面的写法与上面的 `transform` 等价，并演示循环：
-
-```cos
-function gcd(a, b)
-{
-    let x = a
-    let y = b
-    let remainder = 0
-    while (y > 0)
-    {
-        set remainder = x % y
-        set x = y
-        set y = remainder
-    }
-    return x
-}
-```
-
-函数体内还可以声明**嵌套函数**，用单行形式 `function 名称(参数) = 表达式`：
-
-```cos
-function outer(seed)
-{
-    let factor = 2
-    function apply(value) = value * factor + seed
-    return apply(3) + apply(4)
-}
-```
-
-嵌套函数按值捕获外层参数和 `let` 局部名：调用时取当前值的副本，函数内无法写回外层，也不存在函数值、指针或可变引用。因此「捕获」只是把外层当前值当作隐藏实参传入。嵌套函数在函数体内声明即对整个函数体可见（声明被提升），且内部不能再声明嵌套函数。
-
-数值记录（record）与纯表达式运算符重载：
-
-```cos
-record Point { x, y }
-operator + Point = { left.x + right.x, left.y + right.y }
-
-function compute()
-{
-    let a = Point(1, 2)
-    let b = Point(3, 4)
-    let sum = a + b
-    let copy = sum
-    set copy.x = 10
-    return sum.x * 100 + copy.x
-}
-```
-
-可选功能裁剪（默认全开，只减不加）：
-
-```cos
-#%features = no-bigint, no-array, no-matrix
-```
-
-支持的标签只有 `no-bigint`、`no-array`、`no-matrix`（`no-array` 会隐含 `no-matrix`）。被禁用的语言能力在**解析期**就报错，例如 `'array_sum' is not available because feature 'no-array' is disabled`，而不是等到链接期；未知标签同样报错。声明了标签后编译命令会追加 `-ffunction-sections -fdata-sections -Wl,--gc-sections`，让链接器丢弃不可达的运行时函数；此外运行时代码本身按功能域切块：`no-bigint` 用 C 预处理排除 BigInt 与定点常量运行时，`no-array` / `no-matrix` 排除数组统计与矩阵运行时。注意：在 GNU ld 上 `--gc-sections` 已经能丢弃这些不可达函数，实测二进制体积几乎不变，收益主要体现在生成的 C 更短、编译更快，以及没有链接期裁剪的工具链上。这不是裸机级别的运行时最小化。
-
-内存模式（v7）：
-
-```cos
-#%memory = heap             # 默认：每个临时数组单独 malloc/free
-#%memory = arena            # 临时数组从 64 KiB 分块 bump 分配，块退出整块归还
-#%memory = static           # 临时数组从编译期定长池分配，零 malloc
-#%maxlen = 1024             # 数组容量上限（static 模式必填）
-#%on_oom = abort            # 容量超限的默认行为：报错退出
-#%on_oom = error            # 容量超限时置状态为 error，可由 catch / dog 处理
-```
-
-三种模式只改变**临时值**（表达式中间数组、矩阵工作区、`array_push`/`array_copy` 的副本）的存储方式；`Context` 里的变量与具名数组始终用持久 `malloc` 副本，所以模式之间语义完全一致，输出逐字节相同。`arena` / `static` 的临时池在每次整批归还时复位，因此块内分配不会跨块泄漏，但同一个块内的大量分配会一直占用到归还点（`arena` 会用新分块继续增长，`static` 到达池上限会报 `static memory pool is exhausted`）。`#%maxlen` 超限在两种后端一致：`abort` 打印 `array capacity exceeded: #%maxlen is smaller than the declared array` 并以退出码 1 结束；`error` 把语句状态置为 `(error)` 并保留原有数组内容。容量检查作用于 `array` 声明的具名数组；通过 `push` 存进变量的数组不受 `#%maxlen` 限制。
-
-限制（明确报错，不静默降级）：`#%memory = static` 必须同时声明 `#%maxlen`；`gc_pin` 需要 `#%memory = heap`（pin 的缓冲区必须活过块 arena）；`#%memory` 非 `heap` 时不能使用 atom 块（临时池是进程级、非线程安全）。
-
-按需导入：生成 C 时只输出从主程序表达式可达的用户函数（含 `#%include` 进来的库函数），未被调用的库函数不会出现在生成代码里；顶层副作用语句的顺序不受影响。
-
-内存回收控制（v6）：
-
-```cos
-#gc = semi          # 默认：作用域结束时确定释放（none 表示不释放，进程退出统一回收）
-array data = [1, 2, 3]
-gc_pin ({data})     # 固定该数组的运行时缓冲区
-The_world (stop)    # 暂停自动释放，期间只记延迟释放
-The_world (force)   # 立即释放未 pin 的缓冲
-The_world (start)   # 恢复自动释放并处理积压
-```
-
-`#gc = none` 在编译版里让释放函数变成空操作；解释器由宿主语言管理内存，因此 `#gc` 只影响编译版行为，pin/停表状态在解释器侧同样记录（`gc_pin` 要求目标是已声明的数组或 `bytes` 变量）。`#gc = mark` 已支持：这门语言没有指针和别名，标记阶段没有对象图可遍历，因此 `mark` 等价于“所有临时分配都延迟到 `The_world (force)` 或进程退出时统一清扫”，用作 refcount 模式的交叉验证。`The_world (stop)` 可嵌套，`start` 减到零才恢复；执行块结束时若停表深度与进入时不一致，会打印 warning 并恢复进入时的深度（停表不跨块泄漏）。
-
-内存报告与峰值：
-
-```bash
-python -m cosmic_interpreter.compiler program.cos --memory-report report.json
-python -m cosmic_interpreter.compiler program.cos --heap-report
-```
-
-`--memory-report` 写出编译期静态 Context 估算，除记录大小外还包含 `memory_mode`、`maxlen`、`on_oom`、`gc_mode` 与 `static_pool_bytes`。`--heap-report` 编译出的可执行文件在退出时向 stderr 打印 `memory: peak temporary bytes N`，表示自上次整批归还以来的临时分配峰值（`#gc = none` 下即整轮运行的峰值）。
-
-内联汇编（实验性，仅主机目标）：
-
-```cos
-#%asm = x86_64 (clobber: rax, memory)
-#asm
-{
-    nop
-}
-```
-
-`#%asm` 声明行必须紧接 `#asm`，架构只支持 `x86_64` / `arm64`，clobber 列表必填且必须包含 `memory`。架构与当前目标不符时解析期报错；汇编体里出现但 clobber 列表没声明的寄存器会给 warning。解释器无法执行汇编块，会明确报错。汇编内容原样透传给 C 编译器的 `__asm__ volatile`，编译器不保证寄存器分配或指令顺序，也不提供恒定时间保证。
-
-命名空间与别名（只影响函数；记录与运算符仍是全局）：
-
-```cos
-#%namespace = sort
-function quick(values) = values * 2
-#%namespace = global
-#%use = sort.quick as doubled
-
-math_run doubled(4) = ?
-math_run sort::quick(3) = ?
-```
-
-`#%namespace = 名称` 只作用于其后的函数声明，`#%namespace = global`（或 `main`）回到全局；带命名空间的函数内部名字是 `名称__函数`，必须用 `名称::函数(...)` 或 `#%use = 名称.函数 as 别名` 调用，未限定名不会自动搜索命名空间。别名在解析期展开成同名参数的转发函数，因此目标必须存在；别名与已有函数重名、目标不存在都会在解析期报错。
-
-错误处理用 `try` / `catch` / `finally`（仅限顶层语句，至少要有 `catch` 或 `finally` 之一）：
-
-```cos
-try
-{
-    ask ({line})
-}
-catch
-{
-    push ({note} = {"input unavailable"})
-}
-finally
-{
-    push ({cleanup} = {"done"})
-}
-```
-
-`catch` 处理**语言状态机层面的错误**：try 体内某条语句把 `up` 置为 `(error)` 时，try 体余下语句不再执行，转入 `catch`；`catch` 正常结束则状态恢复 `(ok)`。没有 `catch` 时错误在 `finally` 之后继续向上传播（`finally` 自己成功也不会清除该错误）。`finally` 总是执行；`finally` 自身出错时以它的错误为准。硬失败（例如除零、数值越界、递归超限）在两个后端都会直接终止，不会被 `catch` 捕获。
-
-`function` 声明只能写在顶层；块里出现的函数声明会报错，嵌套函数只允许写在函数体内。记录字段只能是数值，按值复制：`let copy = sum` 与 `set copy = sum` 都逐字段复制，改副本不影响原件。字段读写用 `name.field`。v9 起记录是一等值：可以作参数（`a : 记录名`）、作返回值（`-> 记录名`）、在函数之间传递；字段仍然是数值，`print` 也还到不了记录（`print` 是顶层语句）。构造写作 `Point(...)`，字段个数不匹配或未知字段会在解析期报错。`operator` 仅支持 `+ - * /`，两侧必须是同类型记录或记录构造表达式，右侧写出的字段个数必须与记录一致，且只能引用 `left` / `right` 的字段；重载在解析期静态展开成字段运算，没有运行时分派。声明须写在文件顶层、函数定义之前。 函数体内暂无数组/矩阵运算、`push` 等副作用语句或外部状态；局部名和参数不会写入调用者的变量上下文，函数体也不能隐式读取调用者变量，需通过参数传入。使用 `--max-loop-iterations` 时，函数体内的 `while` 与执行块循环共享同一上限和报错文案。**递归深度是解释器和编译版的已知差异，按特性处理。** 解释器的表达式求值与函数调用走显式栈，不占 Python 解释器栈，因此上限 **4096** 层；编译版每一帧都吃真实线程栈，按函数形态分别限制：多语句函数体 **1024** 层，单表达式函数、`bigint` 函数与嵌套函数 **256** 层。超过上限时两种后端都报 `function recursion depth exceeded`。也就是同一段深递归在解释器里能跑、编译版可能先撞墙，这是两端资源模型不同造成的，不是缺陷。数值数组索引从 0 开始；用 `array scores = [1, 2, 3]` 声明具名数组，它会在同一上下文的多个 `math_run` 之间保留。`array_set(scores, index, value)` 和 `array_push(scores, value)` 会原地更新具名数组；也可以将它们嵌套在 `array_sum`、`array_at`、统计函数或 `array_len` 等数组操作里。传入列表字面量时，更新结果是临时数组，也可直接保存：`push ({saved} = array_set(scores, 1, 99))`。变量可以保存字符串或数组，数组赋值（例如 `push ({copy} = {saved})`）按值复制；之后可将该变量重新赋值为另一种类型。数组可用 `array_len`、`array_at`、`array_sum`、`dot`、`mean`、`std`、`min`/`max`，v5 起还可用 `median`、`variance`、`correlation`、`percentile`、`trapz`、`simpson`。数组统计目前仅接受实数；在 complex mode 下，具名数组和变量数组可保存复数并用于 `array_len`、`array_at`、`array_sum`、`array_set`、`array_push`、`dot`。`std` 计算总体标准差（`variance` 同样是总体方差），统计函数不接受空数组。执行块通过 `father = up` 继承上下文时，具名数组和变量数组都会复制，子块中的更新不会影响父上下文。数组值不是标量，不能直接作为 `math_run` 结果打印；请用数组函数提取数值。矩阵方面，`matrix2_det` 和 `matrix2_mul_entry` 仍是 2×2 便捷函数，v5 另提供任意 NxM 的 `matrix_rows`/`matrix_cols`/`matrix_at`/`matrix_mul`/`matrix_transpose`、`matrix2_inverse`、`matrix3_inverse` 和 `solve_linear`。
-
-复数使用 `#%math = complex`，可写 `complex(real, imag)`、复数四则运算及 `sqrt`、`sin`、`cos`、`exp`、`log`、`real`、`imag`、`conj`、`cabs`。输出形式为 `实部+虚部i`。`#%math = bigint` 在解释器和 GCC 原生后端中均支持无外部依赖的任意精度整数（上限为 1,000,000 位），包括 `+`、`-`、`*`、`//`、`%`、非负整数 `**`、整数比较和递归函数；BigInt 幂的指数最大为 10,000。
-
-UTF-8 文本文件 I/O 可用 `read_text(path)` 和 `write_text(path, text)`。路径和内容可用字符串字面量或文本变量；读取上限为 16 MiB。只对可信程序开放文件写入。
-
-GCC 编译默认使用 `-O2`；`--simd` 会使用 `-O3 -ftree-vectorize` 自动向量化，不强制生成依赖特定 CPU 的指令。可选 `--fast-math` 会额外启用 `-ffast-math`，但可能改变 NaN、无穷值及 IEEE-754 边界语义，因此默认关闭。`blas_dot([..], [..])` 绑定系统 BLAS 的 `ddot`，`lapack_determinant2([[..],[..]])` 绑定系统 LAPACK 的 LU 分解；编译器按用到的函数自动链接 `-lblas` / `-llapack`，也可用 `--blas-library`、`--lapack-library` 更改库名。运行原生程序的机器需自行提供这些库。解释器用内置计算提供相同数值结果。
-
-## 编译为原生程序
-
-除了直接解释运行，也可以先把 Cosmic ASM 翻译成 C，再调用 GCC 编译：
-
-```powershell
-python -m cosmic_interpreter.compiler examples\demo.cos -o build\demo.exe
-```
-
-成功后会保留生成的 C 文件（本例为 `build\demo.c`），并生成可执行文件。没有指定 `-o` 时，会在源文件旁生成同名的 `.exe`（Windows）或原生可执行文件（其他系统），C 文件也会放在可执行文件旁。可以通过 `--c-output` 指定 C 文件路径，或用 `--gcc` 指定 GCC 程序路径：
-
-```powershell
-python -m cosmic_interpreter.compiler 程序.cos -o build\程序.exe --c-output build\程序.c --gcc gcc
-```
-
-需要预先安装 GCC，并确保 `gcc` 可以在终端中运行。此编译器将程序翻译成独立 C 源码，再由 GCC 生成原生程序；生成后的程序不需要 Python 解释器。
-
-可以用 `--max-loop-iterations N` 给编译产物加循环保护。省略该选项时，编译产物不会人为限制循环次数。
-
-编译后端目前只支持 UTF-8、GBK、ASCII 和 CP1252 编码。编译版本中的普通文本按 UTF-8 处理；Windows 上声明的编码用于变量字节存储和输出转换，其他系统目前回退为 UTF-8。科学函数和 `float64` 使用 C `double`，结果显示精度可能与解释器略有差异；纯整数表达式在 `int64` 模式下使用有溢出检查的 64 位整数，含科学函数的 `int64` 表达式需落在 double 可精确表示的整数范围内。`int32`/`int64` 结果都会检查整数范围。
-
-编译版的 `bash = 命令` 会通过系统命令处理器执行，以便支持 Shell 命令语法。**这会执行源文件指定的系统命令，只编译和运行你信任的代码。** 如需查看生成的 C 代码，可直接打开编译器留下的 `.c` 文件。
-
-默认允许解释器执行外部命令，以便支持示例中的 `bash = dir`。解释器普通命令会拆分为参数后直接启动，不通过 shell 拼接执行；在 Windows 上，`dir` 和 `Get-ChildItem` 会交给 PowerShell 执行。**只运行你信任的源文件。** 如果不希望解释器执行外部命令，可以关闭该功能：
-
-```powershell
-python -m cosmic_interpreter.cli 路径\到\程序.cos --no-external-commands
-```
-
-## 自己打包成单个 EXE
-
-仓库只提供源码，不附带预编译产物。要一个独立可执行文件就自己打：
-
-```powershell
-python -m pip install pyinstaller
-pyinstaller --onefile --name cosmic packaging\cosmic_entry.py
-```
-
-产物 `dist\cosmic.exe` 自带 Python 运行时，可直接用 `cosmic run 程序.cos` / `cosmic build 程序.cos -o app.exe` / `cosmic new 项目名`。把它所在目录加进 `PATH` 就能全局调用。
-
-原生编译那一步仍然要系统里装 GCC，并确保 `gcc` 可从命令行找到。
+该产物不依赖 Python 或外部 GCC。**执行程序里的 `bash = 命令` 会运行系统命令，只编译/运行你信任的源码。**
 
 ## 基础（v1–v3）：变量、状态机、执行块
 
@@ -699,8 +566,8 @@ generic function twice(x) = x * 2
 ### 内存报告
 
 ```bash
-python -m cosmic_interpreter.compiler program.cos --memory-report report.json
-python -m cosmic_interpreter.compiler program.cos --heap-report
+cosmic build program.cos -o program.cbc
+cosmic run program.cos   # v14 原生工具链不再提供解释器的内存/堆报告开关
 ```
 
 `--memory-report` 写静态 Context 估算（含 `memory_mode`、`maxlen`、`on_oom`、`gc_mode`、`static_pool_bytes`）；`--heap-report` 让产物退出时向 stderr 打 `memory: peak temporary bytes N`。`--max-context-bytes` 可做容量门禁，只约束主 Context 的静态记录占用。
@@ -790,8 +657,8 @@ require_ok 2
 | 文本 | `pad_left` / `pad_right(text, width, char)` | 按**码点宽度**补齐 |
 | 文本 | `line_at(text, index)` | 取第 index 行（1-based） |
 | 文本 | `to_number(text)` | 文本转数值，失败报错 |
-| 随机 | `random_secure(low, high)` | **CSPRNG** 闭区间整数：解释器 `secrets`；Windows `BCryptGenRandom`、Linux `getrandom` |
-| 随机 | `random_bytes(n)` | n 个 0..255 的 CSPRNG 字节数组 |
+| 随机 | `random_secure(low, high)` | **CSPRNG** 闭区间整数，拒绝采样去模偏：解释器 `secrets`；原生 VM/JIT/AOT/嵌入库统一走 OS CSPRNG（Windows 动态加载 `bcrypt.dll!BCryptGenRandom`，失败回退 `advapi32!SystemFunction036`；Linux `getrandom(2)` 循环 + `/dev/urandom` 回退）。**v13 起原生端不再使用 `rand()`** |
+| 随机 | `random_bytes(n)` | n 个 0..255 的 CSPRNG 字节数组（同一 OS CSPRNG；n 上限 1 MiB） |
 | 时间 | `now_ms()` | Unix 毫秒 |
 | 数组 | `sort_array` / `reverse_array` | 返回新数组，不改入参 |
 | 数组 | `array_index_of(array, value)` | 首个相等下标，找不到 -1 |
@@ -838,6 +705,9 @@ v9 起用户函数可以接收/返回文本、数组与记录，库里也补齐�
 详见 [lib/README.md](./lib/README.md) 与下面的「v9 Delta」一节。
 
 ### 解释器热路径
+
+> **已于 v14（6.0.0 / Nyx）移除**：Python 解释器热路径已随解释器整体删除，本节仅作历史参考。
+
 
 v8 给表达式求值加了「计划缓存」：花括号变换、正则与 AST 只按表达式文本做一次，取值仍每轮读当前变量。实测一个两语句 `while` 循环从 **240 µs/次降到 57.7 µs/次（4.16×）**，语义与错误文案不变。可用 `python scripts/bench_loop.py` 复现。
 
@@ -931,7 +801,7 @@ function build_list(n) -> text
 - 内置科学函数包括 `abs`、`sqrt`、三角/反三角和双曲函数、`exp`、`log`、`log10`、`log2`、`floor`、`ceil`、`pow`、`fmod`、`hypot`、`erf`、`erfc`、`gamma`、`lgamma`、`beta`、`zeta`，以及 Unicode 转换 `chr(codepoint)`、`ord(character)`。`ord` 参数须是一个 Unicode 字符（可使用字符串字面量或文本变量）；`chr` 的参数须是有效 Unicode 标量值。受当前 C 字符串表示限制，NUL 字符不支持。三角函数采用弧度。表达式由受限语法解析，不会执行任意 Python 代码。
 - `strlen({s})` 返回字符串的 Unicode 字符数；`char_at({s}, i)` 返回从零开始索引 `i` 处的一个 Unicode 字符。越界或非整数索引会报错。
 - `atan(x)` 返回反正切弧度，`atan2(y, x)` 根据两个坐标计算象限正确的角度。`rag (max : 上限) (min : 下限)` 均匀返回闭区间 `[下限, 上限]` 中的整数；上下限必须为 int32 范围内整数且下限不大于上限。它用于模拟/计算，不是密码学随机数。
-- `chr`/`ord` 提供 Unicode 码点与单字符之间的转换。v5 起语言已具备位运算、字节数组、SHA-256 与 AES-128 示例；但这些都是**正确性演示，不是常量时间或侧信道安全的密码学库**，不要用于保护真实机密。
+- `chr`/`ord` 提供 Unicode 码点与单字符之间的转换。v5 的 `examples/sha256.cos` / `examples/aes128.cos` 仍是**查表正确性演示，不是常量时间实现**；真正的密码学原语见 [v13 Lynx](#v13-lynx500-可靠密码学--侧信道缓解--api-扩充)（C99 内置、无查表 AES、OS CSPRNG、`ct_*`、X25519/Ed25519、scrypt）。即便如此，本实现未经过第三方审计，也不承诺抗物理/微架构侧信道，保护生产机密前请自行评估。
 - `int32`/`int64` 要求计算结果为整数并处于类型范围；非整数科学计算使用 `float64`。`complex` 使用 double 精度复数；`bigint` 是最多 1,000,000 位的任意精度整数，不支持任意精度十进制，解释器与 GCC 后端的整数运算边界一致。
 - `read_text(path)` 与 `write_text(path, text)` 以 UTF-8 读写文本，读取上限 16 MiB；文件 I/O 会访问源代码指定的路径，只运行可信程序。
 
@@ -944,12 +814,2842 @@ function build_list(n) -> text
 例如给解释器和编译器添加每个循环最多 100 万轮的保护：
 
 ```powershell
-python -m cosmic_interpreter.cli examples\demo.cos --max-loop-iterations 1000000
-python -m cosmic_interpreter.compiler examples\demo.cos -o build\demo.exe --max-loop-iterations 1000000
+cosmic run examples\demo.cos --max-loop-iterations 1000000
+cosmic build examples\demo.cos -o build\demo.cbc
 ```
+
+
+## v11：GUI 窗体（`#gui` + `.cgui`）
+
+`.cgui` 是 JSON 窗体描述（`form_version: 1`，字段 `name / title / width / height / controls[]`，控件含 `id / type / text / x / y / width / height / on_click / on_change`，`type` 为 `label`、`button`、`textbox`、`checkbox`）。由 CosmicIDE 窗体设计器生成或手写。
+
+```cos
+#gui
+call = (GUI)
+
+function on_greet()
+{
+    gui_set("label_output", text_concat("Hello, ", gui_get("input_name")))
+    return 1
+}
+
+math_run gui_load("examples/gui_hello.cgui") = ?
+if up = (ok) goto (push ({loaded} = {(in = up}))
+math_run gui_run() = ?
+if up = (ok) goto (push ({closed} = {(in = up}))
+```
+
+- `gui_load(path)` 读取并校验窗体；`gui_show()` 只建窗口；`gui_run()` 进入事件循环（按钮/勾选框触发 `on_click`，文本框编辑触发 `on_change`，回调是同名用户函数）；`gui_get(id)` / `gui_set(id, text)` 读写控件文本（勾选框是 `"1"` / `"0"`）；`gui_close()` 关闭窗口。
+- 这些内置函数由 v11 原生虚拟机（`native/gui`，Windows 上为 Win32 后端）实现；非 Windows 构建为 headless，调用 `gui_run` 会报错。`.cgui` 文件与设计器不受平台限制。
 
 ## 运行测试
 
-```powershell
-python -m unittest discover -s tests -v
 ```
+cmake -S native -B native\build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build native\build
+ctest --test-dir native\build --output-on-failure
+python -m pytest -q
+python scripts\parity_bootstrap.py --examples
+```
+
+`ctest` 覆盖 C 单元/端到端测试（含 `test_opt` 与 Windows 安装器 `installer_roundtrip`）；`pytest` 只跑原生 golden 测试（`tests/test_native_*`、`test_v12_2_optimizer.py`、`test_v13_crypto.py`、`test_v14_optimizer.py`、`test_v14_apis.py`、`test_v14_strict.py`、`test_v14_gaps.py`）；`parity_bootstrap.py` 验证 stage0 与自举 stage1 的逐字节一致（含 `-O0/-O1/-O2`）。完整命令与指标见「构建、测试与发布」与 v14 章。
+
+---
+
+# CBС1 字节码规范（v1）
+
+CBС1（Cosmic ByteCode 1）是 v11 Harald 的 `.cbc` 容器格式与虚拟机指令集。
+它是**混合 ISA**：
+
+* 求值用**操作数栈**（`PUSH_*` / `POP` / `DUP` / `SWAP` / 算术与比较 opcode）；
+* 函数帧用**槽位**（`LOAD_LOCAL` / `STORE_LOCAL` / `LOAD_UPVAL` / `STORE_UPVAL`）；
+* 全局变量按名字（常量池里的文本）访问（`LOAD_GLOBAL` / `STORE_GLOBAL` …）。
+
+所有多字节字段均为**小端**；`CbcHeader`、常量池、函数表、行表、代码段依次排列，最后 4 字节 CRC32 覆盖整个文件（该字段先置 0 再计算）。
+
+## 1. 头部（64 字节）
+
+| 偏移 | 大小 | 字段 | 说明 |
+|---|---|---|---|
+| 0 | 4 | `magic` | `"CBC1"` |
+| 4 | 2 | `version` | 必须为 `1` |
+| 6 | 2 | `flags` | 保留，目前 0 |
+| 8 | 4 | `caps` | 能力位，见 §1.1 |
+| 12 | 1 | `target` | `0` = portable（v12.1 起的默认值），`1` = win-x64，`2` = linux-x64 |
+| 13 | 1 | `math_mode` | 默认数学模式，见 §1.2 |
+| 14 | 1 | `precision` | 1..17，浮点格式化有效位数（默认 15） |
+| 15 | 1 | `reserved0` | 0 |
+| 16 | 4 | `entry_pc` | 入口字节偏移（目前恒为 0） |
+| 20 | 4 | `const_count` | 常量个数 |
+| 24 | 4 | `code_count` | 代码段字节数 |
+| 28 | 4 | `local_max` | 任一顿最多局部槽位数（包含参数槽） |
+| 32 | 4 | `stack_max` | 栈深提示（VM 动态扩容，不强校验） |
+| 36 | 4 | `func_count` | 函数表项数 |
+| 40 | 4 | `line_table_off` | 行表偏移 |
+| 44 | 4 | `line_count` | 行表项数 |
+| 48 | 4 | `const_off` | 常量池偏移（目前为 64） |
+| 52 | 4 | `code_off` | 代码段偏移 |
+| 56 | 4 | `func_off` | 函数表偏移 |
+| 60 | 4 | `crc32` | 全文件 CRC32（IEEE），计算时本字段视为 0 |
+
+加载器校验：magic / version / CRC32 / 目标平台（`TARGET_PORTABLE` 任何宿主都接受；`TARGET_WIN64` / `TARGET_LINUX64`
+要求与宿主一致，否则报 `this bytecode was compiled for a different platform target`）/ 各段范围不越界。
+
+> v12.1 起 `cosmic build` / `cosmicc` 默认写 `target = 0`（portable），同一份 `.cbc` 可以在 win-x64 / linux-x64
+> 的 VM 上直接跑。需要把字节码钉死在宿主平台时用 `--target host`。
+> portable 只保证**字节码与平台无关**：`cdll`/`cdll_status` 之类的运行期能力仍取决于宿主。
+
+### 1.1 能力位 `caps`
+
+| 位 | 名称 | 含义 |
+|---|---|---|
+| 0x0001 | `CAP_DLL` | `#dll` / `#extern` / `calldll` / `cdll` |
+| 0x0002 | `CAP_SUBPROCESS` | `bash` 语句（外部命令） |
+| 0x0004 | `CAP_THREADS` | `#atom` / 执行块 |
+| 0x0008 | `CAP_FILESYSTEM` | 文件读写 |
+| 0x0010 | `CAP_GUI` | `#gui` / `.cgui` 窗体运行时 |
+
+编译器总是置上 `FILESYSTEM|SUBPROCESS|THREADS`，`DLL` / `GUI` / `ATOM` 由 `#dll` / `#gui` / `#atom` 触发。
+
+### 1.2 数学模式 `math_mode`
+
+| 值 | 模式 | 语义要点 |
+|---|---|---|
+| 0 | `int32` | 结果必须是 [-2^31, 2^31-1] 内的整数，否则运行期报错 |
+| 1 | `int64` | 同上，64 位范围 |
+| 2 | `uint32` | 每个二元运算后立即 `& 0xFFFFFFFF`；`>>` 逻辑右移；位运算只在此模式与 int32/int64/bigint 下允许 |
+| 3 | `float64` | IEEE double；`math_run` 结束时按 `%.{precision}g` 往返一次（对齐解释器的文本语义） |
+| 4 | `complex` | 数学函数走 C99 复数；结果格式 `re±imi`；`math_run` 结束时同样往返 |
+| 5 | `bigint` | 只允许整数表达式；结果提升为任意精度整数 |
+
+## 2. 常量池
+
+从 `const_off` 起顺序存放 `const_count` 项；每项以一个 u8 标签开头：
+
+| 标签 | 名称 | 负载 |
+|---|---|---|
+| 0 | `CONST_I64` | i64（小端，8 字节） |
+| 1 | `CONST_F64` | IEEE double 的 8 字节位模式 |
+| 2 | `CONST_TEXT` | u32 字节长度 + UTF-8 字节（无结尾 NUL） |
+| 3 | `CONST_BIGINT` | 同 `CONST_TEXT`，内容是十进制数字串（可带 `-`） |
+
+指令里的 `u32 const` 操作数都是**常量索引**（从 0 开始）。函数名、全局变量名、编码名也都在常量池里（文本）。
+
+## 3. 函数表
+
+从 `func_off` 起每项 24 字节：
+
+| 偏移 | 大小 | 字段 |
+|---|---|---|
+| 0 | 4 | `name_const`（常量池索引，指向小写函数名） |
+| 4 | 4 | `entry`（函数体入口字节偏移） |
+| 8 | 4 | `argc`（参数个数） |
+| 12 | 4 | `locals`（局部槽总数，槽 0..argc-1 是参数） |
+| 16 | 4 | `flags`（见下） |
+| 20 | 4 | `parent_func`（嵌套函数的声明函数索引，否则 `0xFFFFFFFF`） |
+
+`flags`：
+
+| 位 | 名称 | 含义 |
+|---|---|---|
+| 1 | `FUNC_FLAG_NESTED` | 嵌套函数；可访问声明函数的槽（上值） |
+| 2 | `FUNC_FLAG_BLOCK` | `start(...)` / 匿名块对应的执行块（`OP_START_BLOCK` 的目标） |
+| 4 | `FUNC_FLAG_LOOP` | `start(loop)` 循环块：重复执行直到 `last.status == stop` 或达到迭代上限（`Loop_Deadlock`） |
+| 8 | `FUNC_FLAG_INHERIT` | 块内 `father = up`：块继承调用方上下文（克隆后写回不生效，proton 链共享父上下文） |
+
+调用约定：`OP_CALL` 弹出栈顶 `argc` 个值，依次作为槽 0..argc-1；`OP_RET` 返回栈顶值，`OP_RET_NONE` 返回空值。递归深度上限 1024（`function recursion depth exceeded`）。
+
+## 4. 行表
+
+从 `line_table_off` 起每项 8 字节：`u32 pc` + `u32 line`（源码行号，1 起）。运行时错误用「最接近且不大于出错 pc 的条目」报 `line N: message`。编译器在每条指令发射时登记，连续同一行的条目会被合并。
+
+## 5. 代码段
+
+从 `code_off` 起 `code_count` 字节。指令为「1 字节 opcode + 紧随的操作数」，操作数格式见下表。
+
+## 6. 操作码表
+
+记法：`u8`/`u32`/`i64`/`f64` 为固定宽度小端；`u32 const` 是常量池索引；`u32 slot` 是帧槽号。
+
+### 6.1 栈与加载
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 0 | `NOP` | – | 空操作 |
+| 1 | `PUSH_I64` | i64 | 压入整数 |
+| 2 | `PUSH_F64` | u32 const | 压入浮点常量 |
+| 3 | `PUSH_TEXT` | u32 const | 压入文本常量 |
+| 4 | `PUSH_BIGINT` | u32 const | 压入 BigInt（十进制文本） |
+| 5 | `PUSH_NONE` | – | 压入空值 |
+| 6 | `POP` | – | 弹出 |
+| 7 | `DUP` | – | 复制栈顶 |
+| 8 | `SWAP` | – | 交换栈顶两值 |
+| 9 | `LOAD_LOCAL` | u32 slot | 压入当前帧槽 |
+| 10 | `STORE_LOCAL` | u32 slot | 弹出入槽 |
+| 11 | `LOAD_GLOBAL` | u32 const(name) | 压入全局变量（未定义报错） |
+| 12 | `STORE_GLOBAL` | u32 const(name) | 弹出写入全局变量，并置 `last` |
+| 13 | `DELETE_GLOBAL` | u32 const(name) | 删除全局变量（kill 语义） |
+| 14 | `LOAD_UPVAL` | u32 slot | 压入父帧槽（嵌套函数） |
+| 15 | `STORE_UPVAL` | u32 slot | 弹出写入父帧槽 |
+| 16 | `LOAD_LAST` | – | 压入上一语句的结果文本 `{(in = up)}` |
+| 17 | `LOAD_TAPE` | u32 const(name) | 压入磁带当前格符号 |
+| 82 | `LOAD_GLOBAL_SOFT` | u32 const(name) | 未定义/被 kill 时压入空值（print 的软失败路径） |
+
+### 6.2 算术、位运算、比较
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 18–24 | `ADD SUB MUL DIV IDIV MOD POW` | – | 按当前数学模式求值；`/` 是真除；`//`（`IDIV`）与 `%` 为地板语义 |
+| 25 | `NEG` | – | 取负（保留 int/float/bigint/complex 类型） |
+| 26–30 | `BITAND BITOR BITXOR SHL SHR` | – | 位运算；仅 int32/int64/uint32/bigint 模式 |
+| 31 | `BITNOT` | – | 按位取反（uint32 模式立即回绕） |
+| 32–37 | `EQ NE LT LE GT GE` | – | 比较，压入 1/0 |
+| 38–39 | `AND OR` | – | 逻辑值（配合 `DUP`/`JMP_IF_*` 做短路） |
+| 40 | `NOT` | – | 逻辑非 |
+
+### 6.3 调用与跳转
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 41 | `CALL` | u32 const(name), u32 argc | 先找用户函数（非块），再找内置函数；压入返回值 |
+| 42 | `JMP` | u32 target | 无条件跳转到字节偏移 |
+| 43 | `JMP_IF_FALSE` | u32 target | 弹出栈顶，假则跳转 |
+| 44 | `JMP_IF_TRUE` | u32 target | 弹出栈顶，真则跳转 |
+| 45 | `RET` | – | 返回栈顶值 |
+| 46 | `RET_NONE` | – | 返回空值 |
+
+### 6.4 结果状态（`last`）与打印
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 47 | `SET_LAST` | – | 弹出值做模式校验（§1.2）后置 `last = ok/该值`；数组/记录/空值报 `invalid math expression: …` |
+| 48 | `SET_LAST_STATUS` | u8 status | 置 `last.status`（0 ok，1 error，2 stop） |
+| 49 | `SET_LAST_NONE` | – | `last = ok/空`（`if up` 条件不成立时使用） |
+| 50 | `PRINT` | u32 enc const（或 `0xFFFFFFFF`）, u32 nparts | 弹出 nparts 个值拼接后按编码输出一行；空值触发软失败（`err_count++`、`last.status = error`） |
+| 83 | `CONCAT` | u32 n | 弹出 n 个值按文本拼接（值规格里的 `(and)`） |
+| 84 | `MATH_MODE` | u8 mode | 切换当前数学模式 |
+| 85 | `SET_ENCODING` | u32 const(name), u32 const(enc) | 给变量登记输出编码（`-GBK` 等） |
+| 86–88 | `MATCH_STATUS` / `MATCH_LAST_VALUE` / `MATCH_GLOBAL` | 见下 | `if up` 的三种选择器，压入 1/0；`MATCH_GLOBAL` 带 (u32 name, u32 expected) |
+
+### 6.5 数据结构
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 51 | `ARRAY` | u32 n | 弹出 n 个值构造数组（元素以 double 存放） |
+| 52 | `MATRIX` | u32 rows | 弹出 rows 个数组构造矩阵 |
+| 53 | `RECORD_NEW` | u32 nfields | 弹出 n 个字段值构造记录 |
+| 54 | `FIELD_GET` | u32 idx | 弹出记录，压入字段值 |
+| 55 | `SET_FIELD` | u32 idx | 弹出新值、再弹出记录，写字段后压回新记录（写时复制） |
+
+### 6.6 执行块、并发与等待
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 56 | `START_BLOCK` | u32 funcidx | 以该块函数为入口执行（`normal` 立即跑完；`loop` 跑到 `stop`） |
+| 57 | `DOG` | u32 name const, u32 mappings const（或 `0xFFFFFFFF`）, u32 cond const | 等待指定块结束并按白名单校验状态；映射表形如 `pass:ok,error:error`；不匹配报 `Loop_Deadlock: …` |
+| 58 | `KILL` | u32 name const, u8 force | 终止块/变量 |
+| 59 | `SLEEP` | f64 秒 | 休眠 |
+| 60 | `EXIT` | u32 code | 立即结束程序并设置退出码 |
+| 61 | `BASH` | u32 const(name), u32 const(cmd) | 执行外部命令（受 `--no-external-commands` 限制） |
+| 62 | `ASK` | u32 const(name), u32 const(prompt), u8 secret | 交互输入（受 `--no-input` 限制） |
+| 63 | `JUMP` | u32 line | 跳到源码行号对应的指令位置（`jump(N)`） |
+| 64 | `REQUIRE_OK` | u32 step | 上一条 HOP 语句必须成功，否则报第 step 步失败 |
+| 65–68 | `TAPE_CREATE` / `TAPE_WRITE` / `TAPE_READ` / `TAPE_MOVE` | 名字常量；`TAPE_MOVE` 另有 u8 dir（0 左、1 右） | 双链表磁带 |
+| 69–70 | `GC_PIN` / `GC_UNPIN` | u32 const(name) | 固定/解除固定数组 |
+| 71 | `THE_WORLD` | u8 op（0 stop、1 force、2 start） | 内存回收控制 |
+| 72–73 | `LOCK_BEGIN` / `LOCK_END` | u32 const(name), u32 timeout_ms（`0xFFFFFFFF` 无超时）；`LOCK_END` 无操作数 | 块互斥 |
+| 74–77 | `PROTON` / `NUCLEAR_REACTOR` / `NEUTRON` / `NBOMB` | 链/父/子/目标常量，`NBOMB` 另有 u8 all | 声明并运行执行链与链上块 |
+| 81 | `BLOCK_END` | – | 块函数结尾 |
+
+### 6.7 DLL 桥
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 78 | `CALLDLL` | u32 const(lib) | 加载共享库，`last = 库名` |
+| 79 | `CDLL` | u8 op（0 status、1 come、2 out）, u32 const(lib), u32 const(func), u32 argc | `come` 时栈上有 argc 个已求值参数，按 `#extern` 声明的类型转换后调用 |
+| 80 | `EXTERN` | u32 const(name), u32 const(params), u32 const(ret), u32 const(export) | 登记 `#extern` 声明（params 为逗号分隔的大写类型名） |
+
+`#extern` 示例：
+
+```cos
+#dll
+call = (DLL)
+#extern gettickcount () -> DWORD as GetTickCount
+#link kernel32
+calldll = (kernel32)
+cdll = come (kernel32) (gettickcount)
+```
+
+### 6.8 异常
+
+| opcode | 助记符 | 操作数 | 行为 |
+|---|---|---|---|
+| 89 | `TRY_ENTER` | u32 catch_pc（或 `0xFFFFFFFF`）, u32 finally_pc（或 `0xFFFFFFFF`） | 压入陷阱帧（记录栈指针、帧数、上下文、pc） |
+| 90 | `TRY_LEAVE` | – | 弹出陷阱帧（正常离开 try） |
+
+运行期错误（除致命错误外）会恢复陷阱帧并跳到 `catch_pc`；没有 `catch` 但有 `finally` 时跳到 `finally_pc`；都没有则 `cosmicvm` 打印 `line N: message` 并以非零码退出。
+
+## 7. 最小示例
+
+```cos
+math_run 6 * 7 = ?
+if up = (ok) goto (push ({r} = {(in = up}))
+print (<{"r="} (and) {r}>)
+```
+
+`cosmicc` 生成的代码段（行表省略）：
+
+```
+MATH_MODE 3
+PUSH_I64 6 / PUSH_I64 7 / MUL
+SET_LAST
+MATCH_STATUS "ok" / JMP_IF_FALSE L1
+LOAD_LAST / STORE_GLOBAL "r"
+L1: SET_LAST_NONE
+PUSH_TEXT "r=" / LOAD_GLOBAL_SOFT "r" / PRINT 0xFFFFFFFF 2
+```
+
+`cosmicvm build/prog.cbc` 输出 `r=42`。
+
+---
+
+# cosp：Cosmic Package Manager
+
+> **v11 Harald**：`cosp` 已用 C 重写（`native/cosp`），下载改用系统 `curl`，并支持**多 registry 外部 JSON 索引**。
+> 命令与行为（清单、锁文件、索引格式、`file://` 需要 `COSMIC_COSP_ALLOW_LOCAL=1`）与本文档描述的 Python 版一致；新增：
+>
+> ```powershell
+> cosp registry list                        # 列出已配置的索引（默认含内置 cosmic）
+> cosp registry add mirror https://packages.example.org/index.json
+> cosp index --registry mirror             # 从指定 registry 列包
+> cosp add mathx --registry mirror         # 从指定 registry 解析包
+> cosp registry remove mirror
+> ```
+>
+> registry 配置在 `%APPDATA%\Cosmic\cosp\registries.json`（Windows）或
+> `$XDG_CONFIG_HOME/cosmic/cosp/registries.json` / `~/.config/cosmic/cosp/registries.json`（POSIX）；
+> 索引优先级：`--index` > `--registry` > `COSMIC_COSP_INDEX` > 配置里的 `cosmic` > 内置默认索引。
+> 详见 [v11-harald.md](#v11-harald)。
+
+
+`cosp` 是 Cosmic Package Manager（v14 起仅原生实现：`cosp.exe` 或 `cosmic pkg` / `cosmic new|init|add|remove|install|index|registry|test`）。
+
+## 创建项目
+
+```powershell
+cosp new hello
+cd hello
+cosp run
+cosp build
+```
+
+内置脚手架有 `app`（默认）和 `library`。也可以在已有空项目目录中运行 `cosp init`，或指定名称 `cosp init --name hello`。脚手架只写入文件，不执行模板脚本。
+
+自定义模板目录使用如下结构；`template.json` 只列出要复制的文件，文件内容中的 `${project_name}` 会替换为新项目名：
+
+```text
+my-template/
+  template.json
+  files/
+    cosp.toml
+    main.cos
+```
+
+```json
+{"files": ["cosp.toml", "main.cos"]}
+```
+
+通过 `cosp new hello --template C:\templates\my-template` 使用本地模板。模板文件路径必须相对且不能越出 `files/`。
+
+## 清单和依赖
+
+`cosp.toml` 使用 Python 3.11+ 标准库 `tomllib` 读取，支持 `[package]`（`name`、`version`、`entry`）、`[dependencies]` 和可选的 `[plugin]` 表。依赖值可以是项目清单相对的本地目录/ZIP 路径，也可以是 HTTPS ZIP URL：
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+entry = "main.cos"
+
+[dependencies]
+math_helpers = "../math_helpers"
+remote_lib = "https://packages.example/remote_lib-1.0.0.zip"
+# 索引解析出来的依赖写成表：从归档里只取 subdir 子目录，并校验版本
+mathx = { url = "https://github.com/HUOHONG-1234/Cosmic-ASM/archive/refs/heads/main.zip", subdir = "packages/mathx", version = "1.0.0", registry = "https://raw.githubusercontent.com/HUOHONG-1234/Cosmic-ASM/main/index.json" }
+```
+
+依赖表支持的键只有 `url`（必填，HTTPS）、`subdir`（归档内的相对 POSIX 路径）、`version`（语义版本，必须与包清单一致）、`registry`（来源索引，记录用）。`subdir` 只对远端归档有效。
+
+插件元数据供工具和构建流程描述包的种类、功能标签、依赖包名与公开符号；它不会执行脚本，也不会改变现有的依赖安装行为：
+
+```toml
+[plugin]
+type = "library"           # library | app | board
+features = ["no-bigint"]   # 功能标签
+requires = ["core"]        # 依赖包名称
+
+[plugin.exposes]
+quick = "sort_quick"
+```
+
+未提供 `[plugin]` 的既有清单继续有效。`cosp add` / `remove` 写回清单时会保留并序列化这些字段。
+
+```powershell
+cosp add math_helpers ..\math_helpers
+cosp install
+cosp remove math_helpers
+```
+
+包被复制到 `.cosp/packages/`，`cosp.lock` 记录来源、版本和 SHA-256 内容摘要。`cosp install` 校验锁文件版本及每个包的版本号和摘要格式，要求锁文件依赖名称与清单一致，并按锁文件验证包内容；依赖内容变化时会明确失败，可用 `cosp add` 或 `cosp remove` 更新清单并刷新锁定。提交 `cosp.toml` 与 `cosp.lock`；`.cosp/` 是可重建的安装目录。下载仅允许 HTTPS 和 HTTPS 重定向，拒绝 URL 内嵌凭据，单包压缩档最大 256 MiB。ZIP 安装拒绝绝对路径和 `..` 路径成员。安装不执行包脚本。
+
+`cosp add` 接受本地路径或 HTTPS ZIP URL，例如 `cosp add remote_lib https://packages.example/remote_lib-1.0.0.zip`。当前不处理版本范围；索引只解析上列出的**精确版本**。
+
+## 远端索引与 GitHub 来源
+
+省略路径时，`cosp add <名称>` 会从索引 JSON 解析包，默认索引指向本项目仓库：
+
+```text
+https://raw.githubusercontent.com/HUOHONG-1234/Cosmic-ASM/main/index.json
+```
+
+```powershell
+cosp index                 # 列出索引里的包
+cosp add mathx             # 解析索引 -> 写清单 -> 下载归档 -> 只安装 packages/mathx
+cosp install               # 之后完全按 cosp.lock 复现，不再访问索引
+```
+
+索引格式（仓库根目录的 `index.json`）：
+
+```json
+{
+  "index_version": 1,
+  "archive": "https://github.com/HUOHONG-1234/Cosmic-ASM/archive/refs/heads/main.zip",
+  "packages": {
+    "mathx": {
+      "version": "1.0.0",
+      "subdir": "packages/mathx",
+      "description": "Numeric helpers: twice, square_sum, clamp."
+    }
+  }
+}
+```
+
+- `index_version` 必须是 `1`；`archive` 是所有条目的默认归档（条目可用自己的 `url` 覆盖）。
+- 条目键：`url`、`subdir`、`version`、`description`；`name` 必须符合包名规则。
+- 索引只用于 `cosp add` 的解析。解析结果会写成清单里的依赖表（含 `url`、`subdir`、`version`），`cosp install` 只读清单与锁文件，因此离线/上游改动后仍可复现。
+- 默认索引可用 `--index URL`（`cosp index` / `cosp add`）或环境变量 `COSMIC_COSP_INDEX` 覆盖，适合自建镜像或本地联调。
+- 索引与归档都只允许 HTTPS，拒绝内嵌凭据；索引上限 4 MiB，归档上限 256 MiB。
+- 本仓库的包放在 `packages/<名称>/`，各自带 `cosp.toml`；发布新包只需新增目录并把它加进 `index.json`。
+
+语言尚无模块导入/链接机制，因此安装的依赖可供项目工具读取，`.cos` 通过 `#%include` 显式引入安装后的文件（例如 `#%include = ".cosp/packages/mathx/lib.cos"`），不会自动加入编译单元。
+
+## 其他命令
+
+```powershell
+cosp test
+```
+
+`build` 调用 `cosmic build`（AOT/字节码），`run` 调用 `cosmic run`，`test` 运行项目测试（cosp 兼容保留）。所有命令都从当前工作目录读取 `cosp.toml`。
+
+## 泛型表达式函数
+
+Cosmic ASM 当前没有用户类型系统。`generic function` 用于声明按调用实参数值类型工作的表达式函数；它不提供 C++ 类模板、用户类型模板或任意文本宏：
+
+```cos
+generic function square(value) = value * value
+math_run square(5.5) = ?
+```
+
+解释器按实参实际数值求值；编译后端按程序声明的数学模式生成对应表示。现有 `function` 语法保持不变。
+
+---
+
+# 报错排查手册
+
+> 全部按解析器输出整理。格式统一为 `line N: 消息`。
+
+---
+
+## 一、立刻能修的五个坑
+
+这几条是新手上手十分钟内一定会踩到的。
+
+### 1. `{4}` 不合法，要 `{"4"}`
+
+```
+line 3: braces must contain a variable name, {"quoted text"}, or (in = up)
+```
+
+```asm
+# 错
+push ({a} = {4})
+
+# 对
+push ({a} = {"4"})
+```
+
+`{name}` 是变量引用，`{"text"}` 才是字面量。**数字也要加引号。**
+
+---
+
+### 2. `/` 在 bigint 模式下不能用，要 `//`
+
+```
+line 5: invalid math expression: bigint mode requires integer-only expressions
+```
+
+```asm
+#%math = bigint
+# 错
+math_run 10 ** 40 / 5 = ?
+# 对
+math_run 10 ** 40 // 5 = ?
+```
+
+---
+
+### 3. `#math = int64` 会被当编码声明
+
+```
+line 1: unknown encoding: int64
+```
+
+```asm
+# 错
+#math = int64
+
+# 对（注释形式）
+#%math = int64
+```
+
+`#` 开头且形如 `名字 = 值` 的会被解析器当编码声明。数值模式必须写在注释里。
+
+---
+
+### 4. `goto (to = stop)` 不能单独成行
+
+```
+line 12: unrecognized statement: goto (to = stop)
+```
+
+```asm
+# 错
+goto (to = stop)
+
+# 对
+if up = (ok) goto (to = stop)
+```
+
+`goto` 只能跟在 `if` 后面。
+
+---
+
+### 5. 数组不能直接 `print`
+
+没有报错，但**也没有输出**，`up` 状态是 `error`。
+
+```asm
+# 错——静默失败
+print (<{arr}>)
+
+# 对
+math_run array_at(arr, 0) = ? -int64
+if up = (ok) goto (push ({v} = {(in = up)}))
+print (<{v}>)
+```
+
+---
+
+## 二、声明与导入
+
+### component 'math' has not been imported
+
+```asm
+# 错
+call = (math)
+
+# 对
+#math
+call = (math)
+```
+
+`execute` 和 `math` 虽然是内置的，`call` 之前仍然要有 `#` 导入行。
+
+---
+
+### component 'pe' is not supported
+
+v1 的组件表里有 `#pe`，但**从未实现**。当前版本在解析阶段直接报错：
+
+```asm
+component 'pe' is not supported (removed in v6)
+```
+
+想解析 PE 文件的正确做法是写普通程序读字节：
+
+```asm
+#bytes
+bytes head = [0x4D, 0x5A]
+bytes_len(head) = ? -int64
+```
+
+---
+
+### gc_pin / gc_unpin：声音放一半就断了
+
+如果用了 `#dll` 把缓冲区交给异步外部库（典型：`PlaySoundA` 的 `SND_MEMORY`），**必须成对调用 pin/unpin**：
+
+```asm
+  = gc_pin (buf)
+cdll = come (winmm) (playsounda) (0) (buf) (0)
+  = gc_unpin (buf)
+```
+
+原因：`semi` 档用引用计数，函数一返回本地计数归零，缓冲区被释放，但声音还在放。
+
+---
+
+### `#asm = x86_64` 会被当编码声明
+
+```
+line 4: unknown encoding: x86_64
+```
+
+```asm
+# 错
+#asm = x86_64
+
+# 对（声明写注释，标签单独一行）
+#%asm = x86_64 (clobber: rax, memory)
+#asm
+{
+    ...
+}
+```
+
+跟 `#math = int64` 是同一个坑：`#` 开头且形如 `名字 = 值` 的一律进编码层，汇编块也不例外。
+
+---
+
+### asm block requires <arch>, current target is <arch>
+
+v6 起汇编块强制声明架构，不匹配就编译期失败：
+
+```asm
+#%asm = arm64 (clobber: x0, memory)
+#asm
+{
+    mov x0, #0
+}
+```
+
+在 x86_64 上编这份文件报 `asm block at line N requires arm64, current target is x86_64`。
+
+**这是故意的**，不做静默降级——不支持就跳过会让程序在另一个平台上悄悄干错事。要么改架构字段，要么删掉这一块。
+
+---
+
+### asm block missing clobber list
+
+```asm
+# 错：没写 clobber
+#%asm = x86_64
+#asm
+{
+    nop
+}
+```
+
+clobber 必须显式写，`memory` 也不能省。空体写 `(clobber: memory)`。
+
+---
+
+### The_world 之后程序不再回收内存
+
+`The_world (stop)` 记停表深度，必须配对的 `(start)` 才恢复：
+
+```asm
+  = The_world (stop)
+  # ... 批量构造 ...
+  = The_world (start)
+```
+
+两层 `stop` 需两次 `start`。块退出时深度不为零会被自动清零并给 warning——所以跨块泄露不会拖死整棵树，但**同一块里忘了 `start`，后面的代码就一直不回收**。
+
+`#gc = mark` 下可用 `The_world (force)` 在停表期间强制执行一次回收，这是排查误用的手段。
+
+---
+
+### father must refer to up
+
+```asm
+# 错
+father = parent
+
+# 对
+father = (up)
+```
+
+括号可省（`father = up` 也合法），但右边必须是 `up`。
+
+---
+
+### invalid start declaration
+
+常见原因：
+- 块名以数字开头（`start(normal) = {1}`）
+- 第一个参数不是 `loop` / `normal`
+- `start` 后面没紧跟 `{`
+
+```asm
+start(normal) = {worker}
+{
+}
+```
+
+---
+
+### variable 'x' is already declared
+
+`var` 只能声明一次，之后用 `push`。
+
+```asm
+var counter = {"0"}
+push ({counter} = {"1"})    # 用 push，不要再 var
+```
+
+---
+
+## 三、流程控制
+
+### Loop_Deadlock: dog(x) expected 'stop', last block status was 'ok'
+
+块自然结束是 `ok`，不是 `stop`。
+
+```asm
+# 方案一：让块显式停
+start(normal) = {worker}
+{
+    print (<{hi}>)
+    if up = (ok) goto (to = stop)
+}
+dog(worker) = {stop}
+
+# 方案二：白名单，两种都放行
+dog(worker) = (pass : ok) (stop : stop)
+```
+
+---
+
+### jump is only valid inside an execution block
+
+`jump(行号)` 用**物理行号**（含空行和注释），且不能跳进 `if` / `while` / 其他块内部。
+
+**加一行注释，整段就错位。** 跳到自己那一行会死循环。
+
+---
+
+### loop iteration limit exceeded
+
+命令行加了 `--max-loop-iterations`，检查终止条件或放宽：
+
+```powershell
+cosmic run 程序.cos --max-loop-iterations 10000000
+```
+
+---
+
+## 四、数学
+
+### invalid math expression: unsupported arithmetic operator
+
+用了不支持的运算符。
+
+```asm
+# 错
+math_run 16 ^ 2 = ?          # ^ 不是幂运算符
+
+# 对
+math_run 16 ** 2 = ?
+```
+
+**支持的运算符**：`+ - * / // % **`、`& | ^ ~ << >>`（需整数模式）、`== != < <= > >=`
+**不支持的**：`^` 表示幂——它现在是按位异或
+
+---
+
+### int32 mode requires an integer result / int64 arithmetic overflow
+
+```asm
+# 需要小数
+math_run {a} / {b} = ? -float64
+
+# 需要更大整数
+math_run 2 ** 200 = ? -bigint
+
+# 需要 32 位回绕（SHA/AES）
+#%math = uint32
+math_run {a} + {b} = ? -uint32
+```
+
+---
+
+### complex() requires complex math mode
+
+```asm
+#%math = complex
+#math
+call = (math)
+math_run complex(3, 4) = ? -complex
+```
+
+或者单条覆盖：`math_run complex(3,4) * 2 = ? -complex`
+
+---
+
+### array values cannot be used as scalar math_run results
+
+矩阵/数组函数返回的是**数组**，不能当标量。
+
+```asm
+# 错
+math_run matrix_mul(A, B) = ? -float64
+
+# 对
+array C = matrix_mul(A, B)
+math_run matrix_at(C, 0, 0) = ? -float64
+```
+
+---
+
+### trapz / simpson 参数顺序错
+
+```
+trapz step must be a finite number
+simpson step must be a finite number
+```
+
+签名是 **`(样本数组, 步长)`**，不是 `(xs, ys)`。
+
+```asm
+array ys = [0, 0.0625, 0.25, 0.5625, 1.0]
+math_run trapz(ys, 0.25) = ?       # 0.34375
+math_run simpson(ys, 0.25) = ?     # 0.333333333333333
+```
+
+> `simpson` 要求奇数个样本且至少 3 个。
+
+---
+
+### tape 相关
+
+```
+tape 'x' is not declared
+tape symbol must be in range 0..255
+tape cells currently accept integer symbols
+```
+
+```asm
+tape_create (t)
+tape_write (t) = {5}          # 只能是 0..255 的字面量整数
+tape_move (t) = (right)
+tape_read (t) = ?
+```
+
+`tape_write` **不接受变量**，只能写字面量。
+
+---
+
+## 五、函数
+
+### invalid function definition / function name is reserved
+
+```asm
+function gcd(a, b) = choose(b == 0, a, gcd(b, a % b))
+```
+
+限制：
+- 函数体是**单个表达式**，不能写块
+- 参数名唯一
+- 不能重名，不能占用内置名（`abs` `sqrt` `strlen` `dot` 等）
+- 支持递归，但阶乘到 21 就超 int64
+
+---
+
+## 六、并发（v4）
+
+### component 'atom' has not been imported
+
+```asm
+#atom
+call = (atom)
+```
+
+---
+
+### invalid lock; expected lock {block} [-timeout N]
+
+```asm
+lock {worker}
+{
+}
+
+lock {worker} -timeout 0.5
+{
+}
+```
+
+`lock` 锁的是**父块上下文里的变量**，不是块本身。
+
+---
+
+### lock timeout
+
+锁被别的块占用，超过指定秒数。超时会计入 `err_count`。
+
+检查：有没有块持锁未释放（没写 `dog` 收尾、或块异常退出）。
+
+---
+
+### 主程序跑完了但块没执行
+
+**`nuclear_reactor` 是异步的。** 主程序会立刻往下跑并退出，队列里的块还没轮到。
+
+```asm
+# 错——dog 之前程序就结束了
+nuclear_reactor {main} = {chain}
+
+# 对——用 dog 或 lock 等
+nuclear_reactor {main} = {chain}
+dog(second) = {ok}
+```
+
+---
+
+### n-bomb 后 dog 不匹配
+
+```
+Loop_Deadlock: block 'worker' expected 'ok', last block status was 'stopped'
+```
+
+被强杀的块状态是 `stopped`，不是 `error`。
+
+```asm
+n-bomb {worker}
+dog(worker) = {stopped}
+```
+
+---
+
+## 七、DLL
+
+### component 'dll' has not been imported
+
+```asm
+#dll
+call = (DLL)
+```
+
+---
+
+### unknown DLL type / unknown DLL return type
+
+```asm
+#extern messagebox (PTR, STR, STR, UINT) -> INT
+#link user32
+```
+
+支持类型：`VOID INT UINT LONG DWORD WORD BYTE CHAR PTR STR FLOAT DOUBLE`
+
+---
+
+### cdll 调用
+
+```asm
+calldll = (user32)
+cdll = come (user32) (messagebox) (0) ({text}) ({title}) (0)
+cdll = status (user32)      # 返回 loaded / unloaded / missing
+cdll = out (user32)         # 卸载，不接受参数
+```
+
+---
+
+## 八、输出与编码
+
+### print 未定义变量
+
+**不报错，但无输出，`up` 状态是 `error`。**
+
+```asm
+print (<{maybe}>)
+math_run err_count() = ? -int64
+if up = (ok) goto (push ({errors} = {(in = up)}))
+```
+
+---
+
+### cannot print using GBK
+
+变量值里有目标编码表示不了的字符。
+
+```asm
+print (<{text}>)            # 用变量声明的编码
+print (<{text}>) -UTF8      # 显式覆盖
+```
+
+> 变量声明是 `#text = GBK` 又在 UTF-8 终端跑，会乱码。两者只能选一。
+
+---
+
+## 九、编译相关
+
+### GCC failed with exit code 1
+
+看 `.c` 文件。编译器会把生成的 C 保留下来（默认和 exe 同目录）。
+
+```powershell
+cosmic build --x64 程序.cos -o out.exe
+```
+
+常见原因：
+- 用了 `-bigint` 但表达式里有浮点
+- DLL 签名和实际函数不匹配
+
+---
+
+### 32 位链接失败
+
+```
+skipping incompatible ... libmingw32.a
+cannot find -lmingw32
+```
+
+本机的 mingw 是 `x86_64-w64-mingw32`，**只有 64 位库**。要编 32 位得另装 i686 工具链。
+
+---
+
+## 十、v4 / v5 已修复的旧问题
+
+如果还遇到以下问题，说明版本不对：
+
+| 旧问题 | 修复版本 |
+|---|---|
+| `push ({a} = {b})` 不复制值，b 变成字面量 | v4 |
+| `array a = array_set(a,1,99)` 解释器拒绝 | v4 |
+| `exit()` 未实现 | v4 |
+| 失败无法判断 | v4（新增 `err_count()`） |
+| `print` 未定义变量两版不一致 | v4（统一为静默 + error） |
+| `print_value` 缺 fflush | v4 |
+| bigint 只有解释器支持 | v5（编译版已支持） |
+| 无位运算 | v5 |
+| 无字节数组 | v5 |
+| 矩阵只有 2x2 | v5（任意 NxM） |
+
+---
+
+## 十一、快速对照
+
+| 想做什么 | 正确写法 |
+|---|---|
+| 声明字符串 | `var a = {"text"}` |
+| 赋值 | `push ({a} = {"text"})` |
+| 取上一行结果 | `{(in = up)}` |
+| 拼接 | `{a} (and) {b}` |
+| 条件 | `if ({a} > {b}) { } else { }` |
+| 状态判断 | `if up = (ok) goto (...)` |
+| 循环 | `while ({i} < 10) { }` |
+| 结束块 | `if up = (ok) goto (to = stop)` |
+| 函数 | `function f(x) = x * 2` |
+| 数组 | `array a = [1,2,3]` |
+| 字节 | `bytes b = [0x00, 0xFF]` |
+| 矩阵 | `array M = [[1,2],[3,4]]` |
+| 加锁 | `lock {block} { }` |
+| 强杀 | `n-bomb {block}` |
+| 执行链 | `proton {c} = {a} -> {b}` |
+| 幂运算 | `**`（不是 `^`） |
+| bigint 除法 | `//`（不能 `/`） |
+| 32 位回绕 | `#%math = uint32` |
+
+---
+
+---
+
+# 构建、测试与发布
+
+## 仓库结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `native/` | C 写的原生工具链：`front/`（前端 `compile.c` / `pre.c` / `opt.c` stage0 优化器）、`front/asm/cosmicc.cos`（自举 stage1 编译器 + 优化器）、`vm/`（VM + 混合 JIT + 内置）、`back/`（AOT + PE 写入器）、`arch/`、`gui/`、`embed/`、`include/cosmic/vm.h`、`cosp/`、`cli/`、`installer/`、`tests/` |
+| `lib/` | 标准库（`#%include` 用），说明见 [lib/README.md](./lib/README.md) |
+| `examples/` | 示例程序（`.cos`、`gui_hello.cgui`） |
+| `packages/` + `index.json` | cosp 的包与远端索引 |
+| `scripts/` | 对拍（`parity_bootstrap.py`、`opt_parity_stage0.py`）、基准（`bench_opt.py`、`bench_startup.py`、`bench_v12.py`、`bench_bootstrap.py`、`bench_crypto.py`）、检查（`check_sidechannel.py`、`check_release_version.py`、`check_readme_toc.py`）、打包/下载脚本 |
+| `tests/` | 原生 golden 测试（pytest） |
+| `.github/workflows/` | `ci.yml`（原生构建 + ctest + pytest + 对拍）、`release.yml`（tag `v*` 发行） |
+| `archive/v13-python-c11/` | **仅本机**的 v13 Python 解释器/C11 后端归档（`.gitignore` 忽略，不入库） |
+
+> v14 删除了 `cosmic_interpreter/`（Python 解释器 + C11 后端 + Python cosp/CLI/REPL/TUI）与 `packaging/cosmic_entry.py`，以及依赖解释器的 5 个旧脚本（`bench_c11.py`、`bench_loop.py`、`bench_v10.py`、`bench_v11.py`、`parity_v11.py`）；均移入本地 `archive/v13-python-c11/`。
+
+## 构建原生工具链（CMake）
+
+```
+cmake -S native -B native\build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build native\build
+cd native\build; ctest --output-on-failure
+```
+
+添加新的 `.c` 源文件（例如 `native/front/opt.c`、`native/tests/test_opt.c`）后需重新运行 configure（`file(GLOB ...)` 没有 `CONFIGURE_DEPENDS`）。
+
+产物：`cosmic.exe`（统一 CLI）、`cosmicc.exe`（`.cos → .cbc`，默认 `-O0`）、`cosmicvm.exe`（字节码 VM）、
+`cosp.exe`（包管理器）、`libcosmic_core.dll`、`cosmic_vm.dll` / `libcosmic_vm.a`（嵌入 VM）、
+`installer\cosmic-setup.exe`、`cosmicrt.exe` + `rt_abi.inc` + `rt_payload.inc`（AOT 内嵌运行时镜像与构建期生成物）。
+
+* 平台：**win-x64 / linux-x64**（macOS 未支持）。
+* 极简 MinGW 若缺 `ar`（只有 `as`/`ld`），CMake 会跳过静态库并打印警告，动态库照常产出。
+* `-DCOSMIC_EMBED_NO_JIT=ON` 可让嵌入库去掉 JIT（走 `rt/rt_jit_stubs.c`，产物更小）。
+
+## 测试
+
+| 命令 | 覆盖 |
+| --- | --- |
+| `ctest --test-dir native\build --output-on-failure` | C 测试：`test_aot_full`、`test_common`、`test_crypto`、`test_embed`、`test_opt`、`test_vm`、`test_x64`、`installer_roundtrip` |
+| `python -m pytest -q` | 原生 golden 套件：`test_native_language.py`、`test_native_builtins.py`、`test_native_diagnostics.py`、`test_native_hop.py`、`test_native_cosp.py`、`test_native_english_ui.py`、`test_native_cli.py`、`test_v12_2_optimizer.py`、`test_v13_crypto.py`、`test_v14_optimizer.py`、`test_v14_apis.py`、`test_v14_strict.py`、`test_v14_gaps.py` |
+| `python scripts\parity_bootstrap.py --examples` | stage0 `-O0` == stage1 `-O0` 逐字节（语料 + 示例）；`--self` 追加自举固定点 |
+| `python scripts\parity_bootstrap.py --examples --opt 1 --semantic` / `--opt 2 --semantic` | stage1 `-O1/-O2` 与 stage0 `-O0` 行为对拍 |
+| `python scripts\opt_parity_stage0.py --level 1` / `--level 2` | stage0（C `opt.c`）与 stage1 优化器逐字节对拍 |
+| `python scripts\opt_bootstrap.py --level 1` / `--level 2` | 优化器固定点（stage1o == stage2o） |
+| `python scripts\bench_v12.py --check-only` | VM / JIT / AOT 三后端结果一致 |
+| `python scripts\bench_startup.py --repeat 3 --budget-ms 5` | 进程内启动预算（entry → 第一条用户指令） |
+| `python scripts\bench_bootstrap.py [--stats] [--json]` | 自举编译器自编译耗时与各阶段 `[stats]` 数据 |
+| `python scripts\check_sidechannel.py`、`bench_crypto.py` | v13 密码学侧信道与吞吐（不回归） |
+| `python scripts\check_release_version.py v6.0.0 --native-dir native\build` | 发布 tag 与 `cosmic --version` 首行一致 |
+
+## 发布（产物不进仓库）
+
+仓库只放源码；二进制通过 GitHub Releases 发布：
+
+```
+python scripts\package_release.py --platform win-x64 --native-dir native\build --out dist
+# 只打嵌入包：加 --embed-only
+```
+
+* `.github/workflows/release.yml`：推 tag `v*` 触发；win-x64 / linux-x64 各自 configure / build / ctest →
+  `package_release.py` → 校验和 → Release。
+* `scripts/get_cosmic.sh` / `scripts/get_cosmic.ps1`：从 `releases/latest` 下载本平台资产。
+* 仓库卫生：`.gitignore` 兜底（`dist/ artifacts/ native/build/ archive/ *.exe *.dll *.cbc *.zip *.msi *.a *.lib` 等），CI 断言 `git ls-files` 里没有二进制。
+* 安装器：`cosmic-setup.exe`（Win32，MIT `Copyright (c) 2026 Aya`，`/S /ACCEPT-LICENSE /NOPATH /NOSHORTCUT /D=...`，卸载 `/S /UNINSTALL /D=...`）。
+
+## CLI 一览（`cosmic`）
+
+| 命令 | 作用 |
+| --- | --- |
+| `cosmic run <file.cos\|file.cbc> [options] [-- args...]` | 运行程序（`.cos` 默认 `-O2` + 字节码缓存 + 混合 JIT；程序参数见 `args_count()`/`args_at(i)`） |
+| `cosmic build <file.cos\|file.cbc> [-o out]` | 编成 CBC1 字节码（默认 `-O2`、portable）；`--x64`/`--native` 生成 win-x64 AOT exe；`--target host\|portable`；`-q/--quiet` |
+| `cosmic check <file.cos> [--json]` | 诊断：文本输出 `error: …` + `--> file:line` + 源码行 + `^`；JSON 输出 `{"diagnostics":[...]}` |
+| `cosmic dump <file.cbc\|file.cos> [-O*]` | 反汇编（`.cos` 默认 `-O0`） |
+| `cosmic vm <file.cbc> [...]` | 直接运行字节码（等价 `run file.cbc`） |
+| `cosmic version [--json]` / `--version` / `-V` | 版本信息；首行固定为 `cosmic <ver> (<codename>)`；`--json` 输出 `name/version/codename/backend/features` |
+| `cosmic help [cmd]` / `cosmic <cmd> --help` / `-h` | 全局帮助或逐命令帮助（stdout，退出码 0） |
+| `cosmic pkg <sub>` / `new` / `init` / `add` / `remove` / `install` / `index` / `registry` / `test` | 包管理器（cosp） |
+
+退出码：**0** 成功；**1** 编译/运行/IO 失败；**2** 用法错误（缺参数、未知命令/选项、非法 `-O` 级别）。编译/运行选项：`-O0|-O1|-O2|-O|--opt=N`（`-O` 等价 `-O1`；`cosmic build`/`run` 默认 `-O2`，`cosmicc` 默认 `-O0`，`cosmic dump` 默认 `-O0`）、`--no-color`（或环境变量 `NO_COLOR`；颜色只在 TTY 上输出）。`cosmic` 无参数打印精简帮助到 stderr 并退出 2。
+
+`cosmicvm` 是纯 VM 入口（`cosmicvm file.cbc [--no-jit|--jit|--jit-stats|--jit-threshold N|--max-loop-iterations N|--boot-trace|--] [args...]`）；`cosmicc` 是纯编译器入口（`cosmicc in.cos [-o out.cbc] [--check] [--json] [--emit-pre] [--stats] [-O0|-O1|-O2|-O|--opt=N] [--target portable|host]`）。
+
+## Quick start (English)
+
+The CLI speaks English; the language keeps its Chinese verb-first syntax with English verb aliases.
+
+```bash
+cosmic run examples/demo.cos
+cosmic run program.cos -- arg1 arg2   # args_count() / args_at(i)
+cosmic build program.cos -o app.cbc   # default -O2, portable bytecode
+cosmic build --x64 program.cos -o app.exe
+cosmic check program.cos [--json]
+cosmic version --json
+cosmic new demo                       # scaffold a project
+cosmic install mathx                  # add a package from the index and install it
+cosmic install                        # install everything listed in cosp.toml
+```
+
+Verb-first aliases accept `to` as the result keyword:
+
+```cos
+open_file "log.txt" to text
+count_lines text to lines
+replace_text text "ERROR" "error" to cleaned
+```
+
+---
+
+# 已知限制
+
+写在这里，免得浪费你的时间：
+
+| 限制 | 说明 |
+| --- | --- |
+| 无符号 32 位运算 | `uint32` 才有回绕，其他模式时会溢出报错 |
+| 密码学承诺有边界 | v13 起提供原生哈希/MAC/KDF、AEAD、X25519/Ed25519、scrypt 与恒定时间比较；但 AES-GCM 是无查表比特切片实现（吞吐约 3 MB/s）、scrypt 的 ROMix 访存模式与输入相关、内联汇编块不受保护，且未经过第三方审计。旧 `sha256.cos` / `aes128.cos` 仍是查表演示 |
+| 字节串有限 | `bytes` 类型有长度上限，不适合超大二进制 |
+| 无符号计算 | 没有表达式树，做不了符号求导/积分 |
+| 无任意精度浮点 | bigint 只有整数 |
+| 递归深度 | 每帧占真实线程栈：多语句函数体 1024 层，单表达式 / bigint / 嵌套函数 256 层，超过报 `function recursion depth exceeded` |
+| 内存卫生不等于安全加固 | v13 起原生 VM/JIT/AOT/嵌入库的 `kill {name} -force` 会用 volatile 写零覆盖 string/bytes/array/record 的存储（共享同一对象的别名变量会一起被擦）；副本、临时值、寄存器、转储和物理侧信道均不在保证范围内 |
+| 并发是模拟 | 串行执行，不提供并行加速 |
+| `print` 不认数组 | 数组要用 `array_at` 逐个取 |
+| 内联汇编是实验性 | 可能随时改变或移除；不匹配平台编译期直接报错 |
+| 无 `#pe` 组件 | v1 规划过，从未实现，v6 移除 |
+
+支持等级（稳定 / 实验性 / 不承诺）见上文「v6 → 支持等级」；高精度定点常数见「v6 → 高精度定点常数」。
+
+## 它适合做什么
+
+**适合**
+
+* 教人理解编译器和解释器到底在干什么
+* 验证数值算法
+* 学并发语义（`lock` / `n-bomb` / `proton` 模型很干净）
+* 做行为艺术
+
+**不适合**
+
+* 任何要交付给别人的生产系统
+* 任何需要字符串处理的实际任务
+* 任何真正的加密场景
+
+---
+
+## 版本号与代号
+
+| 版本 | 代号 | 要点 |
+| --- | --- | --- |
+| v11 | Harald | C 原生字节码工具链（CBC1）、C11 后端冻结、`cosp` 重写为 C |
+| v11.1 | Harald | C11 后端最后一次纯性能调优 + 原生安装器 + IDE MSI |
+| v12 | Tabby Cat | x86-64 AOT（全语法、内嵌运行时）、混合循环 JIT、进程内启动亚毫秒 |
+| v12.1 | Tabby Cat | 跨平台可嵌入 VM（`cosmic_vm`）、portable 字节码、产物走 GitHub Releases |
+| v12.2 | Tabby Cat | 编译器自举（`cosmicc` 用 Cosmic ASM 重写）+ 文档单文件化 |
+| v12.3 | Tabby Cat | 自举编译器的 C1 / C2 优化（`-O0/-O1/-O2`）、`bytes_resize`、`cosmic build` 接受 `.cbc` |
+| v13 | Lynx | 可靠密码学（哈希/MAC/KDF、AEAD、X25519/Ed25519、scrypt、编码）、侧信道缓解、CSPRNG 修复、通用 API 扩充 |
+| v14 | Nyx | 优化器 v2（O1/O2 扩展 + `#%no-precompute*`）、C stage0 优化器与 `-O`（`cosmic build/run` 默认 `-O2`）、自举 `--stats` 与 bytes 热路径、原生 CLI 重做（无 REPL/TUI）、移除 Python 解释器/C11 后端 |
+
+---
+
+# v11 Harald
+
+> **已于 v14（6.0.0 / Nyx）移除**：本章描述的 Python 参考解释器、C11 后端与 `--legacy-c` 已在 v14 整体删除并仅做本地归档，本章仅作历史参考；当前请使用原生工具链（见文末 v14 章）。
+
+
+v11（代号 **Harald**，版本号 3.0.0）把 Cosmic ASM 的工具链从「Python 解释器 + C11 转译 + GCC」推进到**原生字节码工具链**，同时把 IDE 做成可扩展的宿主：
+
+| 领域 | v11 的变化 |
+|---|---|
+| 编译器 / 虚拟机 | 新增 C 写的 `.cos → CBС1 字节码` 编译器 `cosmicc` 与栈帧混合虚拟机 `cosmicvm`，统一入口 `cosmic` |
+| 混合 ISA | CBC1 = 操作数栈 + 帧槽（局部变量/上值槽位），详见 [cbc-spec.md](#cbс1-字节码规范v1) |
+| C11 后端 | **冻结为历史**：只在隐藏开关 `--legacy-c` 下保留；v11.1 做了最后一次纯性能调优后永久冻结（见 [v11.1-c11-tuning.md](#v111--c11-后端的最后一次调优310--harald)） |
+| 平台 | 字节码与编译器只面向 `win-x64` / `linux-x64`（无 Android、无 arm64/riscv 活跃路径） |
+| 包管理器 | `cosp` 用 C 重写（`native/cosp`），下载改用系统 `curl`，索引模型支持**多 registry 外部 JSON 索引** |
+| GUI | `.cgui` 窗体描述文件 + 虚拟机 GUI 运行时（`#gui`、`gui_load/gui_show/gui_run/gui_close/gui_get/gui_set`） |
+| IDE | [CosmicIDE](../../CosmicIDE) 新增 DLL 插件体系（五个扩展点）与拖拽式 `.cgui` 窗体设计器 |
+| Python 工具链 | 保留为**语义预言机（oracle）**；`python -m cosmic_interpreter.cosmic_cli` 版本号同步 3.1.0 |
+
+> **v11.1（3.1.0，仍叫 Harald）**：只做三件事 —— C11 后端最后一次性能调优、CosmicIDE 的 MSI 打包、
+> 用 C 写的原生工具链安装器 `cosmic-setup.exe`。详见 [v11.1-c11-tuning.md](#v111--c11-后端的最后一次调优310--harald)。
+
+---
+
+## 目录结构
+
+```
+native/
+  common/     cb.h  buf.c utf8.c hash.c json.c fs.c zip.c   公共 C 库（含 SHA-256/CRC32/JSON/ZIP/curl）
+  isa/        isa.h                                        CBC1 容器格式与 opcode 定义
+  front/      pre.c compile.c cosmicc_main.c               `.cos` 前端：include/HOP/中文标识符改写 + 代码生成
+  vm/         vm.c builtins.c value.c dll.c cosmicvm_main.c 虚拟机执行循环、内置函数、BigInt、DLL 桥
+  cli/        cosmic_main.c                                统一 CLI：run / build / check / vm / pkg / version
+  libcosmic/  libcosmic.c                                  IDE 用的 C ABI（C 共享库 cosmic_core）
+  cosp/       cosp_core.c cosp_main.c                      C 重写的包管理器
+  gui/        gui_form.c gui_platform.c                     .cgui 窗体模型 + Win32 GUI 后端
+  installer/  embed_tool.c cosmic_setup.c                   v11.1 原生安装器（内嵌工具链，仅 WIN32）
+  tests/      test_common.c test_vm.c                      C 单元/端到端测试（ctest）
+```
+
+## 构建
+
+依赖 CMake ≥ 3.16 与任意 C11 编译器（MinGW gcc / gcc / clang）。
+
+```powershell
+cmake -S native -B native\build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build native\build
+cd native\build; ctest --output-on-failure
+```
+
+产物：
+
+| 可执行/库 | 作用 |
+|---|---|
+| `cosmicc` | `.cos` → `.cbc` 字节码编译器；`--check` / `--json` 诊断，`--emit-pre` 查看 include/HOP 展开结果 |
+| `cosmicvm` | 直接执行 `.cbc`；`--no-external-commands` / `--no-input` / `--max-loop-iterations` |
+| `cosmic` | 统一 CLI：`run`（`.cos` 或 `.cbc`）、`build`（字节码，隐藏 `--legacy-c`）、`check`、`vm`、`pkg`（转发 cosp）、`version` |
+| `cosp` | 包管理器（C 版） |
+| `cosmic_core` | 共享库（`libcosmic_core.dll`），v15 高层嵌入 ABI `CosmicSession`（`cosmic/runtime.h`：宿主只填 `CosmicHostTable` / `CosmicRunOptions`；会话拥有预处理、编译、优化、字节码、line map、诊断、VM、AOT、停止、cwd/argv 与全部生命周期）；旧版 `cosmic_ide_*` / `cosmic_check_file` 接口保留兼容 |
+
+示例：
+
+```powershell
+.\native\build\cosmic.exe run examples\v9_delta.cos
+.\native\build\cosmic.exe build examples\demo.cos -o demo.cbc
+.\native\build\cosmic.exe run demo.cbc
+.\native\build\cosmic.exe check examples\v10_omega.cos --json
+```
+
+## 语言语义（与解释器对齐）
+
+C 前端把 `.cos` 源码编译为 CBC1，VM 按与 Python 解释器相同的语义执行：
+
+* `#%include` 递归展开（相对声明文件、禁止绝对路径与循环，深度 16），HOP 动词层与中文标识符改写（`zh_<sha256 前 10 位>`）在预处理里完成；
+* `#%math` 六种数学模式：`int32 / int64 / uint32 / float64 / complex / bigint`。
+  * `uint32` 每个二元运算后立即按 32 位回绕（与解释器逐操作数一致），`>>` 逻辑右移；
+  * `complex` 模式的数学函数走 C99 `<complex.h>`，结果按复数格式化（`re+imi`）；
+  * `bigint` 使用自实现的十进制 BigInt（base 1e9），支持任意精度整数算术与 `unhex`；
+  * **`#%precision` 舍入往返**：解释器把每次 `math_run` 的结果格式化成文本再参与后续表达式，VM 在 `math_run` 结束时把浮点/复数按 `%.{precision}g` 往返一次，因此两边打印的最后一位也一致；
+* `if up` 三种选择器（`status` / `{*}` / `{var}`）与 `goto (push (...))`、`goto (to = stop)`；
+* `start(normal|loop)` 执行块、`father = up` 上下文继承、`proton` / `nuclear_reactor` / `neutron` / `n-bomb`、`dog(whitelist)` 等待与死锁检测；
+* `try / catch / finally`（`OP_TRY_ENTER` 捕获与 finally）、`lock { } [-timeout N]`；
+* 记录（可带 `: text` 字段）、`operator + - * /` 记录运算符（按值复制）、函数（表达式体 / 语句体 / 嵌套函数 / `-> Record` 返回记录）；
+* 数组、矩阵、字节数组、带符号/扩展图灵机磁带、`gc_pin`、`The_world`；
+* `#dll` / `#extern` / `calldll` / `cdll = status|come|out`：Windows 下 `LoadLibrary`/`GetProcAddress`，其它平台 `dlopen`/`dlsym`（0–6 个参数，整型/指针/文本/浮点按声明类型转换）；
+* `#gui` 与 `.cgui` 窗体运行时（见下）。
+
+已知与解释器不同的地方（有意为之）：
+
+* `print (<{未定义变量}>)`：按 v10 文档语义静默失败（`err_count++`、状态 `error`）；
+* Windows 上 MinGW libm 的 `sin/cos` 在 π 附近与 glibc 差最后一位（`scripts/parity_v11.py` 用数值容差比较）；
+* 依赖环境的输出（`bash` 命令、`now_ms`、`GetTickCount`、随机数）不参与逐字节比较。
+
+## C11 后端：冻结为历史
+
+* 从 v11 起 `.cos → C11 → gcc` 不再是默认路径：原生 `cosmic build` 产出 **CBС1 字节码**；
+* `cosmic build --legacy-c <file>`（以及 Python CLI 的同名隐藏开关）会打印警告后调用冻结的旧编译器，仅用于考古，不受 v11 平台限制约束，也不再进入 CI；
+* `#%asm` 内联汇编在字节码路线上是编译错误（错误信息会提示只有 `--legacy-c` 支持）。
+
+## 包管理器 cosp（C 版）
+
+`native/cosp` 重写了 `cosp`，命令与行为与 Python 版兼容：
+
+| 命令 | 说明 |
+|---|---|
+| `cosp new <name> [--template app|library|DIR]` | 脚手架项目 |
+| `cosp init [--name NAME]` | 在当前目录初始化 |
+| `cosp add <name> [path] [--index URL\|--registry NAME]` | 依赖：本地目录/ZIP、HTTPS ZIP，或从索引解析 |
+| `cosp remove <name>` | 删除依赖并刷新锁文件 |
+| `cosp install [names...]` | 按清单与 `cosp.lock` 安装；带名字时先解析索引再安装 |
+| `cosp index [--index URL\|--registry NAME] [--json]` | 列出索引中的包 |
+| `cosp registry list\|add NAME URL\|remove NAME` | **外部索引（多 registry）管理** |
+| `cosp build [-o FILE]` / `run [args]` / `test [args]` | 调用同目录 `cosmic build/run`，或 `python -m unittest` |
+
+* **下载只用系统 `curl`**（`--fail --location --proto =https --proto-redir =https`），不再走 Python `urllib`；
+* ZIP 解压由 `native/common/zip.c` 自实现（DEFLATE inflate + central directory 解析），拒绝绝对路径与 `..`，成员 ≤ 10000、总量 ≤ 256 MiB；
+* 锁文件 `cosp.lock`（JSON，`lock_version: 1`）与内容摘要 SHA-256 **与 Python 版逐字节兼容**（`len(u32 BE)+POSIX 路径+len(u64 BE)+内容`，忽略 `.git/.cosp/__pycache__`，Windows 上按 pathlib 的大小写不敏感部件序排序）；
+* 索引优先级：`--index` > `--registry` > 环境变量 `COSMIC_COSP_INDEX` > 配置里的 `cosmic` registry > 内置默认索引；
+* registry 配置：`%APPDATA%\Cosmic\cosp\registries.json`（Windows）或 `$XDG_CONFIG_HOME/cosmic/cosp/registries.json` / `~/.config/cosmic/cosp/registries.json`（POSIX），格式：
+
+```json
+{
+  "registries": [
+    { "name": "cosmic", "url": "https://raw.githubusercontent.com/HUOHONG-1234/Cosmic-ASM/main/index.json" },
+    { "name": "my-mirror", "url": "https://packages.example.org/index.json" }
+  ]
+}
+```
+
+* 外部索引 JSON 格式不变：`index_version: 1`、`archive`（默认归档，条目可用 `url` 覆盖）、`packages: { name: { version, subdir, description } }`；
+* `file://` 本地镜像默认关闭，需要 `COSMIC_COSP_ALLOW_LOCAL=1`（与 Python 版一致）。
+
+## GUI：`.cgui` 与虚拟机 GUI 运行时
+
+`.cgui` 是 JSON 窗体描述（`form_version: 1`）：
+
+```json
+{
+  "form_version": 1,
+  "name": "hello",
+  "title": "Cosmic GUI Hello",
+  "width": 420,
+  "height": 220,
+  "controls": [
+    { "id": "input_name", "type": "textbox", "text": "Cosmic", "x": 120, "y": 18, "width": 260, "height": 26, "on_change": "on_name_changed" },
+    { "id": "button_hello", "type": "button", "text": "Greet", "x": 120, "y": 60, "width": 110, "height": 30, "on_click": "on_greet" },
+    { "id": "label_output", "type": "label", "text": "Hello, Cosmic!", "x": 16, "y": 120, "width": 380, "height": 60 }
+  ]
+}
+```
+
+控件类型：`label` / `button` / `textbox` / `checkbox`（设计器插件还可以注册新类型）。事件：`on_click`（按钮、勾选框）、`on_change`（文本框）。
+
+VM 内置函数（`#gui` 声明 GUI 能力位 `CAP_GUI`）：
+
+| 函数 | 行为 |
+|---|---|
+| `gui_load(path)` | 读取并校验 `.cgui` |
+| `gui_show()` | 创建窗口（不阻塞） |
+| `gui_run()` | 显示并进入事件循环；把事件分派给同名用户函数，窗口关闭后返回 |
+| `gui_get(id)` / `gui_set(id, text)` | 读写控件当前文本（勾选框为 `"1"` / `"0"`） |
+| `gui_close()` | 关闭窗口 |
+
+Windows 上由 Win32 后端（`STATIC/EDIT/BUTTON` 经典控件）显示；非 Windows 构建是 headless：`gui_run` 报错并提示 `.cgui` 仍可在 CosmicIDE 设计器中编辑。示例见 `examples/gui_hello.cgui` 与 `examples/gui_hello.cos`。
+
+## IDE：插件与窗体设计器
+
+CosmicIDE（`D:\ASM\CosmicIDE`）在 v11 增加：
+
+* `src/CosmicIde.PluginApi`：插件契约（`ICosmicPlugin` / `IPluginHost` / `DesignerControlDescriptor`，`ApiVersion = "1"`）；
+* `Plugins/`：`PluginHost`（收集扩展点）、`PluginLoader`（`plugin.json` 清单 + `AssemblyLoadContext` + `AssemblyDependencyResolver`，`CosmicIde.PluginApi` 与宿主共享）、`PluginManagerWindow`（启用/禁用、重新加载、日志）；
+* 五个扩展点：**命令**（插件菜单）、**工具面板**（底部标签页）、**语法高亮**（XSHD）、**设计器控件**（工具箱）、**外部包索引**（插件菜单 → 外部索引 → `cosmic pkg index --index …`）；
+* 插件目录：`%APPDATA%\CosmicIDE\plugins\<目录>\plugin.json`（用户）与 `<工作区>\.cosmicide\plugins\`（工作区）；启用状态保存在 `%APPDATA%\CosmicIDE\plugins.json`；
+* `Designer/FormDesignerWindow`：工具箱（内置 4 种 + 插件控件）、拖拽移动、右下角手柄缩放、8 px 吸附、属性面板、`.cgui` 读写、生成 `.cos` 骨架、预览、撤销/重做；
+* 示例插件 `samples/HelloPlugin`。
+
+## 测试与对比
+
+```powershell
+# C 单元/端到端测试
+cd native\build; ctest --output-on-failure
+
+# 解释器 vs 原生 VM 对拍（examples/*.cos）
+python scripts\parity_v11.py
+
+# 性能对比
+python scripts\bench_v11.py --iterations 20000 --repeat 3
+```
+
+`scripts/parity_v11.py` 默认排除依赖环境/随机数的样例，并对浮点最后一位使用数值容差；其余示例要求逐行一致。`scripts/bench_v11.py` 用同一段 `while` 累加程序对比 Python 解释器与原生 VM。
+
+---
+
+# v11.1 — C11 后端的最后一次调优（3.1.0 / Harald）
+
+> **已于 v14（6.0.0 / Nyx）移除**：C11 后端（`cosmic_interpreter/c_backend.py`、`compiler.py`）已删除并本地归档，本章的 `bench_c11.py`/`parity_v11.py` 命令仅作历史参考。
+
+
+v11.1 只做三件事：
+
+1. **把 C11 后端（`cosmic_interpreter/c_backend.py` + `compiler.py`）的执行效率再榨一遍**；
+2. 把 CosmicIDE 打成 **MSI**；
+3. 用 C 写一个**原生工具链安装器**（`native/installer/cosmic-setup.exe`）。
+
+> **C11 后端从此冻结。** v11.1 是 C11 后端最后一个版本：之后不再为 C11 增加新特性、新内置、新 API，
+> 也不再有性能改动。新功能一律进原生字节码工具链（`cosmicc` / `cosmicvm` / `cosmic` / `cosp`）。
+> 需要 C11 时仍可用隐藏开关 `cosmic build --legacy-c x.cos`（Python 侧的 `cosmic_cli` 同样保留 `--legacy-c`）。
+>
+> 后续版本见 [v12-sleipnir.md](#v12-tabby-cat400-x86-64-机器码-aot-编译器全语法-内嵌运行时--亚毫秒启动)（4.0.0）：x86-64 AOT 编译器与混合循环 JIT。
+
+本轮**不改任何语言语义、不加特性/API**：所有改动都在「生成的 C 运行时代码」和「生成代码的形状」里，
+输出必须与 Python 解释器逐行一致（`scripts/parity_v11.py` 负责对拍）。
+
+---
+
+## 优化清单（全部在生成的 C 里，语言层看不见）
+
+| # | 改动 | 位置 | 说明 |
+|---|---|---|---|
+| 1 | UTF-8 免码页转换 | `convert_text` / `encode_value` / `decode_value` / `encoding_needs_conversion` | 之前 Windows 上每次读写变量都做 `MultiByteToWideChar` + `WideCharToMultiByte`（两次 malloc），即使 UTF-8→UTF-8；现在 `from == to` 或未指定/UTF-8 编码直接 `copy_text` |
+| 2 | 数值解析缓存 | `Variable.numeric_cache` / `integer_cache` + `numeric_variable` / `integer_variable` / `variable_text_view` | 同一变量在一行里被反复读取（条件、表达式、自增），现在只在 `set_variable` 后解析一次；UTF-8 变量直接读内部字节，不再 decode 出副本 |
+| 3 | `Result` 文本缓冲复用 + `set_result_take` | `set_result` / `set_result_take` / `Result.text_capacity` | 之前每条语句 `malloc`+`free` 结果字符串；现在容量够就原地 `memcpy`，纯文本表达式直接交出所有权（`text_concat`、`to_text`、字符串拼接、`print` 变量等） |
+| 4 | `if up = (ok/stop/error)` 编译期折叠 | `_generate_if` | 之前每次比较都拼 `"ok"/"stop"/"error"` 三元表达式再 `_stricmp`；现在直接比较状态码（未知文本折叠为假，语义不变） |
+| 5 | 数字格式化快路径 | `format_double_prec` + `math_run` 代码生成 | `%.{precision}g` 下整数值直接写十进制（含 `-0`），非整数仍走 `snprintf`，逐字符一致；`to_text`、`text_join` 也用它 |
+| 6 | 自拼接省一次整体复制 | `_self_concat_assignment` + `_split_call_arguments` | `set acc = text_concat(acc, x)` 直接把 `acc` 的所有权交给 `text_concat`，不再先 `copy_text(acc)` 再 `free(acc)`（累计拼字符串的典型写法） |
+| 7 | 杂项 | `compiler.py`、`variable_matches` | GCC 默认加 `-fno-math-errno`（生成代码只对 `strtod/strtoll` 读 errno，数学函数用 `isfinite` 判错）；`variable_matches` 在 UTF-8 变量上直接比字节 |
+
+---
+
+## 基准（`python scripts\bench_c11.py --repeat 3`，只算编译出来的 EXE 的运行时间）
+
+同一台机器、同一批源程序，改动前（git HEAD 的 `c_backend.py`）与改动后对比（取 3 次里的最好值）：
+
+| 用例 | 改动前 | 改动后 | 倍数 |
+|---|---|---|---|
+| `numbers`：200 万次 `while` + 两次 `math_run` + 两次 `if up` | 5836 ms | 1505 ms | **3.9x** |
+| `basel`：`examples/basel.cos`（100 万项巴塞尔求和） | 3943 ms | 2087 ms | **1.9x** |
+| `text`：`text_concat` 累计 256 KiB 文本 | 611 ms | 469 ms | **1.3x** |
+| `recursion` / `fib` | 12–29 ms | 12–29 ms | 噪声（总耗时只有十几毫秒，被进程启动支配，量不出差别） |
+
+解释器侧基准（`scripts/bench_v11.py`）与字节码 VM 的对比数字不受本轮影响。
+
+---
+
+## 验证
+
+* `python -m pytest -q tests\test_compiler.py` → **142 passed**（生成代码的行为用例）；
+* `python scripts\parity_v11.py` → **26/26 与解释器逐行一致**（其余 5 个是环境相关或 GUI 用例，按脚本里的白名单跳过）；
+* `python scripts\bench_c11.py` 见上表；
+* 原生工具链：`ctest` → 3/3（含 v11.1 新增的 `installer_roundtrip`）。
+
+---
+
+## 原生安装器（`native/installer/`）
+
+```
+native/installer/
+  embed_tool.c      构建期把二进制嵌成 C 数组（payload.inc）
+  cosmic_setup.c    cosmic-setup：交互/静默安装、PATH、快捷方式、卸载
+  CMakeLists.txt    仅 WIN32：生成 payload.inc 并产出 cosmic-setup.exe
+  roundtrip.cmake   ctest 用例：静默安装到临时目录 → 校验 → 静默卸载 → 校验清理
+```
+
+内嵌的载荷：`cosmic.exe`、`cosmicc.exe`、`cosmicvm.exe`、`cosp.exe`、`libcosmic_core.dll`、`LICENSE`。
+
+```
+cosmic-setup.exe                                        # 交互：打印 MIT 许可证 → 接受 → 选目录 → PATH/快捷方式
+cosmic-setup.exe /S /ACCEPT-LICENSE [/D=<目录>] [/NOPATH] [/NOSHORTCUT]
+cosmic-setup.exe /S /UNINSTALL [/D=<目录>]
+```
+
+* 默认安装目录 `%ProgramFiles%\Cosmic ASM`（需要管理员；否则用 `/D=` 指到可写目录）；
+* PATH 写在**用户** PATH（`HKCU\Environment`），卸载时精确移除自己那一条；
+* 开始菜单快捷方式放在 `程序\Cosmic ASM\`（含卸载快捷方式）；
+* 卸载信息写在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\CosmicASM`；
+* 许可证为 MIT（`Copyright (c) 2026 Aya`）。
+
+## CosmicIDE MSI
+
+`D:\ASM\CosmicIDE\installer\`（WiX v4：`WixToolset.Sdk/4.0.6` + `WixToolset.UI.wixext 4.0.6`）：
+
+```
+powershell -File D:\ASM\CosmicIDE\installer\build.ps1
+```
+
+先 `dotnet publish` 到 `dist\ide\`，再产出 `dist\CosmicIDE-3.1.0-x64.msi`。MSI 特性树可选：
+`Cosmic IDE`（必装）、`Start menu shortcuts`、`Desktop shortcut`、`Add to PATH`；
+许可证页是 MIT（`Copyright (c) 2026 Aya`），UI 为 `WixUI_FeatureTree`。
+
+---
+
+# v12 Tabby Cat（4.0.0）— x86-64 机器码 AOT 编译器（全语法）+ 内嵌运行时 + 亚毫秒启动
+
+v11（Harald）只有一条执行路径：`.cos → CBC1 字节码 → 解释器`。
+v12（代号 **Tabby Cat**，版本号 4.0.0）在**不改语言语义**的前提下，给同一条字节码加上两条新的执行路径，
+并把**进程内启动时间**压到亚毫秒级：
+
+```
+.cos ──cosmicc──> CBC1 字节码 ──┬── 解释器（语义基准）        cosmic run --no-jit
+                                 ├── 混合循环 JIT（运行时）    cosmic run [--jit]
+                                 └── x64 AOT 编译器            cosmic build --x64  → 独立 exe
+```
+
+三条路径的输出必须逐字节一致：`native/tests/test_aot_full.c` 把 `examples/` 里 **26 个无头示例**
+在 VM 与 AOT exe 之间对拍（stdout + 退出码），`scripts/bench_v12.py --check-only` 负责数值循环三路对拍。
+
+> 平台：**只有 win-x64**。AOT 自带 PE32+ 多段写入器，**不需要** gcc/clang/link/objdump 任何外部工具；
+> JIT 用 `VirtualAlloc` 申请 RWX 内存。Linux 上这些后端可以构建但不执行机器码。
+
+---
+
+## 1. x86-64 发射器（`native/arch/x64.h|.c`）
+
+一个只依赖自身的小型机器码发射器，v12 的 AOT 和 JIT 都用它：
+
+* 缓冲区 `X64Buf` + 标签/`rel32` 回填（`x64_new_label` / `x64_bind` / `x64_jmp` / `x64_jcc` / `x64_resolve`）；
+* 整数：`mov`（r/r、r/m、m/r、m/imm8/imm32/imm64、imm64 到寄存器）、`add/sub/and/or/xor/cmp`、`imul`、`div`、`neg`、`setcc`+`movzx`、`shl/shr`；
+* 间接跳转 `jmp r/m64`（AOT 的平坦 dispatch 用）、32 位 `test r/m32, r32`（C 返回 `int` 的高位垃圾必须忽略）；
+* SSE2：`movsd`、`addsd/subsd/mulsd/divsd/sqrtsd`、`ucomisd`、`xorpd`、`cvtsi2sd`、`cvttsd2si`、`movq`；
+* 条件码齐全（`O/NO/B/AE/E/NE/BE/A/P/NP/L/GE/LE/G`）。
+
+`test_x64` 里的 emitter 用例会把生成的字节真的跑起来（`mul_add`、`sum_to`、`mul_add_double`、`alloca_probe`）。
+
+---
+
+## 2. AOT 编译器（`native/back/`）
+
+v12 的 AOT **支持全部现有语法**：文本、数组、矩阵、记录、复数、bigint、块函数、闭包、`try`/`trap`、
+`dog`/`up`/`ok`/`stop`、质子/核反应堆、GUI、`#%include`（在编译期展开成同一份字节码）全都编，
+不再有"不支持请用 cosmicvm"的报错路径 —— 因为**运行时语义只有一份实现**。
+
+### 2.1 管道
+
+| 文件 | 作用 |
+| --- | --- |
+| `back/x64_codegen.c` | CBC1 → x86-64；线性解码全部字节码、每条指令一个标签 + `pc_map`、入口桩、dispatch |
+| `back/x64_pe.c` | PE32+ 写入器（任意段表、2MB 段对齐、导入描述符追加） |
+| `back/rt_image.c` | 解析**内嵌**的 `cosmicrt` 运行时镜像（段表、导入目录、RVA 访问） |
+| `back/rt_payload.c` | 暴露构建期生成的 `rt_payload.inc`（把 cosmicrt 镜像作为字节数组编进 `cosmic.exe`） |
+| `rt/rt_exports.c` | AOT 机器码能调的 C ABI：`cosmic_rt_vm_new` / `cosmic_rt_run` / `cosmic_rt_bad_pc` / `cosmic_rt_boot_*` |
+| `rt/rt_jit_stubs.c` | 镜像里没有 JIT 与发射器，给 `vm.c` 的 `vm_jit_*` 提供空桩 |
+| `cmake/gen_rt_abi.cmake` | 构建期从 `cosmicrt.map` 抽出 `RT_ADDR_<sym>`，生成 `rt_abi.inc` |
+| `back/disasm.c` | CBC1 反汇编（`cosmic dump <file>` 用） |
+
+```powershell
+.\native\build\cosmic.exe build --x64 examples\full_syntax.cos -o fs.exe
+.\fs.exe                                     # 独立运行，不需要 cosmic.exe
+```
+
+### 2.2 产物布局：自带代码 + 内嵌字节码 + 内嵌运行时
+
+生成的 exe **不依赖任何外部 DLL/文件**，一个文件里塞了三样东西：
+
+```
+[ 我们的 .text  (2MB 槽) ]  入口桩 + 生成的 x86-64 代码（每条字节码一个标签）
+[ 我们的 .rdata (2MB 槽) ]  pc_map、常量、rt 镜像的固定 RVA 指针表
+[ cosmicrt 镜像（整体平移） ]  CBC1 字节码 + VM（value/builtins/dll）+ GUI 平台层 + 它的导入表
+[ kernel32 ExitProcess 桩 ]
+```
+
+* `cosmicrt` 是一个用 gcc `-nostartfiles -Wl,--image-base,0x140400000 -Wl,--section-alignment,0x200000`
+  链接出来的**固定 RVA** PE 镜像（`native/CMakeLists.txt` 的 `cosmicrt` 目标 + `-Wl,-Map`）。
+  构建期编进 `cosmic.exe`；AOT 编译时把它整段平移到输出镜像里，**绝对地址不变**，
+  只把导入描述符/ILT/IAT 里的 RVA 手动 `+shift` 修补。
+* Windows loader 要求段链在 `SectionAlignment` 粒度上**连续**（有空洞 `CreateProcess` 直接
+  返回 193 `ERROR_BAD_EXE_FORMAT`），所以整个镜像统一用 2MB 对齐、我们的两段放在 blob 前面两个槽位。
+  `raw_size == 0` 的段必须把 `PointerToRawData` 置 0，否则同样 193。
+* 限制：生成的代码与 rdata 各 < 2MB（够放几千行源码的字节码）。
+
+### 2.3 生成代码的形状：平坦 dispatch + 单步解释器兜底
+
+* 寄存器约定：`rbx = Vm*`，`r12 = 栈顶指针 (Value*)`，`r15 = vm->stack` 基址；
+  每次调运行时前后做 `sp` 同步（`Value` 24 字节的除法/乘法）。
+* 入口桩：`boot_begin` → `cosmic_rt_vm_new(内嵌 CBC)` → `cosmic_rt_run(vm, entry, pc_map, code_base, &exit_code)` → `boot_end` → `ExitProcess(exit_code)`。
+* `cosmic_entry`：按 `vm->pc` 查 `pc_map` 直接 `jmp` 到对应标签（就是平坦 dispatch）；pc 非法走 `cosmic_rt_bad_pc`。
+* **快路径**直接内联或用 `vm_do_*` 辅助（语义与 `exec_loop` 完全一致，可 `vm_fail` 长跳）：
+  `push_i64/push_f64/pop/dup/swap` 内联；`load/store local|upval|global|soft|match_status|load_last`→ `vm_do_*`；
+  算术/位运算/比较 → `vm_do_binary(op)`；`and/or/not` → `vm_do_logic`；`jmp` 原生；`jmp_if_*` 内联真值判定
+  （V_INT/V_FLOAT，NaN 按 C 语义），非数值回退单步；`call` 先 `vm_do_call_begin`，用户函数就 dispatch 到函数入口，
+  内置函数回退；`ret/ret_none` → `vm_do_ret` 后 dispatch；`exit` 内联。
+* **其余全部**（文本/数组/记录/复数/bigint/块函数/try/dog/proton/nuclear_reactor/GUI/输入输出…）走
+  `vm_exec_one`：就是解释器 `exec_loop` 的**单步模式**（`exec_loop(vm, 0, &ret, 1)` 跑一条就返回），
+  然后按新的 `vm->pc` 重新 dispatch。这样新语法永远不会"漏实现"，语义 100% 复用 VM。
+* 错误/`trap` 恢复：`cosmic_rt_run` 用 `setjmp` 循环重新调用 `cosmic_entry(vm)`，打印 `line %d: %s`（与 `cosmicvm` 同一份文案）。
+* 一个坑记在这里：`vm_do_call_begin` 返回 `int`，`-1` 判定必须用 32 位 `test eax, eax`，
+  否则高 32 位垃圾会把内置函数调用当成用户函数（曾导致 `atan(1/5)` 变成 `0.2`）。
+
+### 2.4 测试
+
+* `native/tests/test_aot_full.c`（ctest）：`examples/` 下 26 个无头示例（含 `full_syntax.cos`、`demo.cos`、
+  `atom_chain.cos`、`atom_counter.cos`、`sha256.cos`、`aes128.cos`、`gui_hello.cos` 之外的全部），
+  VM（`vm->out = tmpfile()`）与 AOT exe 的 stdout 逐字节比较 + 退出码比较；
+* `native/tests/test_x64.c`：PE 结构断言（2MB 段对齐、入口在可执行段、段连续性）、文本程序端到端、
+  损坏字节码被拒。
+
+---
+
+## 3. 混合循环 JIT（`native/vm/jit.c`）
+
+### 3.1 触发与形态
+
+解释器执行到**向后跳转**（循环回边）时调用 `vm_jit_backedge(vm, target, latch)`：
+
+1. 同一个回边累计到阈值（默认 **200**，`--jit-threshold N`）后尝试编译 `[header, latch)` 这一段；
+2. 编译前做栈深度分析与可达性检查（栈深必须自洽，否则放弃）；
+3. 只允许"能被内联成机器码"的操作码；遇到文本/数组/调用用户函数/`try` 等**整段放弃**，该循环永久留在解释器；
+4. 编译成功后该循环之后的每次进入都直接跑机器码，直到循环结束（返回 0）或 **deopt**（返回 1）。
+
+`pc → region` 指针表**首次命中回边时才分配**（v12 启动优化：不跑循环的程序启动时不为它花时间）。
+
+### 3.2 deopt：语义永远由解释器兜底
+
+deopt 时 JIT 把 `vm->pc` 指到"出问题的那条字节码"，把栈指针写回 `vm->sp`，交回解释器**重新执行这条指令**。
+所以 bigint 溢出、除零报错、文本操作数这类情况的诊断与纯解释器**完全一致**：
+
+```
+line 7: invalid math expression: division by zero      # 与 --no-jit 一字不差
+```
+
+同一区域累计 deopt 达 8 次后永久放弃（`compiled = -1`），不再尝试编译。
+
+### 3.3 调用约定与寄存器
+
+* `rbx` = `Vm *`，`r12` = `Value *`（栈顶下一个空槽），`r13` = 局部变量基址（只在用局部量时取）；
+* 序言 `push rbx/r12/r13/r14` + `sub rsp, 40`（32 字节 shadow + 对齐），因此能直接调 C 辅助函数；
+* 辅助函数：`jit_set_last`、`jit_store_global`、`jit_call_builtin`、`jit_current_locals`、`jit_bind_globals`；
+* 出口统一把 `r12` 换算回 `vm->sp` 再恢复寄存器返回（`eax` = 0 正常 / 1 deopt）。
+
+### 3.4 命令行
+
+```powershell
+.\native\build\cosmic.exe run examples\basel.cos                 # 默认开 JIT
+.\native\build\cosmic.exe run examples\basel.cos --no-jit        # 纯解释器
+.\native\build\cosmic.exe run examples\basel.cos --jit-stats     # 退出时打印 JIT 统计
+.\native\build\cosmic.exe run examples\basel.cos --jit-threshold 50
+```
+
+`--jit-stats` 输出示例：`[jit] compiled=1 execs=1 deopts=0 threshold=200`。
+调试：`COSMIC_JIT_DEBUG=1`、`COSMIC_JIT_DUMP=<file>`。
+
+---
+
+## 4. 亚毫秒启动
+
+### 4.1 口径
+
+**进程内**：从我们自己的 `main` / AOT 入口桩的第一条指令，到**第一条用户字节码**开始执行（`first_insn` 埋点）。
+进程创建（Windows 上 13–23 ms，与 hello world 同级）不算在内，但会作为参考一起打印。
+
+计时埋点：`native/common/boot.h`（`COSMIC_BOOT_TRACE=1` 或 `--boot-trace`），
+`cosmic`/`cosmicvm` 支持 `--boot-trace`，AOT exe 用 `COSMIC_BOOT_TRACE=1`。
+
+```powershell
+.\native\build\cosmic.exe run examples\basel.cos --boot-trace
+$env:COSMIC_BOOT_TRACE='1'; .\fs.exe
+python scripts\bench_startup.py --repeat 7        # 断言稳态三条路径都 < 1ms
+```
+
+### 4.2 数字（`scripts/bench_startup.py`，同机中位数）
+
+| 路径 | entry → first_insn |
+| --- | --- |
+| `cosmic run tiny.cos`（<4KB，直接编） | **0.23 ms** |
+| `cosmic run examples/sha256.cos`（59KB，字节码缓存命中） | **0.67 ms**（I/O 抖动时 0.9 ms） |
+| `cosmicvm tiny.cbc` | **0.18 ms** |
+| x64 AOT exe（`tiny.exe`） | **0.028 ms** |
+| x64 AOT exe（`examples/full_syntax.cos`，32KB 源） | **0.11 ms** |
+| `cosmic run` 冷编译（无缓存，tiny） | 0.25 ms |
+
+进程级参考墙钟：`cmd /c exit` 22 ms、gcc hello 13 ms、AOT exe 12 ms、`cosmic run` 16 ms。
+大源文件**首次**编译（`examples/full_syntax.cos`，含 `#%include`，不走缓存）约 8 ms，之后每次运行都不是这个数。
+
+### 4.3 具体做了什么
+
+1. **AOT 不再逐个语法翻译**，靠内嵌 `cosmicrt` + 单步解释器兜底，入口到第一条指令只要建 `Vm` + 预分配栈（0.025 ms）；
+2. **`cosmic run` 字节码缓存**：`%LOCALAPPDATA%\CosmicASM\cache\<fnv1a64(源)>_<版本>.cbc`（无 `LOCALAPPDATA` 时退 `XDG_CACHE_HOME`/`HOME`/`TEMP`）。
+   源里含 `#%include`/`#include` 的**不缓存**（跨文件依赖不在 key 里）；`--no-cache` 可关。
+   * 缓存目录**只在写入时** `mkdir_p`，命中路径一次 `stat` 都不做（直接开文件，失败就当未命中）；
+   * 源 < 4KB 时**不走缓存**（编译比再读一个文件便宜，实测拐点附近），并且这条路径只读一次源；
+   * 命中路径只读一次源（拿 hash）+ 一次 `.cbc`。两次文件打开在 Windows 上就是 ~0.5 ms，
+     所以 59KB 那种大源命中也在 1 ms 以内。
+3. **文件读取换成直接 Win32**（`CreateFileA` + `GetFileSizeEx` + `ReadFile`），比 `fopen`+`fseek/ftell/rewind/fread` 便宜约 1/3，
+   而它正好在启动路径上（读源 + 读缓存）；
+4. **GUI 平台层懒加载**（`native/gui/gui_platform.c`）：15 个 user32 + 1 个 gdi32 导出改成
+   `LoadLibraryA` + `GetProcAddress` 表，首次 `gui_platform_open` 才解析。
+   结果：`cosmic.exe`/`cosmicvm.exe`/AOT exe 的导入表里**没有 USER32/GDI32**（静态导入 GUI DLL 曾让进程启动多 ~6 ms）；
+5. **JIT `pc → region` 表按需分配**（见 3.1）；
+6. `cosmic.exe` / `cosmicvm.exe` 都加了 `--boot-trace`，`boot_trace_mark` 在 AOT 机器码里也是同一条路径（未启用时不打输出）。
+
+---
+
+## 5. 基准（`scripts/bench_v12.py`）
+
+200,000 次 `sum += i` 的 float64 循环（同机、同进程重复取值中位数）：
+
+| 路径 | 时间 | 相对解释器 |
+| --- | --- | --- |
+| CBC1 解释器（`--no-jit`） | 0.161 s | 1.00x |
+| 混合循环 JIT（`--jit`） | 0.030 s | **5.3x** |
+| x64 AOT（`build --x64` 产物，全语法版） | 0.162 s | 1.2x |
+
+**AOT 全语法版是个诚实的取舍**：支持全部语法的代价是"只有分发内联"。
+生成代码里真正内联的是 `push/pop/dup/swap`、`jmp`、`jmp_if_*`（真值快判）和 `exit`；
+算术/比较走 `vm_do_binary`，全局/局部/upvalue 走 `vm_do_*`（每次按名字查 `VarDef`），
+`set_last`（按 precision 取整）、`match_status` 也是辅助函数 —— **和解释器执行的是同一份代码**，
+所以数值热循环只比解释器快一点（约 1.2x）。
+上一版那个"float64 子集"能到 7.1x，是因为它把浮点算术、全局变量缓存槽（`bind_globals`）
+全部内联成 xmm/内存直取，代价是 91 个操作码只放行 43 个。
+**要跑数值热循环请用 JIT（`cosmic run`，默认就开），要"一个 exe 跑全部语法 + 最快启动"请用 AOT。**
+下一步的优化方向是把 `jit.c` 里的 Value 内联发射（含全局缓存槽与 deopt 回 `vm_exec_one`）搬进 AOT，
+用 `test_aot_full` 的对拍兜住语义。
+
+真实例子 `examples/basel.cos`：解释器 3.45 s / JIT 2.04 s / AOT 2.74 s（同一台机器）。
+
+```powershell
+python scripts\bench_v12.py --iterations 200000 --repeat 3
+python scripts\bench_v12.py --check-only      # 只对拍三条路径的输出
+```
+
+---
+
+## 6. 这一版顺手修掉的 bug
+
+* `pad_left` 内置：结果缓冲没清零 → 读未初始化内存（JIT/解释器输出不同），改成显式 `used` 游标；
+* `round_to_precision` / JIT 取整 / AOT 取整三处统一加整数值快路径（性能，语义不变）；
+* `exec_loop` 的单步模式**不能**做成 `Vm` 字段（嵌套 `run_block` → `vm_call_func` → `exec_loop` 会误触发），
+  只能是参数，且只由 `vm_exec_one` 传 1。
+
+---
+
+## 7. 版本与兼容性
+
+* 版本号统一 **4.0.0**，代号 **Tabby Cat**（`cosmic version`、`cosp`、`libcosmic`、Python `cosmic_cli.__version__`、C 安装器）；
+  （v12.1 把版本号推进到 4.1.0，代号不变；CBC1 头部 `target` 也在 v12.1 新增了 portable 取值，见
+  [v12.1-embed-vm.md](#v121--跨平台可嵌入虚拟机--产物独立发行410--tabby-cat)）
+* C11 后端仍然冻结（v11.1 为最后一版），`--legacy-c` 开关与警告文案不变；
+* 字节码格式（CBC1）、`cosp` 索引、GUI `.cgui`、IDE 插件体系均无变化；
+* AOT 现在**没有语法子集**：编不过只可能是字节码本身损坏（`test_x64` 覆盖这个断言），
+  或者代码/rdata 超过 2MB 段槽上限。
+
+---
+
+# v12.1 — 跨平台可嵌入虚拟机 + 产物独立发行（4.1.0 / Tabby Cat）
+
+v12.1 做两件事：
+
+1. **可嵌入的虚拟机**：新增纯虚拟机层的库 `cosmic_vm`（静态 + 动态）和公开头文件
+   `native/include/cosmic/vm.h`。API 是**值级**的——宿主给 C 值、拿 C 值，**不碰操作数栈**，
+   也不必像 Lua 那样自己写「压参数/取返回值/管栈深」的胶水代码。
+2. **编译产物不再进仓库**：`native/build`、`dist`、`*.exe/.cbc/.zip/.msi` 一律 `.gitignore`；
+   新增 `.github/workflows/release.yml`（tag `v*` 触发）把工具链和嵌入库打包成 Release 资产。
+
+平台：**win-x64 + linux-x64**。
+
+---
+
+## 1. 跨平台字节码：`TARGET_PORTABLE`
+
+* 头部 `target` 字段（偏移 12）新增取值 `0` = portable；
+* `cosmic build` / `cosmicc` **默认**写 `0`，同一份 `.cbc` 在 win-x64 与 linux-x64 的 VM 上都能跑；
+* 需要钉死宿主平台时用 `--target host`（`cosmic build --target host x.cos`、`cosmicc --target host x.cos`）；
+* `vm_load` 接受 `TARGET_PORTABLE` 或与宿主一致的 `TARGET_WIN64/TARGET_LINUX64`，其它值仍报
+  `this bytecode was compiled for a different platform target`；
+* `CBC_VERSION` 仍是 `1`：新增的是**取值**，旧的宿主 target `.cbc` 不受影响。
+
+> portable 只保证**字节码与平台无关**；`cdll` / `cdll_status` 这类运行期能力仍取决于宿主与平台。
+
+---
+
+## 2. 可嵌入虚拟机
+
+### 2.1 组成
+
+| 文件 | 说明 |
+| --- | --- |
+| `native/include/cosmic/vm.h` | 公开头（纯 C99，不依赖任何内部头） |
+| `native/embed/cosmic_vm.c` | API 实现：`struct CosmicVm`、值转换、钩子、错误 |
+| `native/vm/vm.h\|vm.c` | `Vm` 新增 `VmHostHooks host` 字段；`OP_PRINT` / `ask` / `OP_BASH` / `OP_CALL` 四处加「有钩子走钩子」分支（未设置时行为逐字节不变） |
+| 构建目标 | `cosmic_vm`（静态）、`cosmic_vm_shared`（`cosmic_vm.dll` / `libcosmic_vm.so`） |
+
+嵌入库**只含虚拟机层**：`vm/{vm,value,builtins,dll,jit}.c` + `arch/x64.c` + `back/disasm.c` +
+`common/*` + `gui/*` + `embed/cosmic_vm.c`。**不含前端/编译器/AOT 后端** —— 所以很小，也不带编译期依赖。
+
+### 2.2 最小心智模型
+
+```c
+#include "cosmic/vm.h"
+
+CosmicVm *vm = cosmic_vm_new();                       /* 一个实例 = 一份隔离的执行上下文 */
+CosmicHooks hooks = { NULL, on_write, NULL, NULL };   /* 输出/输入/外部命令都是回调 */
+cosmic_vm_set_hooks(vm, &hooks);
+cosmic_vm_register(vm, "host_add", host_add, NULL);   /* 宿主导出函数给 .cos 调用 */
+cosmic_vm_load(vm, cbc_bytes, cbc_len);               /* 或 cosmic_vm_load_file(vm, "x.cbc") */
+cosmic_vm_run(vm, NULL);                              /* 跑入口；失败看 last_error() */
+cosmic_vm_free(vm);
+```
+
+宿主调用 `.cos` 函数（**没有栈**）：
+
+```c
+CosmicValue *args[2] = { cosmic_value_int(20), cosmic_value_int(22) };
+CosmicValue *out = NULL;
+int rc = cosmic_vm_call(vm, "add", (const CosmicValue *const *)args, 2, &out);
+if (rc == COSMIC_OK) printf("%lld\n", (long long)cosmic_value_as_int(out, &ok));
+```
+
+宿主导出的 C 函数：
+
+```c
+static int host_add(CosmicVm *vm, void *ud,
+                    const CosmicValue *const *args, size_t argc, CosmicValue **result) {
+    int ok = 0;
+    int64_t a = cosmic_value_as_int(args[0], &ok);
+    if (!ok) { cosmic_vm_raise(vm, "host_add expects numbers"); return 1; }
+    *result = cosmic_value_int(a + 1);
+    return 0;                       /* 0 = 成功，*result 归 VM 所有 */
+}
+```
+
+`cosmic_vm_raise()` 会变成一条普通的 `.cos` 运行时错误：带行号、能被 `try`/`catch` 捕获、
+文案进 `cosmic_vm_last_error()`。
+
+### 2.3 API 一览
+
+**生命周期**
+
+| 函数 | 说明 |
+| --- | --- |
+| `CosmicVm *cosmic_vm_new(void)` | 新建实例 |
+| `void cosmic_vm_free(CosmicVm *)` | 释放 |
+| `int cosmic_vm_load(CosmicVm *, const void *bc, size_t len)` | 加载/重载字节码（字节会被复制） |
+| `int cosmic_vm_load_file(CosmicVm *, const char *path)` | 从文件加载 |
+| `int cosmic_vm_reset(CosmicVm *)` | 用同一份字节码重新开始（宿主函数保留） |
+| `int cosmic_vm_run(CosmicVm *, int *exit_code)` | 跑入口点；`exit N` 的 N 写进 `*exit_code` |
+
+**调用 / 全局变量**
+
+| 函数 | 说明 |
+| --- | --- |
+| `int cosmic_vm_call(vm, "name", args, argc, &out)` | 按名字调用顶层函数；`_UNKNOWN_FUNCTION` / `_INVALID_ARG` 明确区分 |
+| `int cosmic_vm_has_function(vm, "name")` / `int cosmic_vm_function_arity(vm, "name")` | 查询函数 |
+| `cosmic_vm_set_global` / `cosmic_vm_get_global` / `cosmic_vm_has_global` | 读写全局变量 |
+
+**宿主函数 / 钩子 / 选项**
+
+| 项 | 说明 |
+| --- | --- |
+| `cosmic_vm_register(vm, "name", fn, userdata)` | 宿主导出函数；`cosmic_vm_unregister` 撤销 |
+| `cosmic_vm_raise(vm, "msg")` | 在宿主函数里报错（长跳，不返回） |
+| `CosmicHooks{ userdata, write, read_line, exec }` | `write`：`print`；`read_line`：`ask`；`exec`：`bash` 语句。全 `NULL` = 默认行为（stdout/stdin/popen） |
+| `cosmic_vm_set_hooks(vm, &hooks)` | 传 `NULL` 恢复默认 |
+| `cosmic_vm_set_option(vm, COSMIC_OPT_*, value)` | 见下表 |
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `COSMIC_OPT_ALLOW_EXTERNAL` | `0` | 嵌入默认**禁用**外部命令；开之前记得设置 `exec` 钩子 |
+| `COSMIC_OPT_NO_INPUT` | 自动 | 没有 `read_line` 钩子时视为 `no input`，`ask` 报错 |
+| `COSMIC_OPT_MAX_LOOP_ITERATIONS` | `0` | 执行块循环上限（0 = 不限） |
+| `COSMIC_OPT_JIT` / `_JIT_THRESHOLD` | `0` / `200` | 混合 JIT 默认关，宿主显式打开 |
+| `COSMIC_OPT_PRECISION` | 字节码头 | 浮点格式化有效位数 1..17 |
+
+**错误 / 诊断**
+
+| 函数 | 说明 |
+| --- | --- |
+| `cosmic_vm_last_error(vm)` | `"line N: msg"` 或纯消息；没有错误时 `NULL` |
+| `cosmic_vm_last_error_line(vm)` | 行号（0 = 未知） |
+| `cosmic_vm_exit_code(vm)` | 最近一次 `exit N` |
+| `cosmic_status_string(status)` | 状态码 → 英文说明 |
+
+状态码：`COSMIC_OK`、`COSMIC_ERR_INVALID_ARG`、`_IO`、`_BAD_BYTECODE`、`_RUNTIME`、
+`_UNKNOWN_FUNCTION`、`_NOT_LOADED`、`_BUSY`、`_OUT_OF_MEMORY`、`_UNSUPPORTED`。
+
+**值**（`CosmicValue` 是不透明句柄）
+
+* 构造：`cosmic_value_none/int/float/bool/text/text_len/complex/bigint/bytes/array/matrix/record`
+* 组合：`cosmic_value_record_set(rec, index, value)`（复制语义）、`cosmic_value_record_get(rec, index)`（返回新值）
+  —— 记录是**位置化**的（字段名只存在于编译期）
+* 检视：`cosmic_value_tag`、`as_int`、`as_double`、`as_complex`、`as_text`（借用指针）、`as_bool`、
+  `count`、`array_at`、`is_matrix`、`bytes_data`（借用指针）、`cosmic_value_to_string`（`cosmic_free` 释放）
+* 释放：`cosmic_value_free`
+
+### 2.4 所有权与线程约定
+
+* `cosmic_value_*` 构造函数返回**归调用者所有**的值；`cosmic_vm_call` / `cosmic_vm_get_global` /
+  `cosmic_value_record_get` / `cosmic_value_copy` 返回的也是归调用者所有的值。
+* 回调里收到的 `const CosmicValue *` 是**借用视图**，只在这次回调期间有效；需要留存就 `cosmic_value_copy`。
+* 宿主函数返回 0 时，`*result` 的所有权交给 VM（VM 复制走内容后释放）。
+* 两个 `CosmicVm` 互不共享任何状态（连全局变量、宿主函数表都是各自的）；
+  同一个 `cosmic_vm_call` 里重入（宿主函数里再调 `.cos`）是支持的——见 `test_embed` 的 `host_chain` 用例。
+* 同一个实例**不能**并发线程调用（`cosmic_vm_run` 重入会返回 `COSMIC_ERR_BUSY`）；多线程 = 多实例。
+* 返回 `const char *` / `const unsigned char *` 的接口都是借用指针，生命周期到下一次操作该值或释放它为止。
+
+### 2.5 构建
+
+```powershell
+cmake -S native -B native\build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build native\build
+```
+
+产物：`libcosmic_vm.a`（静态）、`cosmic_vm.dll` / `libcosmic_vm.so`（动态，soname `libcosmic_vm.so.1`）。
+
+> 没有 `ar` 的极简 MinGW 工具链（只有 `as`/`ld`）会跳过静态库并打一条 CMake 警告；
+> 传 `-DCMAKE_AR=<ar 路径>` 即可，动态库不受影响。
+> `-DCOSMIC_EMBED_NO_JIT=ON` 可以把 JIT 也去掉（走 `rt/rt_jit_stubs.c`，产物更小）。
+
+测试：`native/tests/test_embed.c`（ctest `test_embed`），只 include 公开头 + 链接 `cosmic_vm`：
+
+* 输出/输入/外部命令三个钩子；默认禁外部命令；选项 set/get；`reset` 重跑
+* `cosmic_vm_call` 传 int/float/text/array/record 并取回值；arity / 未知函数报错
+* 宿主函数（回值、raise、被 `try` 捕获、注销后变 unknown function）
+* 全局变量读写；错误行号与文案；`exit N` 退出码
+* 两个实例隔离 + 宿主函数里重入；portable 字节码 + 异平台 target 被拒
+
+### 2.6 v15 IDE ABI：全链编译 + 可停止嵌入 VM
+
+> **推荐入口（v15+）**：完整的 `CosmicSession` 高层嵌入 ABI 在 `native/include/cosmic/runtime.h`，实现在 `libcosmic_core.dll`。宿主只提供**表和声明**（回调表、宿主函数声明表、运行选项），预处理、编译、优化、字节码、line map、诊断、VM、AOT、停止、工作目录/argv 与全部内存生命周期都由原生会话拥有；宿主不分配/释放任何原生缓冲，也不需要像 Lua C API 那样维护栈、引用或错误保护。CosmicIDE 已迁移到该 ABI。
+>
+> ```c
+> #include "cosmic/runtime.h"
+>
+> CosmicHostTable host = { .struct_size = sizeof(host), .write = on_write };
+> CosmicRunOptions opts = { .struct_size = sizeof(opts), .opt_level = 2 };
+> CosmicSession s = cosmic_session_new(&opts, &host); /* 立即复制表/选项，之后宿主可丢弃 */
+> if (s) {
+>     int status = cosmic_session_compile_and_run(s, "main.cos");
+>     const CosmicRunResult *r = cosmic_session_result(s);
+>     if (status == COSMIC_RUN_RUNTIME_ERROR) {
+>         /* 已由会话内部 line map 映射回原始文件/行 */
+>         fprintf(stderr, "%s:%d: %s\n", cosmic_result_error_file(r),
+>                 cosmic_result_error_line(r), cosmic_result_error_message(r));
+>     }
+>     cosmic_session_free(s); /* 唯一释放入口；重复 free/旧句柄安全返回错误 */
+> }
+> ```
+>
+> | 函数 | 说明 |
+> | --- | --- |
+> | `cosmic_session_new(options, host)` | 复制表/选项/argv/working_dir；`CosmicSession` 是不透明代际句柄（非裸指针），0 无效 |
+> | `cosmic_session_compile(path)` / `compile_source(path, src, len)` | 原生完成 include/HOP 预处理、严格检查、优化与 CBC1 序列化；返回 0 成功 / 1 诊断 / 负值参数或句柄错误 |
+> | `cosmic_session_check(path)` / `preprocess(path)` | 仅检查 / 仅展开；预处理文本与 line map 由会话持有 |
+> | `cosmic_session_build_exe(path, out)` | 进程内编译 + AOT 生成 win-x64 可执行文件 |
+> | `cosmic_session_run()` / `compile_and_run(path)` / `reset()` / `request_stop()` | 在会话内部创建/释放 VM；`request_stop` 可跨线程调用；失败/停止后会话可直接复用，无需手动 reset |
+> | `cosmic_session_diagnostic*` / `cosmic_diagnostic_*` | 借用诊断视图；在 `cosmic_session_free()` 前始终有效（append-only 快照，后续 compile/run 不会使旧指针失效） |
+> | `cosmic_session_result()` / `cosmic_result_*` | 借用运行结果：状态、退出码、已映射的 error_file/error_line/error_column/message |
+> | `cosmic_session_preprocessed_text()` / `bytecode()` / `line_map_count()` / `map_line()` | 借用预处理文本、字节码与 line map 查询 |
+> | `cosmic_session_call(name, args, argc, out)` | 宿主按 `CosmicValueSpec` 借视图调用 `.cos` 函数，结果深拷贝进会话 arena |
+> | `cosmic_run_once(path, host, options, summary)` | 一次性便利入口：内部 new/compile_and_run/free，摘要写入宿主定长缓冲区 |
+>
+> **容错约定（比 Lua 更宽容）**：
+> * 所有表/选项按 `struct_size` 读取：半截表、NULL 表、缺失字段都有安全默认值；非法宿主函数声明（空名/NULL 回调/重复名）跳过；`struct_size` 之外的字段不会被读取。
+> * 所有 API 不抛异常、不 longjmp 穿透宿主；宿主回调返回非 0 变成普通可捕获的 Cosmic 运行时错误；托管回调 thunk 内部捕获所有异常。
+> * 宿主函数参数是只读 `CosmicValueSpec` 借用视图，宿主把结果写到栈上 `result`（`text`/`bytes`/`array`/`fields` 由 VM 在回调返回后立即深拷贝进 arena；宿主必须保证返回指针在回调返回时仍然有效，例如静态/会话 userdata 缓冲区，不能指向已返回的局部栈帧）；不需要任何 `cosmic_value_*` 构造函数或 `cosmic_value_free`。
+> * 回调失败、编译失败、运行失败、重复编译/运行、忘记 reset、跨线程 stop、重复 free/旧句柄——都不崩溃、不留下半初始化状态；停止标志在每次 run 开始时清除。
+> * `working_dir` 在 run 期间设置并在结束/失败/stop 后自动恢复；`argv`、宿主字符串和表全部在 `new` 时复制。
+> * 诊断、结果、预处理文本、line map、字节码都放在会话 arena，只有 `cosmic_session_free()` 让视图失效。
+>
+> **低层/兼容接口保留**：`cosmic_vm.dll` 仍是轻量纯字节码 VM（`cosmic/vm.h`，`CosmicVm *`/`CosmicValue *` 所有权 API），`cosmic_ide_*` JSON 编译/检查/预处理/AOT 接口（`native/include/cosmic/ide.h`）与旧 `cosmic_check_file`/`cosmic_compile_file`/`cosmic_vm_run_file` 继续可用，但新宿主应优先使用 `CosmicSession`。`CosmicSession` 在 `libcosmic_core.dll`，不要求把前端塞进 `cosmic_vm.dll`。
+>
+> **可停止嵌入 VM**：
+>
+> ```c
+> /* 可在另一线程调用；解释器在循环/调用/sleep 处检查，cosmic_vm_run 返回 COSMIC_ERR_STOPPED (-10)。
+>  * CosmicSession 对应 cosmic_session_request_stop(session)，由会话内部转发给当前 VM。 */
+> int cosmic_vm_request_stop(CosmicVm *vm);
+> ```
+>
+> * `cosmic_vm_load` / `cosmic_vm_reset` 清除停止状态；`cosmic_status_string(COSMIC_ERR_STOPPED)` = `"execution stopped"`。
+> * 协作式停止检查位于解释器执行路径；若宿主开启 `COSMIC_OPT_JIT=1`，默认不保证能中断已编译的 JIT 循环（IDE 默认保持 JIT 关闭；`CosmicRunOptions.jit` 默认 0）。
+>
+> **旧版 `cosmic/ide.h` 兼容函数**（返回缓冲区仍需 `cosmic_ide_free()`；新代码优先 `CosmicSession`）：
+>
+> | 函数 | 说明 |
+> | --- | --- |
+> | `cosmic_ide_compile_file(path, opt, strict, host_target, &bytes, &len, &line_map_json, &diag_json)` | 进程内编译；`opt=0..2`、`strict=0/1`（覆盖 `#%strict = off`）、`host_target=0/1`；返回 CBC1 字节码、展开行→原文件/原行 line map 与诊断 |
+> | `cosmic_ide_check_file(path, opt, strict, &diag_json)` | 仅检查，返回结构化诊断 JSON `{"diagnostics":[{"file","line","column","severity","message"}]}` |
+> | `cosmic_ide_preprocess_file(path, &text, &line_map_json, &diag_json)` | 展开 `#%include` 与 HOP 后的源文本 + line map（供 IDE “查看预处理结果”） |
+> | `cosmic_ide_build_exe_file(path, opt, strict, out_path, &diag_json)` | 进程内调用 AOT，生成 win-x64 可执行文件 |
+>
+> `line_map_json` 是 `[{"gen":1,"file":"...","line":1}, ...]`，`gen` 为展开/摊平后的 1-based 行号；编译诊断已映射回原文件行，运行期错误可用该 map 把 `cosmic_vm_last_error_line()` 映射回原文件行（列号首版近似为 1）。
+>
+> 测试：`native/tests/test_session.c`（表复制、容错句柄、旧快照持久化、include+HOP 映射、strict/opt/cwd/argv、宿主函数、`session_call`、跨线程 stop/recovery、`run_once`）、`native/tests/test_embed.c`（stop/reset）与 `native/tests/test_ide_abi.c`（旧 ABI 兼容）。最小宿主示例见 `native/embed/embed_session_demo.c`（只填 `CosmicHostTable`/`CosmicRunOptions`，其余全部由会话处理）。
+--- | --- |
+| `cosmic_ide_compile_file(path, opt, strict, host_target, &bytes, &len, &line_map_json, &diag_json)` | 进程内编译；`opt=0..2`、`strict=0/1`（覆盖 `#%strict = off`）、`host_target=0/1`；返回 CBC1 字节码、展开行→原文件/原行 line map 与诊断 |
+| `cosmic_ide_check_file(path, opt, strict, &diag_json)` | 仅检查，返回结构化诊断 JSON `{"diagnostics":[{"file","line","column","severity","message"}]}` |
+| `cosmic_ide_preprocess_file(path, &text, &line_map_json, &diag_json)` | 展开 `#%include` 与 HOP 后的源文本 + line map（供 IDE “查看预处理结果”） |
+| `cosmic_ide_build_exe_file(path, opt, strict, out_path, &diag_json)` | 进程内调用 AOT，生成 win-x64 可执行文件 |
+
+`line_map_json` 是 `[{"gen":1,"file":"...","line":1}, ...]`，`gen` 为展开/摊平后的 1-based 行号；编译诊断已映射回原文件行，运行期错误可用该 map 把 `cosmic_vm_last_error_line()` 映射回原文件行（列号首版近似为 1）。
+
+可停止嵌入 VM 新增：
+
+```c
+/* 可在另一线程调用；解释器在循环/调用/sleep 处检查，cosmic_vm_run 返回 COSMIC_ERR_STOPPED (-10)。 */
+int cosmic_vm_request_stop(CosmicVm *vm);
+```
+
+* `cosmic_vm_load` / `cosmic_vm_reset` 清除停止状态；`cosmic_status_string(COSMIC_ERR_STOPPED)` = `"execution stopped"`。
+* 协作式停止检查位于解释器执行路径；若宿主开启 `COSMIC_OPT_JIT=1`，默认不保证能中断已编译的 JIT 循环（IDE 默认保持 JIT 关闭）。
+* 测试：`native/tests/test_embed.c`（stop/reset）与 `native/tests/test_ide_abi.c`（选项/诊断/源码映射/预处理/AOT）。
+
+---
+
+## 3. 产物独立发行（GitHub Releases）
+
+仓库里**只有源码**。产物由 CI 打包上传 Release：
+
+```
+cosmic-<ver>-<platform>.zip|tar.gz          cosmic / cosmicc / cosmicvm / cosp（win 加 cosmic-setup.exe）+ LICENSE + README + docs
+cosmic-embed-<ver>-<platform>.zip|tar.gz    include/cosmic/vm.h + lib/（静态+动态）+ lib/cmake/cosmic_vm/cosmic_vmConfig.cmake + examples/embed_demo.c
+SHA256SUMS.txt                              所有归档的 sha256
+```
+
+* `.github/workflows/release.yml`：`push tag v*` 或手动触发；win-x64 + linux-x64 两平台构建 → `ctest` →
+  `scripts/package_release.py` 打包 → 上传 artifact → 第二个 job 汇总校验和并创建 Release（`GITHUB_TOKEN` + `contents: write`）。
+  打 tag 时会校验 `vX.Y.Z` 与 `cosmic --version` 一致（`scripts/check_release_version.py`）。
+* `scripts/package_release.py`：本地也能跑。
+  ```powershell
+  python scripts\package_release.py --platform win-x64 --native-dir native\build --out dist
+  python scripts\package_release.py --platform win-x64 --embed-only
+  ```
+  版本/代号从 `cosmic --version` 解析（不硬编码），归档时间戳固定，同一输入两次打包哈希一致。
+* `scripts/get_cosmic.sh` / `scripts/get_cosmic.ps1`：查 `releases/latest` → 下载匹配本平台的
+  `cosmic-*-<platform>.*` → 解包到指定目录。
+* 嵌入库的 CMake 包配置（发布包里的 `lib/cmake/cosmic_vm/cosmic_vmConfig.cmake`）：
+  ```cmake
+  find_package(cosmic_vm REQUIRED)
+  target_link_libraries(app PRIVATE cosmic_vm::cosmic_vm_shared)  # 或 cosmic_vm::cosmic_vm（静态）
+  ```
+* `.gitignore` 兜底：`dist/ artifacts/ native/build/ *.zip *.tar.gz *.msi *.pack *.dll *.dll.a *.a *.lib`，
+  再加上本机临时目录 `tmp_*/`、`fuzz_report*.json`；CI 的 native 任务里断言 `git ls-files` 不含这些二进制。
+
+---
+
+## 4. 顺带修掉的一个 bug
+
+* 前端把 `ask ({name})` 的变量名丢了（`OP_ASK` 拿到的是空名字，输入被写进一个叫 `""` 的变量）。
+  v12.1 按 Python 解释器的语义补上：`ask ({name})` / `ask ({name}) (<{prompt}>)` 都正确取 `{name}`。
+  （`test_embed` 的输入钩子用例就靠它。）
+
+---
+
+## 5. 版本
+
+* 版本号 **4.1.0**，代号沿用 **Tabby Cat**：`cosmic --version`、`cosp`、`cosmic-setup`、`libcosmic`、
+  Python `cosmic_cli.__version__` 与相关测试断言、`cosmic_vm_version_string()`。
+* `cosmic_core`（全链 DLL，IDE 用）保持不变，继续导出原有三个函数。
+
+---
+
+# v12.2（4.2.0）— 编译器自举
+
+> **v14 说明**：本章的 Python 参考解释器 oracle / `parity_v11.py` 对拍已随解释器删除而失效；当前语义基准是 `-O0` 原生 VM 与 stage0↔stage1 逐字节对拍，历史事实保留如下。
+
+
+v12.2 把前端（`.cos → CBC1` 编译器）**用 Cosmic ASM 自己重写**：`native/front/asm/cosmicc.cos` 与 C 版
+`cosmicc` **逐字节等价**（同一份源码两边产出的 `.cbc` 完全相同），并且能编译自己、到达固定点
+`stage1.cbc == stage2.cbc`。C 版 `cosmicc` 与 CMake 保留为 **stage0**（种子）与回退路径。
+
+## 进度
+
+| 里程碑 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | VM / Python 侧补齐自举需要的内置（含 `sha256_hex`、`file_exists`、`bytes_append` 扩容） | 完成 |
+| M1 | 差分对拍框架 + 语料（`native/tests/bootstrap/`） | 完成 |
+| M2 | 表达式：12 级优先级链、`parse_braced`、常量池 i64/f64/text/bigint、`math_run`/`if up` | 完成 |
+| M3 | 语句与控制流：`let`/`set`、`if`/`while`（break/continue）、`function`（嵌套/闭包/upvalue）、`try` | 完成 |
+| M4 | 类型与元编程：`record`/`operator`、`array`/`matrix`/`bytes`、原子族/`tape`/`cdll`、`#%` 指令、`#%include`、HOP + 中文标识符改写 | 完成 |
+| M5 | 全量等价：语料 21 个 + `examples/*.cos` 31 个（共 52 个）**逐字节一致** + 固定点 `stage2 == stage1` | 完成 |
+| M6 | stage1 的 CLI（`-o/--check/--json/--emit-pre/--target`）+ AOT argv；**AOT 产物受 v12 固定布局 2 MB 文本槽限制**（见「已知限制」） | 部分 |
+
+## 为什么先补 VM/语言能力（M0）
+
+写编译器需要几样语言原本没有的东西，v12.2 一并加进 VM（**全部向后兼容**，四处同源）：
+`vm.c/builtins.c`、`cosmicrt`（AOT 内嵌运行时）、`cosmic_vm` 嵌入库、Python 解释器 `runtime.py`（语义预言机）。
+
+| 新内置 | 语义 |
+| --- | --- |
+| `args_count()` / `args_at(i)` | 程序命令行参数个数 / 第 i 个（0 基，文本）。`cosmicvm x.cbc a b`、`cosmic run x.cbc a b` 把脚本之后的参数传进去；`--` 之后一律当程序参数。**AOT 可执行文件同样能拿到参数**（Windows 走 `GetCommandLineA`，Linux 走 `/proc/self/cmdline`） |
+| `read_bytes(path)` | 整个文件读成 `bytes`（保留 NUL，不做 BOM 处理） |
+| `write_bytes(path, bytes)` | 原样写出 `bytes`，返回写入字节数 |
+| `bytes_alloc(n)` | 申请 n 字节的 `bytes` |
+| `bytes_append(b, v)` | 追加一个字节（0..255），原地扩容并返回 `b`；**v12.2 起按容量倍增扩容**（均摊 O(1)，以前每次精确 realloc） |
+| `f64_bits(x)` / `bits_f64(u)` | `double` ↔ 8 字节小端位模式（用 `int64` 表示）；`CONST_F64` / `emit_f64` 必需 |
+| `sha256_hex(text)` | SHA-256 的 64 位小写十六进制文本；HOP 把中文标识符改写成 `zh_<前 10 位>` 时用 |
+| `file_exists(path)` | 路径存在且可打开时返回 1，否则 0（`read_bytes` 失败会让 VM 直接报错，编译器要先探路） |
+
+> `cosmicvm` 的选项仍然写在脚本路径**之前**；脚本路径之后的参数是程序参数，必要时用 `--` 显式切开。
+
+## 自举编译器 `native/front/asm/cosmicc.cos`
+
+单文件、`#%math = int64`，逐函数对照 `native/front/compile.c` + `pre.c` + `cosmicc_main.c` 移植。
+
+### 数据模型（Cosmic ASM 里怎么摆编译器状态）
+
+C 版用一个 `Compiler` 结构 + `EP` 游标 + `Scope` 链表；`.cos` 版换成：
+
+| 结构 | 表示 |
+| --- | --- |
+| 字符串 | **一根字节 arena**（`g_arena`）+ 偏移表/长度表（`g_soff`/`g_slen` 两个 u32 向量）；字符串用 **1 基 id**（0 = 无）寻址，`snew/ssub/sappend/s_eq/sbyte` 是全部接口 |
+| 列表 | `g_code`、`g_lt`、`g_funcs`、`g_spills`… 全是「u32 向量」= `bytes` 缓冲区 + `vget/vset/vpush/vlen` |
+| 标量状态 | `g_state` 的 u32 槽表（`sget/sset`，`spr/sgi` 存有符号值）；C 里的 `c->error`、`c->cur_line`、`EP` 的 `p/line/soft/op_*`、作用域栈顶、循环栈顶都在这里 |
+| 可变字符串 | 一律 `bytes`（指针语义、可变、`bytes_get` 精确 0..255），只在边界（读源、`to_number`、写文件）转 `text` |
+
+为什么不用 `text`：`strlen` 是 **Unicode 字符数**（不是字节数）、`ord` 对 ≥0x80 的单字节切片会越界读、
+`to_number` 是**整串**解析而 C 的 `atoi/atof` 是**前缀**解析、`read_text` 不去 BOM 而 C 的 `read_file_text` 去 BOM。
+逐条对齐后都是坑，所以内部统一用字节。`c_atoi_id` / `c_atof_id` 复刻 `atoi` / `atof` 的前缀语义
+（`atof` 扫出数字前缀后交 `to_number`，等价 `strtod`）。
+
+为什么状态不放 `record`：Cosmic ASM 的 `record` 是**值语义**（`set b.field = ...` 改的是副本），
+只有 `bytes` 是共享可变指针 —— 所以编译器状态是 `bytes` 缓冲区 + u32 槽表，不是结构体。
+
+### 管线
+
+```
+read_bytes → 剥 3 字节 BOM → #%include 展开（inc_rec，深度 16 + 环检测 + #%%math/precision/target 冲突检测）
+   → HOP（48 动词表 + 粒子过滤 + require_ok 注入）→ 非 ASCII 标识符改写成 zh_<sha256 前 10 位>
+   → split_lines（逐行 trim / 剥离 # 前缀）→ compile_top_sequence → serialize_out → write_bytes
+```
+
+`serialize_out` 与 C 的 `serialize()` 字节级一致：header(64) → 常量池 → 函数表 → 行表 → 代码；
+**函数名常量是在序列化时才入池的**（C 版如此：`serialize()` 里 `add_text_const(funcs[i].name)`），
+文本常量走「FNV 哈希 + 逐字节比较」查重，i64/f64 常量不查重。
+
+### 坑清单（都踩过）
+
+* `#%math = int64` 下 `/` 是**浮点除法**（VM 的 `OP_DIV` 走 double）；要整除用 `>>`/`&`。`mb_num`/`dec_str` 于是用减法找十进制位。
+* `e`、`pi`、`tau` 是解析期常量名字（先于作用域查找），局部变量**不能叫这三个名字**；`left`/`right` 在记录运算符展开期间同样被劫持。
+* 函数体里的 `push ({g} = ...)` 会被「裸调用语句」分支抢走（`push` 后面跟 `(`）——所以函数里**不能写 `push`**，
+  全局量只能顶层 `push`，或者经由 `g_state` 槽 / `bytes` 缓冲区原地改。
+* `else if` 链不被 C 版前端接受，要写嵌套 `else { if (...) }`。
+* 常量池 / 行表 / 函数表的**追加顺序**决定输出字节：行表项只在「line 变了」时追加、只对真正发射了代码的行记。
+* 循环的 break/continue 补丁、执行块的 stop 补丁都是**逻辑栈**（`g_brk`/`g_cont`/`g_stop` + 栈顶槽），
+  否则内层循环收尾时会把外层的补丁按内层的目标重写。
+* 递归下降的游标（`EP_I`）、`line_scan_at` 的 next 位置、`hop_tokenize`/`hop_try_expand` 的输出向量都**跨递归保存/恢复**。
+* `slice_ci` / `seqlit` 之类的字面量比较每次都会 `bytes_from_str`，所以热路径（常量查重、HOP 查表）改成直接读 arena 字节。
+* CRC32 手算：多项式 `3988292384`（`0xEDB88320`），初值/终值 `4294967295`，每步 `& 4294967295`。
+
+### stage1 的 CLI（与 `cosmicc_main.c` 对齐）
+
+`cosmicvm stage1.cbc -- <source.cos> [-o out.cbc] [--check] [--json] [--emit-pre] [--target portable|host]`
+
+* 省略 `-o` 时输出 `<source>.cbc`；`--check` 只验证（`--json` 时打印 `{"diagnostics":[...]}` / `{"diagnostics":[]}`）。
+* `--emit-pre` 打印 `#%include` + HOP 展开后的源文本。
+* `--target host` 用「`C:\Windows` 是否存在」区分 win-x64(1) / linux-x64(2)（`.cos` 里没有平台内置，这是启发式）。
+* 未知选项 / 缺参数 → 用法说明 + 退出码 2；编译失败 → `error: <msg>` + `  --> <file>:<line>` + 退出码 1。
+* 与 C 版唯一的有意差别：不打印 `Generated bytecode: ...`（`.cos` 没有 stderr 输出，标准输出不乱写）。
+
+## 差分对拍 `scripts/parity_bootstrap.py`
+
+```powershell
+python scripts\parity_bootstrap.py                         # 语料（递归 native/tests/bootstrap/）
+python scripts\parity_bootstrap.py --files a.cos --json     # 指定文件 / 机器可读
+python scripts\parity_bootstrap.py --examples              # 追加 examples/*.cos
+python scripts\parity_bootstrap.py --examples --self       # 再验固定点 stage2 == stage1
+```
+
+流程：`native/build/cosmicc`（stage0）把 `cosmicc.cos` 编成 `stage1.cbc`；
+`cosmicvm stage1.cbc -- <in.cos> -o out.cbc`（stage1）再编语料，与 stage0 的输出逐字节比较；
+失败样例则比较诊断文本（`error: ...` + `--> file:line`）。
+
+语料目录：`native/tests/bootstrap/{m1,m2,m3}/`（M1 的 `push/print/exit`、M2 的表达式 15 例、M3 的循环/函数 2 例）。
+
+## 等价性结果
+
+| 项 | 结果 |
+| --- | --- |
+| 语料 21 个（m1/m2/m3） | 逐字节一致 |
+| `examples/*.cos` 31 个（含 `full_syntax`、`sha256`、`aes128`、`demo`、`v7_features`、`v9_delta`） | 逐字节一致 |
+| 固定点 | `stage1.cbc == stage2.cbc`（180 257 字节） |
+| stage1 自编译耗时 | 约 4 分钟（`cosmicvm` 默认开 JIT，单核） |
+| `ctest` / `parity_v11.py` / `pytest` | 不退化 |
+
+## 已知限制
+
+* **AOT 产物超限**：`cosmic build --x64 native/front/asm/cosmicc.cos` 生成 2 598 192 字节机器码，
+  v12 输出的 PE 布局给「生成代码」只留了 2 MB 文本槽（`--section-alignment 0x200000` + 运行时镜像固定基址），
+  因此 **`cosmicc` 目前只能以 portable `.cbc` 形式自举**；要 AOT 得把布局扩成 4 MB 槽（改 `cosmicrt` 链接基址与
+  `x64_codegen.c` 的 RVA 计算），留待后续版本。
+* **性能**：自编译约 4 分钟，远高于 DoD 里 60 s 的目标。热点在 arena 的逐字节复制与「每个字节一次函数调用」的访问方式；
+  后续可以把 `sbyte`/`bytes_get` 批量化或加 `bytes_slice` 之类的内置。
+* **`#%include` 环检测**用「规整前的拼接路径」比较（C 版用 `_fullpath`/`realpath`），对 `a/../b.cos` 这类等价路径不敏感。
+* **`--target host`** 是启发式（见上）。
+
+## 版本
+
+4.2.0，代号沿用 **Tabby Cat**：`cosmic --version`、`cosp`、`cosmic-setup`、`libcosmic`、`cosmic_vm`
+与 Python CLI 的版本串一起推进；CBC1 格式、全局变量与内置列表均**无破坏性变更**。
+
+# v12.3（4.3.0）— 自举编译器的 C1 / C2 优化
+
+> **v14 说明**：C1/C2 已在 v14 扩展为优化器 v2（见文末 v14 章）；本章描述的是 v12.3 的初始版本，保留作历史参考。
+
+
+`cosmicc.cos` 增加了优化级别：`-O0`（默认，与 C 版 stage0 **逐字节相同**，现存的 52 文件对拍与固定点全部保留）、
+`-O1`（C1 窥孔）、`-O2`（C2 常量折叠 + 分支折叠 + 常量字符串拼接）。
+优化器**只写在 `.cos` 版**——C 版 `cosmicc` 继续当 stage0 种子，不重复实现；`-O1/-O2` 的产物不再与 stage0 逐字节相同，
+改成**行为等价**（同一份 `.cbc` 在 `cosmicvm` 上跑出同样的 stdout 与退出码）。
+
+## 层次与契约
+
+| 级别 | 做什么 | 等价性检查 |
+| --- | --- | --- |
+| `-O0`（默认） | 不进优化器（`make_bytecode` 直接 `serialize_out`） | 与 C 版 stage0 逐字节一致 |
+| `-O1`（C1） | 跳转规约、死代码、冗余 `MATH_MODE`、`PUSH_*;POP`、branch-over-jump | 行为等价（`--semantic`） |
+| `-O2`（C2） | C1 + 常量折叠、常量条件分支、常量字符串拼接 | 行为等价 + 体积/指令数下降 |
+
+## IR：用「发射边界」而不是操作数长度表
+
+`emit_op` 本来就知道每条指令从哪儿开始，所以优化器不需要手抄 91 条操作码的操作数长度：
+
+* `emit_op` 记 `g_ipc`（每条指令的起始 pc）与 `g_iline`（该指令的源行号）；
+* 指令 i 的字节区间就是 `[g_ipc[i], g_ipc[i+1])`（最后一条到 `code_len`）；
+* passes 只做两件事：**标 `g_ikeep[i] = 0` 删指令**、**原地改操作数**（改跳转目标 / 改 `PUSH_I64` 的 8 字节立即数 / 把 `JMP_IF_FALSE` 改成 `JMP` 或 `JMP_IF_TRUE`，都是等长的）；
+* 所有 pass 跑完之后**一次性重编码**：把保留的指令按顺序拷进 `g_newcode`、重建行表（行表用逻辑计数槽 63，`vappend` 复用缓冲），
+  再把三类 PC 重定位：`JMP`/`JMP_IF_FALSE`/`JMP_IF_TRUE` 的操作数、`OP_TRY_ENTER` 的两个目标、函数表的 `entry`
+  （`OP_JUMP` 是行号跳转，不参与重定位）。
+
+`-O0` 完全不进这段代码，所以对拍脚本不需要改。
+
+## C1 passes（`-O1`）
+
+1. **跳到下一条的 `JMP`** → 删掉（条件跳转不动：它会弹栈，删了会改栈平衡）。
+2. **跳转链折叠**：`JMP → JMP → …` 直接指向最终目标（条件跳转同理）。
+3. **branch-over-jump**（等长改写）：`JMP_IF_FALSE L1; JMP L2; L1:` → `JMP_IF_TRUE L2`（反向同理）。
+4. **相邻冗余 `MATH_MODE`**：`MATH_MODE a; MATH_MODE b` → 只留后者。
+5. **`PUSH_*; POP`** 成对删除（PUSH 常量不会失败，POP 直接丢弃）。
+6. **不可达代码**：`JMP`/`RET`/`RET_NONE`/`EXIT`/`JUMP` 之后、到下一个跳转目标（含 `try` 的 catch/finally 目标与函数入口）之前的指令全删。
+
+每条 pass 都先算一遍「这一轮谁是跳转目标」（`g_itarget`：所有跳转/条件跳转/`TRY_ENTER`/函数 `entry` 落点），
+目标处的指令不与上一条合并、也不会被死代码吞掉。
+
+## C2 passes（`-O2`）
+
+7. **常量折叠**：`PUSH_I64 a; PUSH_I64 b; OP` → `PUSH_I64 (a op b)`（要求两条 `PUSH` 与被折叠的运算都不是跳转目标）。
+   VM 语义逐条对齐：
+   * 只折 `ADD/SUB/MUL`（`|a|,|b| ≤ 2^30`，保证不触发 int64 溢出提升成 bigint）、位运算 `AND/OR/XOR`、`SHL/SHR`（移位量 0..63）、六个比较；
+   * `uint32` 模式按 VM 的“每个二元运算后回绕 32 位”做掩码；`int32` 模式不掩码（VM 也是在结束校验时报溢出，折叠前后同样报）；
+   * `#%math = bigint` 一律不折（VM 会产出 bigint 值）；`IDIV/MOD/POW` 不折（`.cos` 里 `/` 是浮点除法，floor-div 语义另写不值当）；`DIV` 不折（浮点）。
+   * 数学模式靠**线性跟踪**最近一条 `MATH_MODE` 的操作数（编译器在每个 `math_run`/`if`/`while` 条件前都会发一条 `MATH_MODE`）。
+8. **常量条件分支**：`PUSH_I64 0; JMP_IF_FALSE t` → 两条都删；`PUSH_I64 非0; JMP_IF_FALSE t` → `JMP_IF_FALSE` 改 `JMP` 并删 `PUSH`（`JMP_IF_TRUE` 对称）。
+9. **常量字符串拼接**：`PUSH_TEXT a; PUSH_TEXT b; CONCAT 2` → `PUSH_TEXT (a+b)`（`print (<{"a"} (and) {"b"}>)` 这类直接合成一个常量）。
+
+每一轮跑完所有 passes，**有变化就再跑一轮**（最多 32 轮），无变化即停，最后重编码一次。
+
+## 为什么不做「x + 0 → x」这类代数化简
+
+这门语言的二元运算在运行期才做类型转换：文本 `"5" * 1` 会被 `coerce_number` 变成数字 5，而 `x * 1 → x` 会保留文本；
+`x + 0` 对文本变量同样是数值转换而不是拼接。没有静态类型信息时这些化简都不安全，
+所以 C1/C2 只做**常量与常量之间**的折叠、以及与类型无关的控制流化简。
+
+## CLI 与后端打通
+
+```
+cosmicc <src.cos> [-o out.cbc] [-O0|-O1|-O2|--opt=N] [--check] [--json] [--emit-pre] [--target portable|host]
+```
+
+* 默认 `-O0`；非法级别 → 打印错误 + 退出码 2；`--check/--json/--emit-pre` 与 `-O` 互不影响（`--emit-pre` 不优化）。
+* `cosmic build` 现在**也接受 `.cbc` 输入**（`cosmic build --x64 x.cbc -o x.exe` 直接用现成字节码走 AOT，
+  `.cbc` 转 `.cbc` 需要 `-o`），所以优化后的字节码可以一路送进 AOT；`cosmic run x.cbc` 本来就吃 `.cbc`。
+* 混合 JIT 编译的是字节码循环体，所以 `-O2` 之后 JIT 看到的是被折叠过的指令流（用 `cosmic run --jit-stats` 对比）。
+
+## 验证与指标
+
+| 检查 | 结果 |
+| --- | --- |
+| `-O0` 对拍（语料 21 + `examples` 31） | 52/52 逐字节一致，固定点 `stage1.cbc == stage2.cbc` |
+| `-O1` / `-O2` 语义对拍（`--semantic`，同一批 52 个文件） | 52/52 stdout + 退出码一致 |
+| 优化器固定点（`scripts/opt_bootstrap.py --level 2`） | `stage1o == stage2o`（202 599 字节） |
+| 自编译耗时（`stage1` → `cosmicc.cos`，单核） | `-O0` 296 s；`-O2` 390 s（编译器 296 s + 优化器约 94 s）；用优化过的 `stage1o` 再编自己 `-O2` 363 s（约快 7%） |
+
+`scripts/bench_opt.py` 按级别编译 `examples/*.cos` 并统计字节数 / 指令数（`--run` 加 VM/JIT 计时，`--self` 量自编译）。
+`-O2` 的实测收益（大小 / 指令数，`cosmic dump` 计数）：
+
+| 文件 | `-O0` | `-O2` | 变化 |
+| --- | --- | --- | --- |
+| `full_syntax.cos` | 27 797 B / 3132 条 | 27 613 B / 3088 条 | −184 B（−0.7%） |
+| `v9_delta.cos` | 5166 B / 596 条 | 5155 B / 585 条 | −11 条 |
+| `bitops.cos` | 1589 B / 196 条 | 1529 B / 184 条 | −60 B / −12 条 |
+| `demo.cos` | 716 B / 58 条 | 701 B / 55 条 | −15 B / −3 条 |
+| `sha256.cos` / `aes128.cos` / `nbody.cos` / `sort4.cos` | 不变 | 不变 | 这些文件几乎全是「变量 + 运算」，没有可折的常量对 |
+| `cosmicc.cos` 自己 | 205 243 B | 202 599 B | −2644 B（−1.3%） |
+
+所以 `-O2` 是**保守且安全**的优化：收益集中在常量密集的代码上（`print (<{"a"} (and) {"b"}>)`、`math_run 1 + 2 * 3 = ?`、
+`choose(1 > 0, …)` 之类直接被折成一个常量），不会改变任何运行时行为。
+
+## 已知限制
+
+* 没有类型分析 / 数据流分析：不做 `x + 0`、`x * 2^n → x << n`、常量传播到全局变量、函数内联、循环不变量外提。
+* 浮点常量不折叠（`PUSH_F64` 常量池不去重，折叠会改变常量池顺序；对拍也要求 `-O2` 只在有意的地方改输出）。
+* `IDIV/MOD/POW` 与 `bigint` 模式不折叠。
+* 优化器本身跑在 VM 上，给自编译增加约 32% 的时间（`-O2` 390 s vs `-O0` 296 s）。
+
+---
+
+# v13 Lynx（5.0.0）— 可靠密码学 + 侧信道缓解 + API 扩充
+
+v13（代号 **Lynx**，版本号 **5.0.0**）把从 v4 吹到 v12 的「密码学」做成真东西：所有原语用 **C99** 实现一次
+（`native/crypto/`，零外部依赖），注册成 VM 内置，因此 **字节码 VM、循环 JIT、AOT 内嵌运行时（`cosmicrt`）和可嵌入库（`cosmic_vm`）四处同源**；
+Python 参考解释器不实现新密码算法（`native-vectors` 策略：native 用标准测试向量验证，通用 API 仍与 Python 对拍）。
+
+## 范围与保证矩阵
+
+| 能力 | 实现 | 侧信道保证 | 不保证 |
+| --- | --- | --- | --- |
+| OS CSPRNG | `native/crypto/rng.c`：Windows 动态加载 `bcrypt.dll!BCryptGenRandom`，失败回退 `advapi32!SystemFunction036`；Linux `getrandom(2)` 循环 + `/dev/urandom` 回退 | 无弱回退，原生端 `rand()` 路径已彻底删除 | 熵源本身由操作系统保证 |
+| `random_secure(low, high)` | 拒绝采样去模偏（`cosmic_random_uniform`） | 采样次数与随机值无关（重试只取决于随机数，不涉及秘密） | 界限须在 ±2^53 内 |
+| 恒定时间比较/选择/清零 | `ct.c`：`cosmic_ct_equal`、`cosmic_ct_compare`、`cosmic_ct_select`、`cosmic_secure_zero`（`volatile` 写零） | 无秘密分支、无提前返回 | 长度视为公开信息 |
+| SHA-256 / SHA-512 / SHA3-256 | `sha2.c`（SHA-256 复用 `common/hash.c`）、`sha3.c`（Keccak-f[1600]） | 无秘密查表、无秘密分支 | — |
+| HMAC-SHA256 / HKDF-SHA256 / PBKDF2-HMAC-SHA256 | `hmac.c`（流式 HMAC 上下文） | 同上；tag 校验用 `cosmic_ct_equal` | PBKDF2 迭代次数是公开参数 |
+| ChaCha20-Poly1305 / XChaCha20-Poly1305 | `chacha20.c`（ChaCha20、HChaCha20、Poly1305-donna 32-bit limb 流式、RFC 8439 构造） | 全分支无关、无秘密查表 | — |
+| AES-128/256-GCM | `aes.c`：S-box 用 **Boyar-Peralta 2009 比特切片电路**（8 个位平面一次算 16 字节），密钥扩展 / ShiftRows / MixColumns / GHASH 全部固定循环 + 掩码，**没有任何查表** | 无秘密分支、无秘密索引访存 | 吞吐较低（约 3 MB/s），未用 AES-NI |
+| X25519 / Ed25519 | `curve25519.c`：16×16-bit limb 域运算、Montgomery ladder + 掩码 `cswap`；Ed25519 扩展坐标 + double-and-add-always + 掩码 `cmov`，标量模 L 用逐位无分支约减 | 标量乘与签名路径无秘密分支 | 验签按公开数据处理（解码失败会早退） |
+| scrypt | `scrypt.c`：PBKDF2-HMAC-SHA256 + Salsa20/8 + ROMix（RFC 7914） | Salsa20/8 恒定时间 | **ROMix 对 V 的随机访存天然数据相关**，不隐藏访存模式 |
+| 编码 | `b64.c`：base64 / base64url / base32 / hex 严格编解码 | 非秘密数据 | 非法输入直接报错 |
+
+## 密码学内置 API
+
+### 侧信道 / RNG
+
+| 内置 | 语义 |
+| --- | --- |
+| `random_bytes(n)` | bytes(n)：OS CSPRNG，0 ≤ n ≤ 1 MiB |
+| `random_secure(low, high)` | 闭区间整数，拒绝采样去模偏；`low ≤ high`、界限在 ±2^53 内 |
+| `ct_equal_bytes(a, b)` | 恒定时间比较两个 bytes → 1/0（长度不同返回 0，先比长度） |
+| `ct_equal_text(a, b)` | 同上，要求两者均为 text |
+| `ct_compare_bytes(a, b)` | 恒定时间字典序 → -1/0/1（前缀用 `cosmic_ct_compare`，长度只做最后裁决） |
+| `ct_select(cond, a, b)` | 掩码选择：cond ≠ 0 → a，否则 b（int64） |
+| `secure_zero(b)` | volatile 写零覆盖 bytes / byte-array，返回原长度 |
+| `kill {x} -force` | 原生 VM/JIT/AOT/embed 的 `OP_KILL(force=1)` 递归擦除 string/bytes/array/record 的存储 |
+
+### 哈希 / MAC / KDF
+
+| 内置 | 返回 |
+| --- | --- |
+| `sha256(data)` / `sha256_hex(data)` | bytes(32) / 64 位十六进制 text；`data` 接受 text（按 UTF-8 字节）或 bytes/byte-array |
+| `sha512(data)` / `sha512_hex(data)` | bytes(64) / 128 位 text |
+| `sha3_256(data)` / `sha3_256_hex(data)` | bytes(32) / 64 位 text |
+| `hmac_sha256(key, msg)` / `hmac_sha256_hex(key, msg)` | bytes(32) / text；key、msg 接受 text 或 bytes |
+| `hmac_sha256_verify(key, msg, tag)` | 1/0；tag 必须 32 字节，用 `cosmic_ct_equal` 比较 |
+| `hkdf_sha256(ikm, salt, info, length)` | bytes；length 0..8160；空 salt 按 RFC 5869 用 32 字节零盐 |
+| `pbkdf2_sha256(password, salt, iterations, dklen)` | bytes；iterations 1..10,000,000，dklen 1..4096 |
+
+### 对称 AEAD
+
+| 内置 | 密钥 / nonce | 说明 |
+| --- | --- | --- |
+| `chacha20_poly1305_encrypt(key, nonce, aad, plaintext)` | 32B / 12B | 返回 `密文 ‖ tag(16B)` |
+| `chacha20_poly1305_decrypt(key, nonce, aad, sealed)` | 32B / 12B | 认证失败报错 `authentication failed`，不返回明文 |
+| `xchacha20_poly1305_encrypt` / `xchacha20_poly1305_decrypt` | 32B / 24B | HChaCha20 派生 subkey 后走 ChaCha20-Poly1305 |
+| `aes128_gcm_encrypt` / `aes128_gcm_decrypt` | 16B / 12B | NIST SP 800-38D，`密文 ‖ tag(16B)` |
+| `aes256_gcm_encrypt` / `aes256_gcm_decrypt` | 32B / 12B | 同上 |
+
+`aad` 接受 text 或 bytes；key / nonce / plaintext / sealed 必须是 bytes 或 byte-array（长度不符、密文短于 16 字节直接报错）。
+
+### 公钥 / 口令
+
+| 内置 | 语义 |
+| --- | --- |
+| `x25519(scalar, u)` | 32B → 32B，RFC 7748（函数内做 clamp） |
+| `x25519_base(scalar)` | 固定基点 u = 9 |
+| `ed25519_public(seed)` | seed 32B → 公钥 32B（SHA-512 扩展 + clamp） |
+| `ed25519_sign(seed, msg)` | 确定性签名 64B（R‖S）；msg 接受 text 或 bytes |
+| `ed25519_verify(pub, msg, sig)` | 1/0；拒绝非规范 S ≥ L、非规范 y 与非法点编码 |
+| `scrypt(password, salt, N, r, p, dklen)` | N 为 2 的幂 2..2^20；r、p ≥ 1 且 r·p < 2^30；内存 ≤ 256 MiB；dklen 1..4096 |
+
+## 通用 API 扩充（v13）
+
+以下内置同时实现在原生 VM 与 Python 参考解释器（`tests/test_v13_apis.py` 对拍）：
+
+| 分类 | 内置 | 语义 |
+| --- | --- | --- |
+| 编码 | `base64_encode(data)` / `base64_decode(text)` | RFC 4648 标准字母表 + `=` padding；decode 严格：要求合法 padding、拒绝非规范尾位与杂字符 |
+| 编码 | `base64url_encode(data)` / `base64url_decode(text)` | `-_` 字母表；encode 无 padding；decode 接受可选 padding，同样拒绝非规范尾位 |
+| 编码 | `base32_encode(data)` / `base32_decode(text)` | RFC 4648 大写 + padding；decode 严格（大写、8 字符块、`=` 位置、规范尾位） |
+| 编码 | `hex_encode(data)` / `hex_decode(text)` | 小写输出；decode 接受大小写、要求偶数长度 |
+| bytes | `bytes_concat(a, b)` | 拼接（a/b 可 text/bytes），上限 256 MiB |
+| bytes | `bytes_slice(b, start, len)` | start / len 钳位：负 start → 0，负 len → 0，越界截断，返回新 bytes |
+| bytes | `bytes_compare(a, b)` | 字典序 -1/0/1 |
+| bytes | `bytes_copy(b)` / `bytes_repeat(b, n)` | 深拷贝 / 重复 n 次（n ≥ 0，上限 256 MiB） |
+| fs | `mkdir(path)` | 递归创建；成功或已存在返回 1，失败 0 |
+| fs | `list_dir(path)` | 名字排序后用 `\n` 连接；非目录报错 |
+| fs | `file_delete(path)` | 仅删除普通文件：删掉 1，不存在/失败 0 |
+| fs | `file_rename(old, new)` | `rename(2)` 语义：成功 1 否则 0 |
+| fs | `file_size(path)` | 普通文件字节数；不存在或非普通文件 -1 |
+| env | `getenv(name)` / `cwd()` | 环境变量（未设置返回 `""`）/ 当前工作目录 |
+| 时间 | `time_unix()` / `monotonic_ms()` | Unix 秒（int64）/ 单调毫秒（Windows `GetTickCount64`；POSIX `CLOCK_MONOTONIC`，回退 `time(NULL)*1000`） |
+| 杂项 | `clamp(x, lo, hi)` | lo ≤ hi 否则报错；全 int 入参返回 int，否则 float。与 `lib/math.cos` 的 3 参 `clamp` 语义一致（用户函数优先于内置） |
+| 杂项 | `gcd(a, b)` | 非负最大公约数（取绝对值）；用户定义 `gcd` 时用户函数优先 |
+| 杂项 | `crc32(data)` | 标准 CRC-32（zlib 多项式 0xEDB88320），返回 0..2^32-1 |
+| 杂项 | `bytes_to_u32(b, off)` / `u32_to_bytes(v)` | 小端 4 字节；越界报错；u32 截断 |
+| 杂项 | `bytes_to_u64(b, off)` / `u64_to_bytes(v)` | 小端 8 字节；native 以 int64 位模式返回（≥2^63 显示为负），Python 预言机返回无符号值 |
+
+## 标准测试向量
+
+| 原语 | 向量来源 | 测试位置 |
+| --- | --- | --- |
+| SHA-256 | FIPS 180-4（空串、"abc"、1,000,000 个 'a'） | `native/tests/test_crypto.c` |
+| SHA-512 | FIPS 180-4（空串、"abc"、112 字节边界） | 同上 |
+| SHA3-256 | FIPS 202（空串、"abc"、56 字节、1,000,000 个 'a'） | 同上 |
+| HMAC-SHA256 | RFC 4231 TC1 / TC2 / TC3 / TC6（含超块长 key） | 同上 |
+| HKDF-SHA256 | RFC 5869 TC1 / TC3（含空 salt / info） | 同上 |
+| PBKDF2-HMAC-SHA256 | RFC 7914 §11 + c=1/2/4096 | 同上 |
+| ChaCha20-Poly1305 | RFC 8439 §2.8.2 + 空明文 | 同上 + `tests/test_v13_crypto.py`（经 VM） |
+| XChaCha20-Poly1305 | draft-irtf-cfrg-xchacha 向量（经独立实现复核） | 同上 |
+| AES-128/256-GCM | NIST GCM TC4 / TC15 + 空明文 | 同上 + VM |
+| X25519 | RFC 7748 §6.1（两组 + Alice/Bob DH + base 一次迭代） | 同上 |
+| Ed25519 | RFC 8032 §7.1 TEST 1/2/3 + 篡改 / 非规范 S | 同上 |
+| scrypt | RFC 7914 §12 向量 1/2/3（N=16/1024/16384） | 同上 |
+| base64 / base64url / base32 / hex | RFC 4648 §10 向量 + 非法输入 | 同上 + `tests/test_v13_apis.py` |
+
+另含篡改检测：AEAD 改密文 / 改 AAD / 截断、Ed25519 改消息 / 改签名 / 改公钥 / 非规范 S 均按预期失败。
+`examples/crypto_demo.cos` 演示全部内置（`cosmic run examples\crypto_demo.cos`）。
+
+## 侧信道自测与吞吐
+
+`scripts/check_sidechannel.py` 分两层：
+
+1. **源码检查**（14 项）：`ct.c` 的 volatile 擦除 / 无分支比较、`aes.c` 无 256 项查表、`builtins.c` 中 `rand()` 仅存在于 `bi_rag_range`、`random_secure`/`random_bytes` 走 OS CSPRNG、`rng.c` 无 `rand()` 回退、`curve25519.c` 的 `fe_cswap`/`ed_cmov`、`vm.c` 的 `kill -force` 擦除。
+2. **计时测量**：`native/tests/sc_timing.c` 用 `rdtsc` 逐次采样，两类输入按伪随机顺序交错，计算 Welch t 统计量（判定阈值 |t| < 4.5）。
+
+本机（Windows x64，MinGW Release）实测：
+
+| 计时测试 | t | 平均 cycles/call | 样本数 |
+| --- | ---: | ---: | ---: |
+| `ct_equal` 相等 vs 首字节不匹配 | +0.069 | 14.6 vs 14.6 | 3000 |
+| `ct_equal` 首字节 vs 末字节不匹配 | −1.773 | 14.7 vs 15.3 | 3000 |
+| ChaCha20-Poly1305 解密：tag 第 0 字节 vs 第 15 字节损坏 | −1.470 | 1529.5 vs 1615.0 | 400 |
+| AES-128-GCM 解密：tag 第 0 字节 vs 第 15 字节损坏 | −0.640 | 54872.8 vs 55366.3 | 200 |
+| X25519：标量 A vs 标量 B | +2.187 | 2227278.2 vs 2072447.5 | 100 |
+
+全部 |t| < 4.5 → **PASS**。统计测试只能捕捉当前机器/编译器下的明显时间泄漏，不是形式化证明。
+
+`scripts/bench_crypto.py` 吞吐（同一构建）：
+
+| 操作 | 结果 |
+| --- | ---: |
+| SHA-256 | 180.45 MB/s |
+| SHA-512 | 315.50 MB/s |
+| SHA3-256 | 121.77 MB/s |
+| HMAC-SHA256 | 174.53 MB/s |
+| ChaCha20-Poly1305 加密 | 275.41 MB/s |
+| XChaCha20-Poly1305 加密 | 304.51 MB/s |
+| AES-128-GCM 加密（无查表恒定时间） | 3.61 MB/s |
+| AES-256-GCM 加密 | 3.15 MB/s |
+| X25519 base | 1388.75 ops/s |
+| Ed25519 sign / verify | 469.78 / 462.29 ops/s |
+| PBKDF2-HMAC-SHA256（100,000 次迭代） | 112.03 ms |
+| scrypt（N=16384, r=8, p=1） | 67.98 ms |
+
+## 验证与指标
+
+| 检查 | 结果 |
+| --- | --- |
+| `ctest --test-dir native\build --output-on-failure` | 7/7 通过（含新增 `test_crypto`；`installer_roundtrip` 断言 5.0.0） |
+| `python -m pytest -q` | 607 passed / 1 skipped / 1 既有 WIP 失败（`test_declared_but_uninitialized_variable_is_an_error`）；v13 新增 26 个用例全绿（`test_v13_crypto.py` 15 + `test_v13_apis.py` 11） |
+| `python scripts/parity_v11.py` | 26/26 一致（`crypto_demo.cos` 按 native-only 说明跳过） |
+| `python scripts/parity_bootstrap.py --examples --self` | 53 个文件全部一致（含 `crypto_demo.cos`），固定点 `stage2 == stage1` |
+| `python scripts/bench_v12.py --check-only` | 三后端一致（`19999900000`, `200000`） |
+| `python scripts/check_sidechannel.py` | PASS（14 项源码检查 + 5 项 Welch t 检验，最大 \|t\| = 2.187） |
+| `python scripts/bench_crypto.py` | 见上表 |
+| `.\native\build\cosmic.exe version` / `cosp --version` | `cosmic 5.0.0 (Lynx)` / `cosp 5.0.0` |
+
+## 已知限制
+
+* AES-GCM 是无查表恒定时间实现，吞吐约 3 MB/s（没有 AES-NI / PCLMULQDQ 路径，也不做查表加速）。
+* scrypt 的 ROMix 对 V 的访问模式与输入相关；本实现不隐藏内存访问模式，抗侧信道场景需自行评估。
+* 公钥实现是工程可用的恒定时间结构（16-bit limb、逐位约减），没有形式化验证，也没有抗故障注入设计。
+* 密码学内置仅在原生后端可用（VM / JIT / AOT / 嵌入库同源）；Python 解释器运行 `crypto_demo.cos` 会报未知内置。
+* `bytes_to_u64` 在 native 以 int64 位模式返回：读到 ≥ 2^63 的值会显示为负数（Python 预言机返回无符号值）；`u64_to_bytes` 接受负数按位模式解释。
+* `monotonic_ms()` 起点因平台而异，只保证单调（Windows 为开机毫秒数）。
+* 旧的 `examples/sha256.cos` / `examples/aes128.cos` 保留为查表教学演示，没有删除；它们不是恒定时间实现。
+* 未提供：HMAC-SHA512、Argon2、ChaCha20 流式 API、AES-GCM-SIV、X25519/Ed25519 的批量/预计算 API。
+* `clamp` / `gcd` 不保留为独占内置名：`lib/math.cos`、`lib/numtheory.cos` 已定义同名用户函数，两个后端都按「用户函数优先于内置」解析。
+
+---
+
+# v14 Nyx（6.0.0）— 优化器 v2 + 自举提速 + 原生 CLI + 119 新 API + 严格模式 + 移除 Python 解释器
+
+v14（代号 **Nyx**，版本号 **6.0.0**）把工具链彻底收拢到原生实现：**删除 Python 参考解释器、C11 后端、REPL/TUI 与 Python 版 cosp/CLI**（整包移入本地 `archive/v13-python-c11/`，`.gitignore` 屏蔽，不入库）；语义基准改为 **原生 `-O0`**（stage0 C 前端与自举 stage1 逐字节一致 + 固定点）。优化器升级为 v2：C stage0 新增 `native/front/opt.c`，与 `native/front/asm/cosmicc.cos` 同序同规则；`cosmicc` 支持 `-O0/-O1/-O2/--opt=N`（默认 `-O0`），`cosmic build` / `cosmic run` **默认 `-O2`**；新增预计算屏蔽声明 `#%no-precompute <var>[, <var>...]` 与 `#%no-precompute-next`。同时新增 **119 个内置 API**（7 类，VM/JIT/AOT/嵌入库同源）与**严格模式**（`#%strict = on|off` + CLI `--strict` + `CBC_FLAG_STRICT`：编译期静态拒绝 + 运行期空值检查）。
+
+## 总览与移除清单
+
+| 项目 | v13 | v14 |
+| --- | --- | --- |
+| Python 参考解释器 / C11 后端 / REPL / TUI | `cosmic_interpreter/` 16 个文件 | **整包移除**，本地归档 |
+| 测试执行器 | Python 解释器 + 原生混合（607 passed） | 纯原生 golden（`tests/test_native_*` + 优化器/密码学/API/严格模式/补齐测试），281 passed |
+| 优化器 | 仅 stage1，C1/C2 基础折叠 | stage1 + **C stage0 `opt.c`** 同序镜像；O1/O2 扩展（常量传播、强度削减、纯内置预计算、不可变全局、CFG 不可达块、peephole）；`#%no-precompute*` |
+| 内置 API | 基础数学/文本/数组/bytes/密码学原语 | **新增 119 个**（文本 16、数组/矩阵 24、数学 24、bytes 10、文件/路径/OS 16、元信息/JSON/哈希 17、密码学扩展 12） |
+| 严格模式 | 无 | `#%strict = on|off` / CLI `--strict` / `CBC_FLAG_STRICT`；编译期静态拒绝 + 运行期空值检查 |
+| CLI 默认优化级别 | 无 `-O`（stage0 无优化） | `cosmicc` 默认 `-O0`；`cosmic build`/`run` 默认 `-O2`，缓存 key 含级别 |
+| CLI 交互 | 静默忽略未知选项；`--python`/`--legacy-c` | 严格解析未知选项（退出码 2 + hint）、逐命令 `--help`、颜色/`NO_COLOR`、`check` 源码片段 + 插入符、`version --json` |
+| 自举编译 | 自编译 `-O0` ≈ 296 s（v13 基线） | `--stats` 阶段计时；`bytes_write_u32`/`bytes_append_bytes` 等批量原语 + `cosmicc.cos` 热路径等价改写 |
+| 版本 / 代号 | 5.0.0 / Lynx | **6.0.0 / Nyx**（`cosp` 代号仍 `Sleipnir`） |
+
+`archive/v13-python-c11/` 内容：`cosmic_interpreter/`、`cosmic_entry.py`、`bench_c11.py`、`bench_loop.py`、`bench_v10.py`、`bench_v11.py`、`parity_v11.py`，以及 T5 迁移后归档的旧测试（`tests/` 只剩原生 golden 测试）。归档目录只在本机存在，不参与构建、CI 或文档命令。
+
+## 优化器 v2（O1 / O2）
+
+两套实现（stage1 `cosmicc.cos` 与 stage0 `native/front/opt.c`）共享同一 IR 模型：指令保持原 pc 边界，pass 只删指令（`keep=0`）或原地改写；最后一次性重编码并重定位。**`-O0` 完全不进入优化器**，输出与 v13 逐字节相同。
+
+### O1 passes（轻量清理）
+
+| pass | 规则 | 语义依据（`native/vm/vm.c`） |
+| --- | --- | --- |
+| `jump_next` | `JMP` 目标 == 下一条存活指令 → 删除 | 跳转到下一条等价于不跳 |
+| `thread` | `JMP/JMP_IF_*` 目标指令是 `JMP` → 直接指向最终目标 | 串联跳转等价 |
+| `branch_over_jump` | `JMP_IF_* L1; JMP L2; L1:` → 条件取反指向 L2 并删 `JMP`（目标不得是跳转目标） | `JMP_IF_FALSE/TRUE` 均弹栈；取反保持栈平衡 |
+| `math_mode`（扩展） | 若后续 `MATH_MODE` 之前只隔着不读模式、无副作用的指令（PUSH_I64/F64/TEXT/BIGINT/NONE、POP、DUP、SWAP、LOAD/STORE_LOCAL），删除前一条 `MATH_MODE` | 这些指令不读取 `vm->math_mode`；遇跳转目标/调用/其它指令即停止 |
+| `push_pop`（扩展） | `PUSH_* ; POP`、`NOP`、`DUP ; POP`、`SWAP ; SWAP` 删除（均要求非跳转目标） | 栈净效果为 0，编译器生成的平衡代码中不会隐藏 underflow |
+| `peephole` | 相邻非目标的 `STORE_LOCAL s ; LOAD_LOCAL s` → `DUP ; STORE_LOCAL s`（净栈与槽位一致） | 存入后立即读回等价于复制栈顶并保留存储 |
+| `dead_code` | 终止符（`JMP/RET/RET_NONE/EXIT/JUMP`）之后到下一个跳转目标之间的指令删除 | 不可达代码 |
+| `unreachable` | 按代码入口/函数入口/跳转/条件跳转/`TRY_ENTER` 两个目标/`OP_JUMP` 行号目标做 CFG 可达性遍历，删除不可达基本块（`OP_JUMP` 行号无法解析时整体放弃该 pass） | 不可达块不会执行 |
+
+### O2 passes（预计算与折叠）
+
+* **基本块内常量传播与强度削减**：抽象栈 + 局部槽常量表跟踪已知 `V_INT` / 文本常量，遇到跳转目标、调用/未知指令或冻结指令时保守清空。常量 `LOAD_LOCAL` 直接改写为 `PUSH_I64`/`PUSH_TEXT`；可证明整数/安全模式下将 `x + 0`、`x - 0`、`x * 1`、`x | 0`、`x ^ 0`、`x << 0`、`x >> 0`、`x & -1` 化简为 `x`；`local * 0` 且该局部为单一纯生产者时改写为 `PUSH_I64 0`（`mode` 从程序默认数学模式开始并由每条 `MATH_MODE` 更新；bigint/float64/complex 与 UINT32/溢出边界保持保守）。
+* **纯内置白名单预计算**：仅当调用参数全部是字面量常量、无同名用户函数覆盖时折叠：`strlen`、`chr`、`ord`、`abs`、`clamp`、`gcd`、`crc32`、`hex_encode`、`base64_encode`、`base64url_encode`、`base32_encode`、`sha256_hex`、`sha512_hex`、`sha3_256_hex`、`hmac_sha256_hex`（C 侧用同一套 `native/crypto` 原语求值；结果作为常量追加，文本走 `add_text_const` 去重）。
+* **不可变全局常量传播（基本块保守）**：全程序只有一个 `STORE_GLOBAL name` 且无 `DELETE_GLOBAL`/`KILL`/`SET_ENCODING`/`LOAD_GLOBAL_SOFT` 等破坏性操作时，基本块内记录该全局的常量值（`PUSH_I64`/`PUSH_TEXT` 紧邻 `STORE_GLOBAL`）；`LOAD_GLOBAL name` 在后续基本块内直接替换为常量。调用、`LOAD_GLOBAL_SOFT`、分支边界或任何非纯指令会清空可变表，仅不可变表跨调用保留。
+* **常量折叠（二元）**：`PUSH_I64 a; PUSH_I64 b; op`（三条均非跳转目标）：
+  * `ADD/SUB/MUL`（`|a|,|b| ≤ 2^30`）、`IDIV/MOD`（floor 语义；除数为 0 不折；`±2^30` 边界）、`POW`（`0 ≤ b ≤ 5`、`|a| ≤ 1000`，结果精确落在 int64）、`BITAND/BITOR/BITXOR/SHL/SHR`（移位量 0..63；UINT32 模式按 VM 规则掩码/逻辑右移）、六个比较 `EQ/NE/LT/LE/GT/GE`（结果 0/1）。
+  * `BIGINT` 模式全部跳过（保留 bigint 提升/报错语义）；UINT32 模式按 `op_binary` 逐步回绕 32 位；越界移位/除零不折叠，保留运行时错误。
+  * **默认模式**：折叠前 `mode` 取程序默认数学模式（`#%math`），随后由每条 `MATH_MODE` 更新（修复了“首个 `MATH_MODE` 前一律按 float64 折叠”的语义隐患）。
+* **整数 `DIV` → F64 常量**：`a / b` 永远是浮点除法（`b==0` 不折）；结果按 IEEE-754 位模式经 `f64_bits` 取得，常量池追加新的 `CONST_F64`（不去重、不重排），第一条 `PUSH_I64` 改写为 `PUSH_F64`（9 字节 → 5 字节，IR 记录重写长度，重编码时截短），删除第二条 PUSH 与 `DIV`。
+* **一元折叠**：`NEG`（`INT64_MIN` 不折）、`BITNOT`（仅 INT32/INT64/UINT32；UINT32 掩码）、`NOT`（按 `v_truthy` 结果 0/1）。
+* **文本拼接**：连续 `PUSH_TEXT a1 … PUSH_TEXT an; CONCAT n`（全部为文本常量、非目标）→ 单个 `PUSH_TEXT (a1+…+an)`，合并文本走 `add_text_const` 去重。`n=1` 不折；上限 1024 段。
+* **常量分支**：`PUSH_I64 v; JMP_IF_FALSE/TRUE t` → 不跳则两条删除；跳则删 PUSH 并把条件跳转改写为 `JMP t`。
+* 常量池只追加：文本去重（`add_text_const`）、F64 追加（`add_f64_const`/位模式直接追加）；stage0 与 stage1 追加顺序相同，因此 **`-O1/-O2` 输出逐字节一致**。
+
+### `#%no-precompute` 与 `#%no-precompute-next`
+
+```cos
+#%no-precompute secret, nonce     # 这些变量所在语句行不参与折叠/传播/化简/删除
+#%no-precompute-next               # 紧随其后的下一条可执行语句整体冻结
+```
+
+* 语法：`#%no-precompute <name>[, <name>...]`（标识符，大小写不敏感归一化）；`#%no-precompute-next`；出现在 `#%` 指令位置，两个编译器都显式解析（不再落入“未知指令忽略”）。
+* 冻结范围：按**源语句行**判定——行号列在 `#%no-precompute-next` 之后的第一条产生指令的语句行，或该行文本以标识符边界提到任一冻结变量名。判定在优化开始时基于每条指令记录的源行号完成；被冻结指令在全部 O1/O2 pass 中既不被删除也不被改写，也不作为任何折叠/合并模式的一部分。
+* `-O0` 下声明不产生任何字节码/常量（行表仅因源行号变化）；测试 `native/tests/test_opt.c` 与 `tests/test_v14_optimizer.py` 覆盖：`-O2` 下被冻结语句保留计算（反汇编仍含对应算子）、运行结果正确、`-O0` 输出长度不变。
+
+### C stage0 优化器与 stage0/stage1 一致性
+
+* `native/front/opt.c`（`opt.h`）用 0–90 全部 91 条操作数的长度表解码 `Compiler->code`，实现与 stage1 逐条相同的 pass 顺序（`jump_next → thread → branch_over_jump → math_mode → push_pop → peephole → dead_code → unreachable`，O2 追加 `const_prop → builtin_precompute → global_const → const_fold → const_branch → const_text`，最多 256 轮），最后重编码：重定位 `JMP/JMP_IF_*`、`TRY_ENTER` 两个目标、函数表入口，重建行表（相邻同去重）；`OP_JUMP`(63) 是行号不重定位。未知 opcode / 截断字节码保守放弃优化。
+* `compile.c` 在 `serialize` 之前调用优化器（仅 `level > 0` 且无编译错误）；`front.h` 新增 `cosmic_compile_set_opt_level()` / `cosmic_compile_opt_level()` / `cosmic_compile_last_opt_ms()` / `cosmic_compile_last_serialize_ms()`。
+* `cosmicc`：`-O0|-O1|-O2|-O|--opt=N`，**默认 `-O0`**；非法级别（`-O3`、`--opt=x`）报 `cosmicc: unknown optimisation level` 并退出 2。`-O` 等价 `-O1`（两侧 CLI 一致）。
+* `cosmic build` / `cosmic run`：默认 `-O2`，`-O0` 完全关闭优化；`run` 缓存 key 混入优化级别 + 版本；`cosmic dump <file.cos>` 接受 `-O*`（默认 `-O0`）；对 `.cbc` 输入传 `-O` 报错退出 2。
+* 对拍：`scripts/opt_parity_stage0.py --level 1|2`（默认 21 语料 + 32 示例）验证 `cosmicc -Ok` 与 `cosmicvm stage1.cbc -- -Ok` 逐字节相同；`tests/test_v14_optimizer.py` 内含 5 个代表源码的 stage0/stage1 `-O1/-O2` 逐字节断言。
+
+## 自举编译器 / VM / JIT 提速
+
+* **`--stats`**：`cosmicc`（C 与自举版）在 stderr 输出 `[stats] preprocess/compile/optimize/serialize/write/total: N ms`（stderr，不影响 stdout；不加 `--stats` 无额外输出）。
+* **新增内置**（`native/vm/builtins.c`，VM/JIT/AOT/嵌入库同源）：`bytes_write_u32(buf, off, value)`（原地小端写 4 字节，越界 `vm_fail`）、`bytes_append_bytes(dst, src)`（原地追加，256 MiB 上限）、`eprint(text)`（stderr 单行，供编译器 `--stats`）。
+* **`cosmicc.cos` 热路径等价改写**：`vget` → `bytes_to_u32`；`vset` → `bytes_write_u32`；`vpush` → `bytes_resize` + `bytes_write_u32`；`snew`/`sappend` → `bytes_slice` + `bytes_append_bytes`（保持 arena 内容/偏移/返回 id 完全一致；`-O0` 输出与旧实现逐字节相同的铁证是 stage0↔stage1 对拍）。
+* **`scripts/bench_bootstrap.py`**：构建 `stage1.cbc`（stage0，默认 `-O0`），stage1 自编译 `-O0`/`-O2`，再用 `stage1o -O2` 编译自己 `stage2o` 检查固定点；支持 `--repeat N`、`--json`、`--stats`、`--quick`、`--skip-fixed-point`，记录耗时/字节数/`[stats]` 阶段数据。
+
+## 严格模式（v14）
+
+严格模式用于拒绝“可能出错”的语法、空变量与不安全内存操作，同时保持默认（非严格）行为与旧字节码完全不变。
+
+### 开启方式与标志
+
+* **源码指令**：`#%strict = on` / `#%strict = off`（默认 off；预处理阶段扫描，后出现的声明覆盖先前的；非法值报 `invalid #%strict value`）。指令本身不产生运行时指令，只在头部 flags 写入标志。
+* **CLI 强制**：`cosmicc --strict`、`cosmic build --strict`、`cosmic run --strict`、`cosmic check --strict`；`--strict` 优先于源码 `#%strict = off`。`cosmic run --strict` 会绕过字节码缓存；对 `.cbc` 输入也会在加载后调用 `vm_set_strict(vm, 1)` 强制运行期严格检查。
+* **字节码头**：偏移 6 的 `flags`（u16）新增 `CBC_FLAG_STRICT = 0x0001`（`native/isa/isa.h`）；C 与自举两个 serializer 一致写入。`vm_load` 读取该标志设置 `vm->strict`，因此 `cosmicvm` 直接运行严格 `.cbc` 同样生效；`vm_set_strict` / `vm_is_strict` 暴露给嵌入方（`COSMIC_OPT_STRICT`：`-1` 跟随头部、`0`/`1` 强制关闭/开启）。
+* **JIT / AOT**：严格模式下 `jit_compile` 直接返回失败，热区保持解释执行；AOT 通过共享的 `vm_exec_one` / `vm_do_*` 辅助自动获得同一套运行期检查。
+* **双编译器一致**：stage0（C）与 stage1（自举）的拒绝规则、诊断文本与行号一致；同一严格源码 `-O0` 输出逐字节相同，`-O0/-O1/-O2` 接受/拒绝结论一致。
+
+### 编译期静态拒绝（诊断前缀 `strict:`）
+
+禁用的语句/指令：
+
+| 语法 | 诊断 |
+| --- | --- |
+| `kill{x}` / `kill{x} -force` | `strict: kill is forbidden` |
+| `gc_pin(...)` / `gc_unpin(...)` | `strict: gc_pin is forbidden` / `strict: gc_unpin is forbidden` |
+| `The_world(stop)` | `strict: The_world is forbidden` |
+| `calldll(...)` / `cdll = ...` / `#dll` / `extern` | `strict: calldll is forbidden` / `strict: cdll is forbidden` / `strict: #dll is forbidden` / `strict: extern is forbidden` |
+| `#%memory = arena` / `#%memory = static` | `strict: #%memory = arena is forbidden` / `strict: #%memory = static is forbidden` |
+| `#gc = none` | `strict: #gc = none is forbidden` |
+| `#asm` | 保持原有编译错误（内联汇编不可用） |
+
+静态算术/类型检查：
+
+| 场景 | 诊断 |
+| --- | --- |
+| `float64` / `complex` 模式使用 `& | ^ << >> ~`（含表达式模式推断） | `strict: bitwise operator requires an integer math mode` |
+| `/`、`//`、`%` 的右操作数是字面量 `0`（含负字面量） | `strict: division by literal zero` |
+| 移位量是字面量且 `< 0` 或 `> 63` | `strict: shift count literal out of range` |
+| `bigint` 模式使用 `/` | `strict: '/' is not allowed in bigint mode` |
+| 文本字面量直接作为算术/位运算操作数 | `strict: text literal used in arithmetic or bitwise expression` |
+| `to_number("非法字面量")`（单字面量参数） | `strict: to_number literal is not numeric` |
+
+空变量/未赋值静态检查：
+
+* **软加载禁止**：`print (<{...}>)` 等软路径在严格模式被改写为硬 `LOAD_GLOBAL`；全局变量从未被任何 `STORE_GLOBAL` / `ask` / `bash` / 编码设置定义时报 `strict: global variable '<name>' is read but never assigned`。`print (<{missing}>)` 因此也属于编译期错误。
+* **局部变量确定赋值**：参数与 `let` 初始化视为已赋值；`set x = ...` 在右值之后标记已赋值；`if` 两分支按交集合并（无 `else` 与进入前状态合并）；`while` 循环体结束后恢复循环前状态；嵌套函数拥有独立作用域并保存/恢复外层表达式模式。读取可能未赋值的局部槽时报 `strict: local variable '<name>' may be uninitialized`。upvalue 采用保守处理（静态不追踪跨函数写回），由运行期检查兜底。
+
+### 运行期严格检查（错误前缀 `strict mode:`）
+
+`vm->strict` 为真时，以下操作遇到 `V_NONE`（空值）立即失败并返回非零退出码：
+
+| 场景 | 错误信息 |
+| --- | --- |
+| `STORE_LOCAL` / `STORE_UPVAL` / `STORE_GLOBAL` / `SET_FIELD` 写入空值 | `strict mode: cannot store an empty value` |
+| `LOAD_LOCAL` / `LOAD_UPVAL` 读到空槽 | `strict mode: local variable is empty` |
+| `LOAD_GLOBAL` 读空值 | `strict mode: global variable is empty` |
+| `LOAD_GLOBAL_SOFT` 缺失/不可用（如非严格编译的旧字节码在 `--strict` 下运行） | `strict mode: global variable '<name>' is not available` |
+| `CALL` 实参为空 | `strict mode: call argument is empty` |
+| `PRINT` 输出空值 | `strict mode: cannot print an empty value` |
+| `ARRAY` 元素为空 | `strict mode: array element is empty` |
+| `RECORD_NEW` 字段为空 | `strict mode: record field is empty` |
+| `CONCAT` 拼接空值 | `strict mode: cannot concatenate an empty value` |
+
+示例：
+
+```cos
+#%strict = on
+var G = 10
+function f(a)
+{
+    let x = a + 1
+    if (x > 5)
+    {
+        set x = x + 1
+    }
+    else
+    {
+        set x = x - 1
+    }
+    return x
+}
+print(f(G))
+print(<{G}>)
+```
+
+`tests/test_v14_strict.py` 覆盖允许程序在 `-O0/-O1/-O2`、JIT/解释器、`cosmicvm`、AOT 下的一致结果，31 类编译期拒绝用例（stage0 与 stage1 诊断一致），以及旧非严格字节码行为不变与 `--strict` 运行期覆盖。
+
+## 新增内置 API（v14，共 119 个）
+
+全部实现于 `native/vm/v14_apis_*.inc`（由 `builtins.c` 包含）并注册到排序后的 `BUILTINS[]`；VM、JIT、AOT、嵌入库共享同一实现，错误统一走 `vm_fail`。`tests/test_v14_apis.py` 逐类断言正常值/边界/错误路径与全部 119 个名字的参数个数校验。**语义替换**（语言数组仅支持数值，无法承载文本数组/键值对数组）：
+
+* `split_text`、`text_lines`、`read_lines` 返回以 `\n` 连接的结果文本（如 `print(split_text("a,b,c", ","))` 逐行输出 `a`、`b`、`c`）；`read_lines` 去除每行结尾 `\r`，`split_text(s, "")` 按字符拆成逐行文本。
+* `json_decode` 的复合值（数组/对象）返回规范紧凑 JSON 文本；标量映射为原生值（number→int/float、string→text、true/false→1/0、null→none）。`json_encode` 中 record 编码为 JSON 数组、bytes 编码为 `{"base64":"..."}`、complex 编码为 `{"re":r,"im":i}`、non-finite float 编码为 `null`、bigint 以十进制数字编码。
+* `array_zip(a, b)` 返回交错展平数组 `[a0,b0,a1,b1,...]`（截断到较短长度）；`array_enumerate(a)` 返回 `[0,a0,1,a1,...]`；`array_flatten(a)` 展平一层嵌套数组。
+* `base85_encode` / `base85_decode` 使用 Adobe ASCII85：解码接受可选 `<~ ... ~>` 定界符与 `z` 零四元组，严格校验字符范围 `!`..`u`、溢出与不完整尾部；编码输出不带 `<~ ~>`。
+
+### 文本（16）
+
+| API | 说明 |
+| --- | --- |
+| `split_text(text, sep)` | 按分隔符拆分，返回 `\n` 连接的文本；`sep=""` 逐字符拆分 |
+| `trim_left(text)` / `trim_right(text)` | 去除左/右 ASCII 空白 |
+| `reverse_text(text)` | 按 UTF-8 码点反转 |
+| `is_digit(text)` / `is_alpha(text)` / `is_alnum(text)` / `is_space(text)` | ASCII 字符类判断（整串满足且非空返回 1） |
+| `utf8_len(text)` | UTF-8 码点数 |
+| `utf8_at(text, index)` | 第 index 个码点的 Unicode 码点值；越界报错 |
+| `index_of(text, sub[, start])` / `last_index_of(text, sub)` | 字节下标查找，找不到 -1；空子串按位置规则返回 |
+| `url_encode(text)` / `url_decode(text)` | 百分号编码/解码（解码拒绝非法转义与 NUL `%00`） |
+| `text_lines(text)` | 按 `\n` 分行并去除行尾 `\r`，返回 `\n` 连接文本 |
+| `equals_ci(a, b)` | ASCII 大小写不敏感相等 |
+
+### 数组 / 矩阵（24）
+
+| API | 说明 |
+| --- | --- |
+| `array_slice(a, start, count)` | 负 start 从尾部计算，越界自动截断 |
+| `array_concat(a, b)` | 拼接返回新数组 |
+| `array_insert(a, index, value)` / `array_remove(a, index)` | 插入/删除并返回新数组（索引越界报错） |
+| `array_pop(a)` / `array_first(a)` / `array_last(a)` | 去掉末元素返回新数组 / 首元素 / 末元素（空数组报错） |
+| `array_contains(a, value)` / `array_count(a, value)` | 是否包含 / 出现次数 |
+| `array_unique(a)` | 保持首次出现顺序去重 |
+| `array_range(start, stop[, step])` | 半开区间 `[start, stop)`，支持负步长，步长 0 报错 |
+| `array_flatten(a)` / `array_zip(a, b)` / `array_enumerate(a)` | 展平一层 / 交错展平 / `[index, value, ...]` |
+| `array_min_index(a)` / `array_max_index(a)` | 最小值/最大值首次出现下标（空数组报错） |
+| `array_product(a)` | 乘积（空数组为 1） |
+| `matrix_identity(n)` | `n×n` 单位矩阵（`n=0` 为空矩阵） |
+| `matrix_add(a, b)` / `matrix_sub(a, b)` / `matrix_scale(a, k)` | 矩阵加减/数乘，维度不匹配报错 |
+| `matrix_trace(a)` / `matrix_get(a, r, c)` / `matrix_set(a, r, c, v)` | 迹 / 取值 / 返回修改后的新矩阵（原矩阵不变） |
+
+### 数学 / 数值（24）
+
+| API | 说明 |
+| --- | --- |
+| `round(x)` / `trunc(x)` / `sign(x)` | 四舍五入到整数 / 向零取整 / 符号 -1/0/1 |
+| `cbrt` / `expm1` / `log1p` / `asinh` / `acosh` / `atanh` | 数学函数，定义域错误返回 nan（不失败） |
+| `degrees(x)` / `radians(x)` | 角度弧度互转 |
+| `is_nan(x)` / `is_inf(x)` / `is_finite(x)` | 浮点分类 |
+| `lerp(a, b, t)` | `a + (b - a) * t` |
+| `random_int(lo, hi)` | OS CSPRNG + 拒绝采样，闭区间 `[lo, hi]`；`lo > hi` 报错 |
+| `random_float()` | OS CSPRNG，`[0, 1)` |
+| `factorial(n)` | 非负整数，n ≤ 3000，大结果自动 bigint |
+| `comb(n, k)` / `perm(n, k)` | 组合/排列，n,k ≤ 5000 且 `k <= n` |
+| `lcm(a, b)` | 最小公倍数（含 0/负数） |
+| `is_prime(n)` / `next_prime(n)` | 64 位确定性 Miller-Rabin / 下一个素数（溢出报错） |
+| `mod_inverse(a, m)` | 模逆元，`m > 1` 且互素，支持负数 a |
+
+### Bytes / 二进制（10）
+
+| API | 说明 |
+| --- | --- |
+| `bytes_write_u64(buf, off, value)` | 原地小端写 8 字节（越界报错） |
+| `bytes_append_u32(buf, value)` / `bytes_append_u64(buf, value)` | 原地小端追加 4/8 字节（上限 256 MiB） |
+| `bytes_find(haystack, needle[, start])` | 子串字节下标，找不到 -1；空 needle 返回 start |
+| `bytes_contains` / `bytes_starts_with` / `bytes_ends_with` | 子串/前缀/后缀判断 |
+| `bytes_reverse(b)` | 返回反转后的新 bytes |
+| `bytes_xor(a, b)` | 等长逐字节异或，长度不等报错 |
+| `bytes_fill(b, value)` | 返回填充后的新 bytes，value 0..255 |
+
+### 文件 / 路径 / OS（16）
+
+| API | 说明 |
+| --- | --- |
+| `path_join(a, b)` / `path_basename` / `path_dirname` | 跨平台拼接、取文件名、取目录名 |
+| `path_extension` / `path_stem` | 扩展名（含点，无则空串）/ 去扩展名文件名 |
+| `path_is_absolute(path)` | 是否绝对路径（Windows 盘符/UNC、Unix `/`） |
+| `read_lines(path)` | 读取文本去 `\r` 后按行 `\n` 连接返回；读失败报错 |
+| `append_text(path, text)` / `append_bytes(path, bytes)` | 追加写入（文件不存在则创建） |
+| `copy_file(src, dst)` | 复制文件，返回写入字节数 |
+| `file_mtime(path)` | Unix 秒时间戳，缺失返回 -1 |
+| `file_is_dir(path)` / `file_is_file(path)` | 存在且类型匹配 |
+| `temp_dir()` / `os_name()` / `arch_name()` | 临时目录 / `windows|linux|macos|other` / `x86_64|aarch64|x86|unknown` |
+
+### 元信息 / JSON / 哈希（17）
+
+| API | 说明 |
+| --- | --- |
+| `type_of(v)` | `none|int|float|bigint|text|complex|array|record|bytes` |
+| `is_none` / `is_int` / `is_float` / `is_bigint` / `is_number` / `is_text` / `is_array` / `is_record` / `is_bytes` / `is_complex` | 类型谓词（`is_number` 对 int/float/bigint 为真） |
+| `json_encode(v)` | 编码为 JSON 文本（见上文语义替换） |
+| `json_decode(text)` | 解析 JSON；非法/尾随字符报错 |
+| `fnv1a32(v)` / `fnv1a64(v)` / `adler32(v)` | 接受 text 或 bytes 的哈希/校验和（32 位结果按有符号 int 返回） |
+| `uuid_v4()` | 36 字符标准 UUIDv4（OS CSPRNG） |
+
+### 密码学扩展（12）
+
+| API | 说明 |
+| --- | --- |
+| `sha3_512(data)` / `sha3_512_hex(data)` | SHA3-512 bytes(64) / 128 位小写 hex 文本 |
+| `shake128(data, outlen)` / `shake256(data, outlen)` | SHAKE128/256 输出 bytes，outlen 0..1,048,576 |
+| `hmac_sha512(key, msg)` / `hmac_sha512_hex(key, msg)` | HMAC-SHA512 bytes(64) / 文本 |
+| `hkdf_sha512(ikm, salt, info, len)` | HKDF-SHA512，len 0..16320 |
+| `pbkdf2_sha512(password, salt, iterations, dklen)` | PBKDF2-HMAC-SHA512，iterations 1..10,000,000、dklen 1..4096 |
+| `random_hex(nbytes)` | OS CSPRNG 生成 `nbytes` 字节的小写 hex 文本（0..1 MiB） |
+| `random_u64()` | OS CSPRNG 的 64 位原始位模式，按 `int` 返回（`type_of` 为 `int`） |
+| `base85_encode(data)` / `base85_decode(text)` | Adobe ASCII85（见上文语义替换） |
+
+## 原生 CLI 参考
+
+| 命令 | 关键选项 |
+| --- | --- |
+| `cosmic run <file.cos|file.cbc> [-- args...]` | `-O0|-O1|-O2|-O|--opt=N`（默认 `-O2`）、`--strict`、`--no-jit/--jit/--jit-stats/--jit-threshold N`、`--no-cache`、`--boot-trace`、`--no-external-commands`、`--no-input`、`--max-loop-iterations N`、`--no-color`、`-h/--help` |
+| `cosmic build <file.cos|file.cbc>` | `-o/--output PATH`、`-O*`（默认 `-O2`）、`--strict`、`--x64/--native`、`--target portable|host`、`-q/--quiet`、`--no-color`、`-h/--help` |
+| `cosmic check <file.cos>` | `--strict`、`--json`、`--no-color`、`-h/--help` |
+| `cosmic dump <file.cbc|file.cos>` | `-O*`（默认 `-O0`）、`--no-color`、`-h/--help` |
+| `cosmic vm <file.cbc>` | 同 `run`（`.cbc` 路径） |
+| `cosmic version` | `--json`（`{"name","version","codename","backend","features"}`）；首行 `cosmic 6.0.0 (Nyx)` |
+| `cosmic help [cmd]` | 全局/逐命令帮助（stdout，退出码 0；未知命令退出 2） |
+| `cosmic pkg | new | init | add | remove | install | index | registry | test` | 委托 `cosp`（`cosmic help pkg` / `cosmic pkg --help` 可达 cosp 帮助） |
+
+* **严格解析**：未知选项 → `cosmic <cmd>: unknown option '<opt>'` + `hint: run 'cosmic <cmd> --help'`，退出码 2；缺选项值同理；`--` 之后原样作为程序参数（`args_count()`/`args_at(i)`）。无参数 `cosmic` 打印精简帮助到 stderr 并退出 2。
+* **颜色**：仅当输出流是 TTY 且未设 `NO_COLOR` / `--no-color` 时启用 ANSI（Windows 启用 `ENABLE_VIRTUAL_TERMINAL_PROCESSING`）；重定向输出无转义序列。
+* **`check` 文本诊断**（stderr，退出码 1）：
+  ```
+  error: <message>
+    --> <file>:<line>
+     |
+  <line> | <source line>
+     |    ^
+  ```
+  插入符对齐行内首个非空白列；无行号/读不到文件时省略源码片段。`--json` 保持 `{"diagnostics":[{"line":N,"message":"...","severity":"error"}]}`（成功 `{"diagnostics":[]}`），消息经 JSON 转义（引号/反斜杠/控制字符）。
+* **`build` 摘要**：stderr `Generated bytecode: <out> (<N> bytes, -O<level>)` / `Generated x64 executable: <out>`；`-q/--quiet` 只静默成功摘要，错误仍输出。
+* **运行时错误**：`cosmic run` 失败时 stderr `runtime error: <message>`，退出码 1；程序自身 `exit(N)` 原样返回 N。
+* `cosmicc --strict` 开启严格编译（覆盖源码 `#%strict = off`）；`cosmicc --help` / `cosmicvm --help` 输出到 stdout 退出 0；无参数或未知选项退出 2；`cosmicc -h` 同 `--help`；`cosmicvm --jit-threshold` 缺值退出 2。
+
+## 测试与 CI
+
+* 新的原生 golden 测试（全部经 `cosmic`/`cosmicc`/`cosmicvm`/`cosp` 子进程执行，同一程序默认 `-O0` 与 `-O2` 双跑断言 stdout + 退出码一致）：
+  * `tests/native_support.py`（工具定位、`run_source`/`run_file`/`compile_source`/`check_opt`）；
+  * `tests/test_native_language.py`（变量/文本/算术与各数学模式/循环与 break/continue/if-else/递归与闭包/记录与 operator/文本字段/数组/文本与 bytes 函数/exit/程序参数/include/`kill` + 软错误）；
+  * `tests/test_native_builtins.py`（数学、文本、数组、bytes、`bytes_write_u32`、编码/CRC、SHA-256/HMAC 标准向量、错误保留）；
+  * `tests/test_native_diagnostics.py`（文本诊断源码行 + 插入符、JSON 结构/转义、缺失文件、build 诊断）；
+  * `tests/test_native_hop.py`（`--emit-pre` 动词展开/粒子/数组裸名/`require_ok` 守卫/中文标识符改写/英文同义/执行结果）；
+  * `tests/test_native_cosp.py`（`new`/`init`/本地依赖 `install` + `cosp.lock` 哈希/锁不一致拒绝/`remove`/`registry list`/`build` + `run`）；
+  * `tests/test_native_english_ui.py`（扫描 `native/` C 源码字符串字面量，仅允许 `pre.c` 的 HOP 动词/粒子/`存` 为中文）；
+  * `tests/test_native_cli.py`、`tests/test_v12_2_optimizer.py`、`tests/test_v13_crypto.py`；
+  * `tests/test_v14_optimizer.py`（优化器 v2：常量传播/强度削减/纯内置预计算/不可变全局/CFG 不可达块/peephole、语义对拍、stage0↔stage1 逐字节）；
+  * `tests/test_v14_apis.py`（119 个新内置 API 的正常/边界/错误路径 + 119 项元数/注册校验）；
+  * `tests/test_v14_strict.py`（严格模式：开关/头部 flag/CLI、31 类编译期拒绝、stage0↔stage1 诊断与字节一致、运行期空值拒绝、JIT/解释器/AOT/`cosmicvm` 一致性）；
+  * `tests/test_v14_gaps.py`（`#atom`、`tape_*`、`#%precision`、`#%namespace`/`#%use`、`#%target`/`--target`、软错误/`err_count`/`require_ok`、确定性 examples `-O0/-O2` 双跑）。
+* 旧解释器测试（23 个文件）移入 `archive/v13-python-c11/tests/`；`pytest.ini` 限定 `testpaths = tests` 并排除 `archive`。
+* `.github/workflows/ci.yml`：去掉 Python 解释器测试矩阵与 `compileall cosmic_interpreter`，只保留 `native` job（ubuntu + windows）：setup-python + pytest → CMake/Ninja 构建 → `ctest` → `pytest -q` → 字节码/JIT/AOT/cosp/portable 冒烟 → `parity_bootstrap.py --examples` → `--opt 2 --semantic` → `opt_parity_stage0.py --level 1/2` → `git diff --check`。
+
+## 验证结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `cmake --build native/build` | 通过（GCC 13.2 x86_64 MinGW-w64） |
+| `ctest --test-dir native/build --output-on-failure` | **8/8 通过**：`test_aot_full`、`test_common`、`test_crypto`、`test_opt`、`test_vm`、`test_x64`、`test_embed`（含 `COSMIC_OPT_STRICT`）、`installer_roundtrip` |
+| `python -m pytest -q` | **281 passed**（含 `test_v14_apis.py`、`test_v14_strict.py`、`test_v14_gaps.py`） |
+| `python scripts/parity_bootstrap.py --examples --self` | 53/53 逐字节一致（stage0 `-O0` == stage1 `-O0`）+ self-host `stage2 == stage1` |
+| `python scripts/parity_bootstrap.py --opt 2 --semantic --examples` | 通过（stage1 `-O2` 语义与 stage0 `-O0` 一致） |
+| `python scripts/opt_parity_stage0.py --level 1 / --level 2` | 53/53 语料 + 示例逐字节一致（含 1 个双方一致拒绝的负例） |
+| `python scripts/opt_bootstrap.py --level 2` | `stage1o == stage2o` 固定点通过（见下文实测耗时） |
+| `python scripts/bench_v12.py --check-only` | interpreter / JIT / AOT 三后端输出一致 |
+| `python scripts/check_sidechannel.py` | 源码检查 + Welch t 时序检查全部 PASS |
+| `python scripts/bench_startup.py --repeat 3 --budget-ms 5` | 通过：`cosmic run(tiny)` 0.256 ms、`sha256 cached` 0.668 ms、`cosmicvm` 0.160 ms、AOT exe 0.028 ms（均 < 1 ms） |
+| `python scripts/check_readme_toc.py` | TOC 锚点全部可解析 |
+| `cosmic --version` / `cosp --version` / `cosmic version --json` | `cosmic 6.0.0 (Nyx)` / `cosp 6.0.0 (Sleipnir)` / 合法 JSON |
+| `python scripts/check_release_version.py v6.0.0 --native-dir native/build` | 通过 |
+| CLI 冒烟：`cosmic run/build/check --help`、`cosmicc --help` | 均列出 `--strict`；`cosmic check --strict --json` 输出结构化诊断，文本诊断含源码行与插入符 |
+
+## 已知限制
+
+* 优化器 v2 的保守边界：常量传播/强度削减按基本块进行，不跨基本块；不可变全局传播只跟踪基本块内紧邻初始化的常量，调用会清空可变表；纯内置预计算白名单仅覆盖 `strlen`/`chr`/`ord`/`abs`/`clamp`/`gcd`/`crc32`/hex/base64/base64url/base32/SHA-256/SHA-512/SHA3-256/HMAC-SHA256-hex；浮点/复数/bigint 以及越界、除零、非法位运算保持运行时错误不折叠；不做跨基本块数据流、全局类型推断或无副作用死局部写入删除。所有规则以 VM 语义为准，拿不准不折。
+* 条件跳转到下一条（`JMP_IF_*` 目标 == 下一条）未做删除（需保持弹栈语义 `POP` 且改写指令长度），保留原样。
+* 严格模式的边界：局部确定赋值在 `if` 处按两分支交集合并、`while` 恢复循环前状态；嵌套函数对父作用域 upvalue 的写回不做静态赋值追踪（保守交给运行期检查）；严格模式下 JIT 热区保持解释执行（`jit_compile` 返回失败）以统一检查语义；严格编译会把软全局加载改写为硬 `LOAD_GLOBAL`，因此 `print (<{var}>)` 对未定义全局是编译期错误。
+* 性能：`scripts/bench_bootstrap.py`、`scripts/bench_startup.py` 与 `--stats` 已就绪；启动到首指令已实测全部低于 1 ms（见上表）。`opt_bootstrap.py --level 2` 的本机耗时见本轮验证输出（未在文档中固化易变的绝对秒数）。
+* `tests/native_english_ui.py` 对 `native/front/pre.c` 的 HOP 动词表使用白名单（中文动词/粒子/`存` 是语言表面）。
+* `#%no-precompute*` 的冻结粒度是**源语句行**（标识符边界提及冻结变量即整行冻结），不是逐变量数据流分析。

@@ -1,9 +1,9 @@
 #% ============================================================
 #% Cosmic ASM 全语法示例（v1 → v10）
 #%
-#% 这个文件把当前语言支持的全部语法各演示一遍，解释器与 GCC 编译版输出一致：
-#%     python -m cosmic_interpreter.cosmic_cli run   examples/full_syntax.cos
-#%     python -m cosmic_interpreter.cosmic_cli build examples/full_syntax.cos -o full_syntax
+#% 这个文件把当前语言支持的全部语法各演示一遍，原生 VM 与 x64 AOT 版输出一致：
+#%     cosmic run   examples/full_syntax.cos
+#%     cosmic build examples/full_syntax.cos -o full_syntax.cbc
 #%
 #% 有三类语法无法塞进同一个可运行文件，写在 examples/full_syntax_platform.cos 与
 #% 本文件末尾的注释里：#dll（仅 Windows + 需要链接系统库）、#%asm（仅编译版）、

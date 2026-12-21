@@ -2,10 +2,10 @@
 #%
 #% 三种「以前写不出来」的抽象，现在都能封装成函数：
 #%
-#%   python -m cosmic_interpreter cosine run examples/v9_delta.cos
-#%   python -m cosmic_interpreter cosine build examples/v9_delta.cos -o v9demo
+#%   cosmic run   examples/v9_delta.cos
+#%   cosmic build examples/v9_delta.cos -o v9demo.cbc
 #%
-#% 解释器与编译版输出一致。
+#% 原生 VM 与 x64 AOT 版输出一致。
 
 #%include = "../lib/text.cos"
 

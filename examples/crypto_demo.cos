@@ -1,0 +1,72 @@
+#% v13 Lynx: native cryptography API demo (native VM / JIT / AOT only).
+#%
+#% The v13 crypto builtins are implemented once in native/crypto (C99) and
+#% exposed through the VM builtin table, so the bytecode VM, the loop JIT, the
+#% AOT runtime and the embeddable cosmic_vm library all share them.
+#% The Python reference interpreter does not implement these algorithms, so
+#% this file is excluded from the native/Python parity script.
+#%
+#% Run: cosmic run examples/crypto_demo.cos
+
+#% ---- hashes / MAC / KDF ----
+var out = {"x"}
+push ({out} = sha256_hex("abc"))
+print (<{out}>)
+push ({out} = sha512_hex("abc"))
+print (<{out}>)
+push ({out} = sha3_256_hex("abc"))
+print (<{out}>)
+push ({out} = hmac_sha256_hex("Jefe", "what do ya want for nothing?"))
+print (<{out}>)
+bytes tag = hmac_sha256("Jefe", "what do ya want for nothing?")
+var ok = {"x"}
+push ({ok} = hmac_sha256_verify("Jefe", "what do ya want for nothing?", tag))
+print (<{ok}>)
+push ({ok} = hmac_sha256_verify("Jefe", "tampered message", tag))
+print (<{ok}>)
+
+#% ---- symmetric AEAD round-trip ----
+bytes key = random_bytes(32)
+bytes nonce = random_bytes(12)
+bytes aad = [1, 2, 3, 4]
+bytes plaintext = [104, 101, 108, 108, 111, 32, 118, 49, 51]
+bytes sealed = chacha20_poly1305_encrypt(key, nonce, aad, plaintext)
+bytes opened = chacha20_poly1305_decrypt(key, nonce, aad, sealed)
+push ({ok} = ct_equal_bytes(plaintext, opened))
+print (<{ok}>)
+bytes gcm = aes256_gcm_encrypt(key, nonce, aad, plaintext)
+bytes unsealed = aes256_gcm_decrypt(key, nonce, aad, gcm)
+push ({ok} = ct_equal_bytes(plaintext, unsealed))
+print (<{ok}>)
+
+#% ---- public key cryptography ----
+bytes alice_private = random_bytes(32)
+bytes alice_public = x25519_base(alice_private)
+bytes bob_private = random_bytes(32)
+bytes bob_public = x25519_base(bob_private)
+bytes shared_a = x25519(alice_private, bob_public)
+bytes shared_b = x25519(bob_private, alice_public)
+push ({ok} = ct_equal_bytes(shared_a, shared_b))
+print (<{ok}>)
+
+bytes seed = random_bytes(32)
+bytes public_key = ed25519_public(seed)
+bytes signature = ed25519_sign(seed, "cosmic v13 lynx")
+push ({ok} = ed25519_verify(public_key, "cosmic v13 lynx", signature))
+print (<{ok}>)
+push ({ok} = ed25519_verify(public_key, "cosmic v13 lynx!", signature))
+print (<{ok}>)
+
+#% ---- encodings and generic API helpers ----
+push ({out} = base64_encode("foobar"))
+print (<{out}>)
+push ({out} = hex_encode("foobar"))
+print (<{out}>)
+bytes digest = sha256("abc")
+push ({out} = hex_encode(digest))
+print (<{out}>)
+
+#% ---- wiping secrets ----
+bytes secret = random_bytes(32)
+push ({ok} = secure_zero(secret))
+print (<{ok}>)

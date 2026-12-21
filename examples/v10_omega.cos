@@ -7,8 +7,8 @@
 #%   - 记录能装文本字段（AST 节点）
 #%   - 递归够深（解释器 4096 层 / 编译版 1024 层）
 #%
-#%   python -m cosmic_interpreter.cosmic_cli run examples/v10_omega.cos
-#%   python -m cosmic_interpreter.cosmic_cli build examples/v10_omega.cos -o v10demo
+#%   cosmic run   examples/v10_omega.cos
+#%   cosmic build examples/v10_omega.cos -o v10demo.cbc
 
 record Token { kind : text, text : text, line }
 

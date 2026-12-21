@@ -147,16 +147,17 @@ print (<{TERM_CLEAR}>)
 print (<{TERM_ESC} (and) {"38;5;33m"}>)        # 256 色前景
 ```
 
-需要按行列拼数值的序列（如 `ESC[<行>;<列>H`）无法由用户函数生成，这部分由 Python 侧
-`tui.py` 负责，cos 侧只暴露静态常量。
+需要按行列拼数值的序列（如 `ESC[<行>;<列>H`）在 v14 起（Python 解释器 / TUI 已移除）
+由调用方直接用 `text_concat` / `to_text` 拼装，cos 侧只暴露静态常量。
 
 ## 验证方式
 
-每个 `lib/*.cos` 都用如下两步跑过，且输出逐字节一致：
+每个 `lib/*.cos` 都用如下步骤跑过：
 
-```powershell
-python -m cosmic_interpreter.cli 测试.cos
-python -m cosmic_interpreter.compiler 测试.cos -o build\测试.exe
+```
+cosmic run 测试.cos
+cosmic build 测试.cos -o build\测试.cbc
+cosmic build --x64 测试.cos -o build\测试.exe
 build\测试.exe
 ```
 

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE_DIR = ROOT / "native" / "build"
+NATIVE_DIR = Path(os.environ.get("COSMIC_NATIVE_DIR", ROOT / "native" / "build"))
 SUFFIX = ".exe" if os.name == "nt" else ""
 
 

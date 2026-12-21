@@ -12,9 +12,12 @@ Usage::
 
 Produces (into ``--out``):
 
-* ``cosmic-<version>-<platform>.zip|tar.gz``        toolchain + docs
+* ``cosmic-<version>-<platform>.zip|tar.gz``        toolchain + SDK (libcosmic_core + headers) + docs
 * ``cosmic-embed-<version>-<platform>.zip|tar.gz``  header + static/shared lib + CMake config + example
 * ``SHA256SUMS.txt``                                sha256 of every archive above
+
+The local ``prebuilt/`` directory (ignored by git) is the recommended staging
+area for release assets; GitHub Releases remains the publishing channel.
 
 The version and codename are read from ``cosmic --version`` (no hardcoded
 version strings here).
@@ -34,7 +37,7 @@ from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 # v12.2: all documentation is merged into README-syntax.md (README.md is the entry page)
-_DOC_FILES = ["README-syntax.md"]
+_DOC_FILES = ["README-syntax.md", "RELEASE_NOTES.md"]
 # deterministic timestamps so two runs on the same inputs produce identical archives
 _FIXED_DATE = (2026, 1, 1, 0, 0, 0)
 
@@ -151,8 +154,9 @@ def _write_archive(path: Path, entries: list[tuple[str, bytes]]) -> None:
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 info.mtime = 0
-                info.mode = 0o755 if name.rpartition("/")[2] in {
-                    "cosmic", "cosmicc", "cosmicvm", "cosp"} else 0o644
+                base = name.rpartition("/")[2]
+                info.mode = 0o755 if base in {
+                    "cosmic", "cosmicc", "cosmicvm", "cosp"} or ".so" in base else 0o644
                 tf.addfile(info, io.BytesIO(data))
 
 
@@ -179,7 +183,38 @@ def build_toolchain(native_dir: Path, platform: str, version: str) -> list[tuple
         src = _REPO_ROOT / doc
         if src.is_file():
             _add_bytes(entries, doc, src.read_bytes())
+    _add_toolchain_sdk(entries, native_dir, platform)
     return entries
+
+
+def _add_toolchain_sdk(entries: list[tuple[str, bytes]], native_dir: Path, platform: str) -> None:
+    """v15: ship the full-stack embedding SDK alongside the CLI binaries."""
+    core_name = "libcosmic_core.dll" if platform == "win-x64" else "libcosmic_core.so"
+    core = native_dir / core_name
+    if core.is_file():
+        _add_bytes(entries, f"lib/{core_name}", core.read_bytes())
+    if platform == "win-x64":
+        vm = native_dir / "cosmic_vm.dll"
+        if vm.is_file():
+            _add_bytes(entries, "lib/cosmic_vm.dll", vm.read_bytes())
+    else:
+        vm_soname = native_dir / "libcosmic_vm.so.1"
+        vm_link = native_dir / "libcosmic_vm.so"
+        if vm_soname.is_file():
+            data = vm_soname.read_bytes()
+            _add_bytes(entries, "lib/libcosmic_vm.so.1", data)
+            _add_bytes(entries, "lib/libcosmic_vm.so", data)
+        elif vm_link.is_file():
+            data = vm_link.read_bytes()
+            _add_bytes(entries, "lib/libcosmic_vm.so", data)
+            _add_bytes(entries, "lib/libcosmic_vm.so.1", data)
+    for header in ("vm.h", "runtime.h", "ide.h"):
+        src = _REPO_ROOT / "native" / "include" / "cosmic" / header
+        if src.is_file():
+            _add_bytes(entries, f"include/cosmic/{header}", src.read_bytes())
+    demo = _REPO_ROOT / "native" / "embed" / "embed_session_demo.c"
+    if demo.is_file():
+        _add_bytes(entries, "examples/embed_session_demo.c", demo.read_bytes())
 
 
 def build_embed(native_dir: Path, platform: str, version: str) -> list[tuple[str, bytes]]:

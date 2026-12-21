@@ -69,6 +69,7 @@ config.local.php
 # ---- v12.1: 编译产物一律不进仓库（走 GitHub Releases，见 .github/workflows/release.yml） ----
 dist/
 artifacts/
+prebuilt/
 native/build/
 *.zip
 *.tar.gz

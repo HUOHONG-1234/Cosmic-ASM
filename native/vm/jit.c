@@ -18,8 +18,16 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#define JIT_ABI_ARG0 X64_RCX
+#define JIT_ABI_ARG1 X64_RDX
+#define JIT_ABI_ARG2 X64_R8
+#define JIT_ABI_ARG3 X64_R9
 #else
 #include <sys/mman.h>
+#define JIT_ABI_ARG0 X64_RDI
+#define JIT_ABI_ARG1 X64_RSI
+#define JIT_ABI_ARG2 X64_RDX
+#define JIT_ABI_ARG3 X64_RCX
 #endif
 
 #define JIT_MAX_GLOBALS 64
@@ -87,15 +95,16 @@ static void exec_protect_read(void *memory, size_t size) {
     DWORD old = 0;
     VirtualProtect(memory, size ? size : 1, PAGE_EXECUTE_READ, &old);
 #else
-    (void)memory; (void)size;
+    if (memory && size) mprotect(memory, size, PROT_READ | PROT_EXEC);
 #endif
 }
 
-static void exec_free(void *memory) {
+static void exec_free(void *memory, size_t size) {
 #ifdef _WIN32
+    (void)size;
     VirtualFree(memory, 0, MEM_RELEASE);
 #else
-    (void)memory;
+    if (memory) munmap(memory, size ? size : 1);
 #endif
 }
 
@@ -233,7 +242,7 @@ void vm_jit_free(Vm *vm) {
     for (size_t i = 0; state->regions && i < state->region_slots; ++i) {
         JitRegion *region = state->regions[i];
         if (!region) continue;
-        if (region->code) exec_free(region->code);
+        if (region->code) exec_free(region->code, region->code_size);
         free(region);
     }
     free(state->regions);
@@ -589,7 +598,7 @@ static int jit_compile(Vm *vm, JitRegion *region) {
     x64_push(b, X64_R13);
     x64_push(b, X64_R14);
     x64_sub_ri(b, X64_RSP, 40); /* 32 字节 shadow + 8 字节对齐；此后 rsp 16 字节对齐 */
-    x64_mov_rr(b, X64_RBX, X64_RCX);
+    x64_mov_rr(b, X64_RBX, JIT_ABI_ARG0);
     x64_mov_rm(b, X64_RAX, X64_RBX, (int32_t)offsetof(Vm, stack));
     x64_mov_rm32(b, X64_RDX, X64_RBX, (int32_t)offsetof(Vm, sp));
     x64_mov_rr(b, X64_R8, X64_RDX);
@@ -600,7 +609,7 @@ static int jit_compile(Vm *vm, JitRegion *region) {
     x64_add_rr(b, X64_R12, X64_R8);
     if (uses_locals) {
         int ok = x64_new_label(b);
-        x64_mov_rr(b, X64_RCX, X64_RBX);
+        x64_mov_rr(b, JIT_ABI_ARG0, X64_RBX);
         x64_mov_abs(b, X64_RAX, (uint64_t)(uintptr_t)&jit_current_locals);
         x64_call_reg(b, X64_RAX);
         x64_test_rr(b, X64_RAX, X64_RAX);
@@ -798,10 +807,10 @@ static int jit_compile(Vm *vm, JitRegion *region) {
                 for (int k = 0; k < region->nglobals; ++k) if (region->global_const[k] == in->a) { slot = k; break; }
                 if (slot < 0) { free(insns); x64_free(&buf); if (dbg) fprintf(stderr, "[jit] compile failed at line %d\n", __LINE__); return -1; }
                 emit_sync_sp(&jc);
-                x64_mov_abs(b, X64_RCX, (uint64_t)(uintptr_t)region);
-                x64_mov_rr(b, X64_RDX, X64_RBX);
-                x64_mov_ri32(b, X64_R8, (int32_t)slot);
-                x64_lea(b, X64_R9, X64_R12, -VS);
+                x64_mov_abs(b, JIT_ABI_ARG0, (uint64_t)(uintptr_t)region);
+                x64_mov_rr(b, JIT_ABI_ARG1, X64_RBX);
+                x64_mov_ri32(b, JIT_ABI_ARG2, (int32_t)slot);
+                x64_lea(b, JIT_ABI_ARG3, X64_R12, -VS);
                 x64_mov_abs(b, X64_RAX, (uint64_t)(uintptr_t)&jit_store_global);
                 x64_call_reg(b, X64_RAX);
                 emit_reload_sp(&jc);
@@ -820,7 +829,7 @@ static int jit_compile(Vm *vm, JitRegion *region) {
             }
             case OP_SET_LAST: {
                 emit_sync_sp(&jc);
-                x64_mov_rr(b, X64_RCX, X64_RBX);
+                x64_mov_rr(b, JIT_ABI_ARG0, X64_RBX);
                 x64_mov_abs(b, X64_RAX, (uint64_t)(uintptr_t)&jit_set_last);
                 x64_call_reg(b, X64_RAX);
                 x64_test_rr(b, X64_RAX, X64_RAX);
@@ -882,9 +891,9 @@ static int jit_compile(Vm *vm, JitRegion *region) {
                 }
                 x64_mov_mi64(b, X64_RBX, (int32_t)offsetof(Vm, pc), (int64_t)ipc);
                 emit_sync_sp(&jc);
-                x64_mov_rr(b, X64_RCX, X64_RBX);
-                x64_mov_ri32(b, X64_RDX, (int32_t)in->a);
-                x64_mov_ri32(b, X64_R8, (int32_t)in->b);
+                x64_mov_rr(b, JIT_ABI_ARG0, X64_RBX);
+                x64_mov_ri32(b, JIT_ABI_ARG1, (int32_t)in->a);
+                x64_mov_ri32(b, JIT_ABI_ARG2, (int32_t)in->b);
                 x64_mov_abs(b, X64_RAX, (uint64_t)(uintptr_t)&jit_call_builtin);
                 x64_call_reg(b, X64_RAX);
                 x64_test_rr(b, X64_RAX, X64_RAX);

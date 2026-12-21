@@ -1,9 +1,9 @@
 # Cosmic ASM 完整手册
 
 > 唯一手册：语法参考 → 字节码规范 → 包管理器 → 报错排查 → 构建/测试/发布 → 版本与架构 → v12.2 自举。
-> 项目简介与版本速览看 [README.md](./README.md)。
+> 项目简介与 v15 发行说明看 [RELEASE_NOTES.md](./RELEASE_NOTES.md)。
 >
-> **v14（6.0.0 / Nyx）现状**：Python 参考解释器、C11 后端与 REPL/TUI 已于 v14 整体移除（仅本地归档，不入库）；当前工具链为纯原生 `cosmic` / `cosmicc` / `cosmicvm` / `cosp`。下文带「已于 v14 移除」横幅的章节只作历史参考；当前实现、优化器与 CLI 参考见文末 v14 章。
+> **v15（6.0.0 / Nyx）现状**：当前工具链为纯原生 `cosmic` / `cosmicc` / `cosmicvm` / `cosp`，新增 `CosmicSession` 全栈嵌入 ABI（`cosmic/runtime.h`，宿主只填表/选项）与 Linux（Debian / Arch x86_64）发行包；Python 参考解释器、C11 后端与 REPL/TUI 已于 v14 整体移除（仅本地归档，不入库）。下文带「已于 v14 移除」横幅的章节只作历史参考；当前实现、优化器与 CLI 参考见文末 v14 章。
 
 ## 目录
 
@@ -1913,7 +1913,7 @@ cd native\build; ctest --output-on-failure
 
 | 命令 | 覆盖 |
 | --- | --- |
-| `ctest --test-dir native\build --output-on-failure` | C 测试：`test_aot_full`、`test_common`、`test_crypto`、`test_embed`、`test_opt`、`test_vm`、`test_x64`、`installer_roundtrip` |
+| `ctest --test-dir native\build --output-on-failure` | C 测试：`test_aot_full`、`test_common`、`test_crypto`、`test_embed`、`test_opt`、`test_vm`、`test_x64`、`test_ide_abi`、`test_session`（Linux 同样运行，AOT 执行项按平台跳过）、`installer_roundtrip` |
 | `python -m pytest -q` | 原生 golden 套件：`test_native_language.py`、`test_native_builtins.py`、`test_native_diagnostics.py`、`test_native_hop.py`、`test_native_cosp.py`、`test_native_english_ui.py`、`test_native_cli.py`、`test_v12_2_optimizer.py`、`test_v13_crypto.py`、`test_v14_optimizer.py`、`test_v14_apis.py`、`test_v14_strict.py`、`test_v14_gaps.py` |
 | `python scripts\parity_bootstrap.py --examples` | stage0 `-O0` == stage1 `-O0` 逐字节（语料 + 示例）；`--self` 追加自举固定点 |
 | `python scripts\parity_bootstrap.py --examples --opt 1 --semantic` / `--opt 2 --semantic` | stage1 `-O1/-O2` 与 stage0 `-O0` 行为对拍 |
@@ -1927,18 +1927,30 @@ cd native\build; ctest --output-on-failure
 
 ## 发布（产物不进仓库）
 
-仓库只放源码；二进制通过 GitHub Releases 发布：
+仓库只放源码；二进制通过 GitHub Releases 发布；本地暂存目录 `prebuilt/`（被 `.gitignore` 忽略，如 `prebuilt/v15/`）：
 
-```
-python scripts\package_release.py --platform win-x64 --native-dir native\build --out dist
+```powershell
+# Windows 工具链 + 嵌入包（含 libcosmic_core、runtime.h/ide.h、embed_session_demo.c）
+python scripts\package_release.py --platform win-x64 --native-dir native\build --out prebuilt\v15
 # 只打嵌入包：加 --embed-only
 ```
 
-* `.github/workflows/release.yml`：推 tag `v*` 触发；win-x64 / linux-x64 各自 configure / build / ctest →
-  `package_release.py` → 校验和 → Release。
+```bash
+# Linux（本机可用 WSL2 Ubuntu；Debian 12 / Arch 由 CI 容器验证）
+python3 scripts/package_release.py --platform linux-x64 --native-dir native/build --out prebuilt/v15
+python3 scripts/package_linux.py --native-dir native/build --out prebuilt/v15
+# 产出：cosmic-6.0.0-linux-x64.tar.gz、cosmic-embed-6.0.0-linux-x64.tar.gz、
+#       cosmic-asm_6.0.0-1_amd64.deb、cosmic-asm-6.0.0-1-x86_64.pkg.tar.zst、SHA256SUMS.txt
+```
+
+* `RELEASE_NOTES.md`：v15 发行说明（根目录）；`release.yml` 用 `body_path: RELEASE_NOTES.md` 作为 Release 正文，并随工具链/嵌入包分发。
+* `.github/workflows/release.yml`：推 tag `v*`（当前 `v6.0.0`）触发；Windows / Debian 12 / Arch x86_64 容器构建测试 →
+  `package_release.py` + `package_linux.py` → 全平台 `SHA256SUMS.txt` → Release。
 * `scripts/get_cosmic.sh` / `scripts/get_cosmic.ps1`：从 `releases/latest` 下载本平台资产。
-* 仓库卫生：`.gitignore` 兜底（`dist/ artifacts/ native/build/ archive/ *.exe *.dll *.cbc *.zip *.msi *.a *.lib` 等），CI 断言 `git ls-files` 里没有二进制。
+* 仓库卫生：`.gitignore` 兜底（`dist/ prebuilt/ artifacts/ native/build/ archive/ *.exe *.dll *.cbc *.zip *.msi *.a *.lib` 等），CI 断言 `git ls-files` 里没有二进制。
 * 安装器：`cosmic-setup.exe`（Win32，MIT `Copyright (c) 2026 Aya`，`/S /ACCEPT-LICENSE /NOPATH /NOSHORTCUT /D=...`，卸载 `/S /UNINSTALL /D=...`）。
+* Linux 安装：`sudo apt install ./cosmic-asm_6.0.0-1_amd64.deb`（Debian/Ubuntu）或 `sudo pacman -U cosmic-asm-6.0.0-1-x86_64.pkg.tar.zst`（Arch），或解压 `cosmic-6.0.0-linux-x64.tar.gz` 直接运行；`packaging/linux/PKGBUILD` 提供 Arch 模板。Linux 无 ELF AOT（`--x64` 仍为 win-x64 PE）；`.cgui` GUI 为 Win32 后端，Linux headless；无法运行原生包时可自行安装 Wine 运行 Windows 版（非官方支持）。
+* v15 的 Linux 构建环境：本机只有 WSL2 Ubuntu 22.04（glibc 2.35）时可直接产出本地 Linux 包；Debian 12 容器与 Arch 容器在 CI 中验证并产出对应发行包。
 
 ## CLI 一览（`cosmic`）
 
@@ -2032,6 +2044,7 @@ replace_text text "ERROR" "error" to cleaned
 | v12.3 | Tabby Cat | 自举编译器的 C1 / C2 优化（`-O0/-O1/-O2`）、`bytes_resize`、`cosmic build` 接受 `.cbc` |
 | v13 | Lynx | 可靠密码学（哈希/MAC/KDF、AEAD、X25519/Ed25519、scrypt、编码）、侧信道缓解、CSPRNG 修复、通用 API 扩充 |
 | v14 | Nyx | 优化器 v2（O1/O2 扩展 + `#%no-precompute*`）、C stage0 优化器与 `-O`（`cosmic build/run` 默认 `-O2`）、自举 `--stats` 与 bytes 热路径、原生 CLI 重做（无 REPL/TUI）、移除 Python 解释器/C11 后端 |
+| v15 | Nyx | `CosmicSession` 全栈嵌入 ABI（`cosmic/runtime.h`，宿主只填表/声明；`libcosmic_core` 统一拥有编译/VM/诊断/生命周期）、IDE ABI 兼容、Linux Debian/Arch x86_64 支持与 `.deb`/Arch 包、JIT System V ABI Linux 修复、预编译包/发行说明收尾（仍发行 6.0.0） |
 
 ---
 

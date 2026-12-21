@@ -172,7 +172,7 @@ int main(void) {
 #ifdef _WIN32
     _chdir("..\\..");
 #else
-    (void)chdir("..");
+    (void)chdir("../..");
 #endif
     printf("[aot full syntax sweep]\n");
     for (int i = 0; EXAMPLES[i]; ++i) compare_case(EXAMPLES[i]);

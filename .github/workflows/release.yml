@@ -1,11 +1,10 @@
 name: Release
 
-# v12.1: compiled artefacts are published here, not stored in the repository.
-# A tag `v4.1.0` (matching `cosmic --version`) builds win-x64 + linux-x64,
-# runs the native test-suite and uploads the release archives:
-#   cosmic-<ver>-<platform>.zip|tar.gz          toolchain + docs
-#   cosmic-embed-<ver>-<platform>.zip|tar.gz    embeddable VM (header + libs + cmake config + example)
-#   SHA256SUMS.txt
+# v15: one release build per target:
+#   Windows     -> cosmic-6.0.0-win-x64.zip + cosmic-embed-6.0.0-win-x64.zip
+#   Debian 12   -> cosmic-6.0.0-linux-x64.tar.gz + embed tar.gz + cosmic-asm_6.0.0-1_amd64.deb
+#   Arch        -> cosmic-asm-6.0.0-1-x86_64.pkg.tar.zst
+#   publish     -> SHA256SUMS.txt + RELEASE_NOTES.md body + all assets
 on:
   push:
     tags: ["v*"]
@@ -15,20 +14,20 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: package (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: win-x64
-          - os: ubuntu-latest
-            platform: linux-x64
+  build-windows:
+    name: package (Windows / win-x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install pytest
+        shell: bash
+        run: python -m pip install -q pytest
 
       - name: Configure (CMake + Ninja)
         shell: bash
@@ -41,50 +40,123 @@ jobs:
       - name: Test
         shell: bash
         run: |
-          cd native/build
-          ctest --output-on-failure
+          ctest --test-dir native/build --output-on-failure
+          python -m pytest -q
 
       - name: Check the tag matches the built version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: python scripts/check_release_version.py "${{ github.ref_name }}" --native-dir native/build
 
-      - name: Package release archives
+      - name: Package win-x64 assets
         shell: bash
-        run: |
-          python scripts/package_release.py \
-            --platform ${{ matrix.platform }} \
-            --native-dir native/build \
-            --out dist
+        run: python scripts/package_release.py --platform win-x64 --native-dir native/build --out dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.platform }}
+          name: release-win-x64
+          path: dist/*
+          if-no-files-found: error
+
+  build-debian:
+    name: package (Debian 12 / linux-x64)
+    runs-on: ubuntu-latest
+    container: debian:12
+    timeout-minutes: 45
+    steps:
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 python3-pytest git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Configure, build and test
+        run: |
+          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build
+          ctest --test-dir native/build --output-on-failure
+          python3 -m pytest -q
+
+      - name: Check the tag matches the built version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/check_release_version.py "${{ github.ref_name }}" --native-dir native/build
+
+      - name: Package Linux x64 + Debian .deb
+        run: |
+          python3 scripts/package_release.py --platform linux-x64 --native-dir native/build --out dist
+          python3 scripts/package_linux.py --native-dir native/build --out dist --formats deb
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-debian
+          path: dist/*
+          if-no-files-found: error
+
+  build-arch:
+    name: package (Arch / x86_64)
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 45
+    steps:
+      - name: Install build prerequisites
+        run: |
+          pacman -Syu --noconfirm --needed cmake ninja python python-pytest git zstd
+
+      - uses: actions/checkout@v4
+
+      - name: Configure, build and test
+        run: |
+          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build
+          ctest --test-dir native/build --output-on-failure
+          python3 -m pytest -q
+
+      - name: Check the tag matches the built version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/check_release_version.py "${{ github.ref_name }}" --native-dir native/build
+
+      - name: Package Arch x86_64 package
+        run: |
+          python3 scripts/package_linux.py --native-dir native/build --out dist --formats arch
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-arch
           path: dist/*
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build-windows, build-debian, build-arch]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4 # RELEASE_NOTES.md for body_path
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Rebuild SHA256SUMS over all platforms
+      - name: Rebuild SHA256SUMS and include release notes
         shell: bash
         run: |
+          cp RELEASE_NOTES.md dist/RELEASE_NOTES.md
           python - <<'PY'
           import hashlib, pathlib
           dist = pathlib.Path("dist")
+          sums = dist / "SHA256SUMS.txt"
+          if sums.exists():
+              sums.unlink()
           lines = []
           for path in sorted(dist.iterdir()):
-              if path.name.endswith((".zip", ".tar.gz")):
+              if path.is_file():
                   digest = hashlib.sha256(path.read_bytes()).hexdigest()
                   lines.append(f"{digest}  {path.name}")
-          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-          print((dist / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+          sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(sums.read_text(encoding="utf-8"))
           PY
 
       - name: Publish GitHub Release
@@ -92,4 +164,5 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false

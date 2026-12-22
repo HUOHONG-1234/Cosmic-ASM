@@ -59,7 +59,9 @@ jobs:
 
       - name: pytest (native golden test suite)
         shell: bash
-        run: python -m pytest -q
+        run: |
+          mkdir -p build
+          python -m pytest -q
 
       - name: Bytecode smoke (compile + run examples)
         shell: bash

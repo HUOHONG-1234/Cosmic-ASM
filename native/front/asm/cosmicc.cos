@@ -1,4 +1,4 @@
-#% v12.2 self-hosted cosmicc (stage1) — M2: infrastructure, arena strings, CBC1 serializer.
+#% v12.2 self-hosted cosmicc (stage1) — arena strings, CBC2 serializer (v21).
 #%
 #% Design notes (see README-syntax.md, v12.2 section):
 #%  * every compiler-internal string lives in one byte arena (g_arena) addressed by a
@@ -1083,11 +1083,12 @@ function serialize_out(target)
     }
     let out = bytes_alloc(0)
     let z = 0
-    while (z < 64)
+    while (z < 160)
     {
         let a = bytes_append(out, 0)
         set z = z + 1
     }
+    let const_off = bytes_len(out)
     let nconsts = sget(7)
     let i = 0
     while (i < nconsts)
@@ -1131,13 +1132,25 @@ function serialize_out(target)
     let r0 = bytes_set(out, 0, 67)
     let r1 = bytes_set(out, 1, 66)
     let r2 = bytes_set(out, 2, 67)
-    let r3 = bytes_set(out, 3, 49)
-    let r4 = bytes_set(out, 4, 1)
+    let r3 = bytes_set(out, 3, 50)
+    let r4 = bytes_set(out, 4, 2)
     let r5 = bytes_set(out, 5, 0)
     let sfl = 0
     if (sget(101) == 1)
     {
         set sfl = 1
+    }
+    if (sget(107) == 1)
+    {
+        set sfl = sfl | 2
+    }
+    if (sget(109) == 1)
+    {
+        set sfl = sfl | 4
+    }
+    if (sget(110) == 1)
+    {
+        set sfl = sfl | 8
     }
     let r6 = bytes_set(out, 6, sfl)
     let r7 = bytes_set(out, 7, 0)
@@ -1145,7 +1158,7 @@ function serialize_out(target)
     let r8 = bytes_set(out, 12, target)
     let r9 = bytes_set(out, 13, sget(5))
     let r10 = bytes_set(out, 14, sget(6))
-    let r11 = bytes_set(out, 15, 0)
+    let r11 = bytes_set(out, 15, sget(108) & 255)
     let h2 = set_hdr32(out, 16, 0)
     let h3 = set_hdr32(out, 20, nconsts)
     let h4 = set_hdr32(out, 24, clen)
@@ -1154,13 +1167,50 @@ function serialize_out(target)
     let h7 = set_hdr32(out, 36, nfuncs)
     let h8 = set_hdr32(out, 40, line_off)
     let h9 = set_hdr32(out, 44, line_count)
-    let h10 = set_hdr32(out, 48, 64)
+    let h10 = set_hdr32(out, 48, const_off)
     let h11 = set_hdr32(out, 52, code_off)
     let h12 = set_hdr32(out, 56, func_off)
+    #% v21: CBC2 extension header (bytes 64..95) + section table (bytes 96..159)
+    let hx1 = set_hdr32(out, 64, 96)
+    let hx2 = set_hdr32(out, 68, 6291460)
+    let hx3 = set_hdr32(out, 72, 2)
+    let feat = 0
+    if (sget(5) == 7)
+    {
+        set feat = feat | 1
+    }
+    if (sget(110) == 1)
+    {
+        set feat = feat | 2
+    }
+    let hx4 = set_hdr32(out, 76, feat)
+    let hx5 = set_hdr32(out, 80, 0)
+    let hx6 = set_hdr32(out, 84, 0)
+    let const_size = func_off - const_off
+    let func_size = line_off - func_off
+    let line_size = code_off - line_off
+    let sec0 = set_hdr32(out, 96, 1)
+    let sec1 = set_hdr32(out, 100, const_off)
+    let sec2 = set_hdr32(out, 104, const_size)
+    let sec3 = set_hdr32(out, 108, 0)
+    let sec4 = set_hdr32(out, 112, 2)
+    let sec5 = set_hdr32(out, 116, func_off)
+    let sec6 = set_hdr32(out, 120, func_size)
+    let sec7 = set_hdr32(out, 124, 0)
+    let sec8 = set_hdr32(out, 128, 3)
+    let sec9 = set_hdr32(out, 132, line_off)
+    let sec10 = set_hdr32(out, 136, line_size)
+    let sec11 = set_hdr32(out, 140, 0)
+    let sec12 = set_hdr32(out, 144, 4)
+    let sec13 = set_hdr32(out, 148, code_off)
+    let sec14 = set_hdr32(out, 152, clen)
+    let sec15 = set_hdr32(out, 156, 0)
     let h13 = set_hdr32(out, 60, 0)
     let crc = crc32(out)
     let h14 = set_hdr32(out, 60, crc)
-    return out
+    #% v22: append the CBC2 TYPES (TYP1) blob via the shared C analyzer
+    let out_typed = __cbc2_types(out)
+    return out_typed
 }
 
 #% ================= M2: expression parser =================
@@ -1417,7 +1467,7 @@ function strict_bit_mode_check()
         return 0
     }
     let m = sget(102)
-    if (m == 0 or m == 1 or m == 2 or m == 5)
+    if (m == 0 or m == 1 or m == 2 or m == 5 or m == 7)
     {
         return 0
     }
@@ -3348,6 +3398,26 @@ function parse_postfix()
             set r = 0 - 1
             continue
         }
+        if (ep_ch() == 91)
+        {
+            ep_adv(1)
+            let ri = parse_expr()
+            if (sget(28) == 1)
+            {
+                return 0 - 1
+            }
+            ep_skip()
+            if (ep_ch() != 93)
+            {
+                ep_error("missing ']' in index expression")
+                return 0 - 1
+            }
+            ep_adv(1)
+            let a = emit_op(91)
+            let lc = lit_clear()
+            set r = 0 - 1
+            continue
+        }
         break
     }
     return r
@@ -4650,6 +4720,10 @@ function mode_from_name(id)
     {
         return 3
     }
+    if (seqtxt_ci(id, "float32") == 1)
+    {
+        return 6
+    }
     if (seqtxt_ci(id, "complex") == 1)
     {
         return 4
@@ -4657,6 +4731,14 @@ function mode_from_name(id)
     if (seqtxt_ci(id, "bigint") == 1)
     {
         return 5
+    }
+    if (seqtxt_ci(id, "int") == 1)
+    {
+        return 7
+    }
+    if (seqtxt_ci(id, "pyint") == 1)
+    {
+        return 7
     }
     return 0 - 1
 }
@@ -4920,6 +5002,146 @@ function compile_directive(line, line_no)
     if (slice_ci(line, p, "strict") == 1)
     {
         return 0
+    }
+    if (slice_ci(line, p, "tolerant") == 1)
+    {
+        let qt = p + 8
+        let tbound = 0
+        if (qt >= n)
+        {
+            set tbound = 1
+        }
+        else
+        {
+            if (sbyte(line, qt) == 32 or sbyte(line, qt) == 9 or sbyte(line, qt) == 61)
+            {
+                set tbound = 1
+            }
+        }
+        if (tbound == 1)
+        {
+            while (qt < n and (sbyte(line, qt) == 32 or sbyte(line, qt) == 9))
+            {
+                set qt = qt + 1
+            }
+            if (qt < n and sbyte(line, qt) == 61)
+            {
+                let vt = strim_id(ssub(line, qt + 1, n - qt - 1))
+                if (seqtxt_ci(vt, "on") == 1 or seqtxt_ci(vt, "php") == 1)
+                {
+                    if (sget(101) == 1)
+                    {
+                        comp_error_lit(line_no, "strict and tolerant are mutually exclusive")
+                    }
+                    else
+                    {
+                        sset(110, 1)
+                    }
+                }
+                else
+                {
+                    if (seqtxt_ci(vt, "off") == 1)
+                    {
+                        sset(110, sget(111))
+                    }
+                    else
+                    {
+                        msg_clear()
+                        let mt0 = mb_lit("unknown tolerant setting '")
+                        let mt1 = mb_id(vt)
+                        let mt2 = mb_lit("' (expected on, off or php)")
+                        let ct = cerr_at(line_no)
+                    }
+                }
+            }
+            return 0
+        }
+    }
+    if (slice_ci(line, p, "fma") == 1)
+    {
+        let qf = p + 3
+        let fbound = 0
+        if (qf >= n)
+        {
+            set fbound = 1
+        }
+        else
+        {
+            if (sbyte(line, qf) == 32 or sbyte(line, qf) == 9 or sbyte(line, qf) == 61)
+            {
+                set fbound = 1
+            }
+        }
+        if (fbound == 1)
+        {
+            while (qf < n and (sbyte(line, qf) == 32 or sbyte(line, qf) == 9))
+            {
+                set qf = qf + 1
+            }
+            if (qf < n and sbyte(line, qf) == 61)
+            {
+                let vf = strim_id(ssub(line, qf + 1, n - qf - 1))
+                if (seqtxt_ci(vf, "on") == 1)
+                {
+                    sset(107, 1)
+                }
+                else
+                {
+                    if (seqtxt_ci(vf, "off") == 1)
+                    {
+                        sset(107, 0)
+                    }
+                    else
+                    {
+                        comp_error_lit(line_no, "unknown fma setting (expected on or off)")
+                    }
+                }
+            }
+            return 0
+        }
+    }
+    if (slice_ci(line, p, "reassoc") == 1)
+    {
+        let qr = p + 7
+        let rbound = 0
+        if (qr >= n)
+        {
+            set rbound = 1
+        }
+        else
+        {
+            if (sbyte(line, qr) == 32 or sbyte(line, qr) == 9 or sbyte(line, qr) == 61)
+            {
+                set rbound = 1
+            }
+        }
+        if (rbound == 1)
+        {
+            while (qr < n and (sbyte(line, qr) == 32 or sbyte(line, qr) == 9))
+            {
+                set qr = qr + 1
+            }
+            if (qr < n and sbyte(line, qr) == 61)
+            {
+                let vr = strim_id(ssub(line, qr + 1, n - qr - 1))
+                if (seqtxt_ci(vr, "on") == 1)
+                {
+                    sset(109, 1)
+                }
+                else
+                {
+                    if (seqtxt_ci(vr, "off") == 1)
+                    {
+                        sset(109, 0)
+                    }
+                    else
+                    {
+                        comp_error_lit(line_no, "unknown reassoc setting (expected on or off)")
+                    }
+                }
+            }
+            return 0
+        }
     }
     if (sget(101) == 1 and slice_ci(line, p, "memory") == 1)
     {
@@ -8012,6 +8234,25 @@ function compile_line(idx)
     {
         return 0
     }
+    let q2 = 0
+    while (q2 < slen(id) and is_ident_char(sbyte(id, q2)) == 1)
+    {
+        set q2 = q2 + 1
+    }
+    let after2 = q2
+    while (after2 < slen(id) and is_ws(sbyte(id, after2)) == 1)
+    {
+        set after2 = after2 + 1
+    }
+    if (q2 > 0 and after2 < slen(id) and sbyte(id, after2) == 40)
+    {
+        let rb = compile_expr_id(id, 0, lineno)
+        if (sget(3) == 0)
+        {
+            let pb = emit_op(6)
+        }
+        return 0
+    }
     if (stmt_encoding_line(id, lineno) == 1)
     {
         return 0
@@ -8112,7 +8353,11 @@ function compile_top_sequence(in_block)
 function cond_math_mode()
 {
     let m = sget(5)
-    if (m == 0 or m == 1 or m == 2 or m == 5)
+    if (m == 6)
+    {
+        return 6
+    }
+    if (m == 0 or m == 1 or m == 2 or m == 5 or m == 7)
     {
         return m
     }
@@ -8483,76 +8728,132 @@ function compile_func_body(scope)
             let target = strim_id(ssub(id, 4, eq2 - 4))
             let expr2 = strim_id(ssub(id, eq2 + 1, slen(id) - eq2 - 1))
             let dot = sfind(target, 46, 0)
-            if (dot >= 0)
+            let lb = sfind(target, 91, 0)
+            if (lb >= 0 and (dot < 0 or lb < dot))
             {
-                let base = strim_id(ssub(target, 0, dot))
-                let field = strim_id(ssub(target, dot + 1, slen(target) - dot - 1))
-                let depth = scope_lookup(scope, base)
-                if (depth != 0)
+                let tn = slen(target)
+                if (tn < 2 or sbyte(target, tn - 1) != 93)
                 {
-                    msg_clear()
-                    let m1 = mb_lit("unknown record local '")
-                    let m2 = mb_id(base)
-                    let m3 = mb_lit("'")
-                    let c = cerr_at(lineno)
+                    comp_error_lit(lineno, "invalid set statement")
                 }
                 else
                 {
-                    let slot2 = sget(32)
-                    if (sget(101) == 1 and scope_init_get(scope, slot2) == 0)
+                    let base = strim_id(ssub(target, 0, lb))
+                    let idx_text = strim_id(ssub(target, lb + 1, tn - lb - 2))
+                    let depth = scope_lookup(scope, base)
+                    if (depth < 0 or depth > 1)
                     {
-                        let eu = strict_uninit_error(lineno, base)
+                        msg_clear()
+                        let m1 = mb_lit("unknown local '")
+                        let m2 = mb_id(base)
+                        let m3 = mb_lit("'")
+                        let c = cerr_at(lineno)
                     }
                     else
                     {
-                        let rid2 = sgi(33)
-                        let fidx = find_field(rid2, field)
-                        if (fidx < 0)
+                        let slot = sget(32)
+                        let bad = 0
+                        if (sget(101) == 1 and depth == 0)
                         {
-                            msg_clear()
-                            let m1 = mb_lit("record '")
-                            let m2 = mb_id(rec_name(rid2))
-                            let m3 = mb_lit("' has no field '")
-                            let m4 = mb_id(field)
-                            let m5 = mb_lit("'")
-                            let c2 = cerr_at(lineno)
+                            if (scope_init_get(scope, slot) == 0)
+                            {
+                                let eu = strict_uninit_error(lineno, base)
+                                set bad = 1
+                            }
                         }
-                        else
+                        if (bad == 0)
                         {
-                            let a = emit_op_u32(9, slot2)
-                            let r = compile_expr_id(expr2, scope, lineno)
-                            let b = emit_op(55)
-                            let d = emit_u32(fidx)
-                            let ev = emit_op_u32(10, slot2)
+                            if (depth == 0)
+                            {
+                                let a = emit_op_u32(9, slot)
+                            }
+                            else
+                            {
+                                let a = emit_op_u32(14, slot)
+                            }
+                            let r = compile_expr_id(idx_text, scope, lineno)
+                            let r2 = compile_expr_id(expr2, scope, lineno)
+                            if (sget(3) == 0)
+                            {
+                                let b = emit_op(92)
+                            }
                         }
                     }
                 }
             }
             else
             {
-                let d2 = scope_lookup(scope, target)
-                let slot3 = sget(32)
-                let r2 = compile_expr_id(expr2, scope, lineno)
-                if (d2 == 0)
+                if (dot >= 0)
                 {
-                    let mset = scope_init_set(scope, slot3, 1)
-                    let a2 = emit_op(10)
-                    let b2 = emit_u32(slot3)
-                }
-                else
-                {
-                    if (d2 == 1)
+                    let base = strim_id(ssub(target, 0, dot))
+                    let field = strim_id(ssub(target, dot + 1, slen(target) - dot - 1))
+                    let depth = scope_lookup(scope, base)
+                    if (depth != 0)
                     {
-                        let a3 = emit_op(15)
-                        let b3 = emit_u32(slot3)
+                        msg_clear()
+                        let m1 = mb_lit("unknown record local '")
+                        let m2 = mb_id(base)
+                        let m3 = mb_lit("'")
+                        let c = cerr_at(lineno)
                     }
                     else
                     {
-                        msg_clear()
-                        let m1 = mb_lit("unknown local '")
-                        let m2 = mb_id(target)
-                        let m3 = mb_lit("'")
-                        let c3 = cerr_at(lineno)
+                        let slot2 = sget(32)
+                        if (sget(101) == 1 and scope_init_get(scope, slot2) == 0)
+                        {
+                            let eu = strict_uninit_error(lineno, base)
+                        }
+                        else
+                        {
+                            let rid2 = sgi(33)
+                            let fidx = find_field(rid2, field)
+                            if (fidx < 0)
+                            {
+                                msg_clear()
+                                let m1 = mb_lit("record '")
+                                let m2 = mb_id(rec_name(rid2))
+                                let m3 = mb_lit("' has no field '")
+                                let m4 = mb_id(field)
+                                let m5 = mb_lit("'")
+                                let c2 = cerr_at(lineno)
+                            }
+                            else
+                            {
+                                let a = emit_op_u32(9, slot2)
+                                let r = compile_expr_id(expr2, scope, lineno)
+                                let b = emit_op(55)
+                                let d = emit_u32(fidx)
+                                let ev = emit_op_u32(10, slot2)
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    let d2 = scope_lookup(scope, target)
+                    let slot3 = sget(32)
+                    let r2 = compile_expr_id(expr2, scope, lineno)
+                    if (d2 == 0)
+                    {
+                        let mset = scope_init_set(scope, slot3, 1)
+                        let a2 = emit_op(10)
+                        let b2 = emit_u32(slot3)
+                    }
+                    else
+                    {
+                        if (d2 == 1)
+                        {
+                            let a3 = emit_op(15)
+                            let b3 = emit_u32(slot3)
+                        }
+                        else
+                        {
+                            msg_clear()
+                            let m1 = mb_lit("unknown local '")
+                            let m2 = mb_id(target)
+                            let m3 = mb_lit("'")
+                            let c3 = cerr_at(lineno)
+                        }
                     }
                 }
             }
@@ -9017,6 +9318,162 @@ function compile_all()
     return 0
 }
 
+function scan_fma_lines()
+{
+    let n = sget(0)
+    let i = 0
+    while (i < n)
+    {
+        let id = line_id(i)
+        if (sstarts_ci(id, "#%") == 1)
+        {
+            let p = 2
+            let ln = slen(id)
+            while (p < ln and (sbyte(id, p) == 32 or sbyte(id, p) == 9))
+            {
+                set p = p + 1
+            }
+            if (slice_ci(id, p, "fma") == 1)
+            {
+                let q = p + 3
+                let bnd = 0
+                if (q >= ln)
+                {
+                    set bnd = 1
+                }
+                else
+                {
+                    if (sbyte(id, q) == 32 or sbyte(id, q) == 9 or sbyte(id, q) == 61)
+                    {
+                        set bnd = 1
+                    }
+                }
+                if (bnd == 1)
+                {
+                    while (q < ln and (sbyte(id, q) == 32 or sbyte(id, q) == 9))
+                    {
+                        set q = q + 1
+                    }
+                    if (q < ln and sbyte(id, q) == 61)
+                    {
+                        let v = strim_id(ssub(id, q + 1, ln - q - 1))
+                        if (seqtxt_ci(v, "on") == 1)
+                        {
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
+function scan_reassoc_lines()
+{
+    let n = sget(0)
+    let i = 0
+    while (i < n)
+    {
+        let id = line_id(i)
+        if (sstarts_ci(id, "#%") == 1)
+        {
+            let p = 2
+            let ln = slen(id)
+            while (p < ln and (sbyte(id, p) == 32 or sbyte(id, p) == 9))
+            {
+                set p = p + 1
+            }
+            if (slice_ci(id, p, "reassoc") == 1)
+            {
+                let q = p + 7
+                let bnd = 0
+                if (q >= ln)
+                {
+                    set bnd = 1
+                }
+                else
+                {
+                    if (sbyte(id, q) == 32 or sbyte(id, q) == 9 or sbyte(id, q) == 61)
+                    {
+                        set bnd = 1
+                    }
+                }
+                if (bnd == 1)
+                {
+                    while (q < ln and (sbyte(id, q) == 32 or sbyte(id, q) == 9))
+                    {
+                        set q = q + 1
+                    }
+                    if (q < ln and sbyte(id, q) == 61)
+                    {
+                        let v = strim_id(ssub(id, q + 1, ln - q - 1))
+                        if (seqtxt_ci(v, "on") == 1)
+                        {
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
+function scan_tolerant_lines()
+{
+    let n = sget(0)
+    let i = 0
+    while (i < n)
+    {
+        let id = line_id(i)
+        if (sstarts_ci(id, "#%") == 1)
+        {
+            let p = 2
+            let ln = slen(id)
+            while (p < ln and (sbyte(id, p) == 32 or sbyte(id, p) == 9))
+            {
+                set p = p + 1
+            }
+            if (slice_ci(id, p, "tolerant") == 1)
+            {
+                let q = p + 8
+                let bnd = 0
+                if (q >= ln)
+                {
+                    set bnd = 1
+                }
+                else
+                {
+                    if (sbyte(id, q) == 32 or sbyte(id, q) == 9 or sbyte(id, q) == 61)
+                    {
+                        set bnd = 1
+                    }
+                }
+                if (bnd == 1)
+                {
+                    while (q < ln and (sbyte(id, q) == 32 or sbyte(id, q) == 9))
+                    {
+                        set q = q + 1
+                    }
+                    if (q < ln and sbyte(id, q) == 61)
+                    {
+                        let v = strim_id(ssub(id, q + 1, ln - q - 1))
+                        if (seqtxt_ci(v, "on") == 1 or seqtxt_ci(v, "php") == 1)
+                        {
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    return 0
+}
+
 function scan_strict_lines()
 {
     let val = 0
@@ -9118,6 +9575,13 @@ function compile_file(path)
         set stv = 1
     }
     sset(101, stv)
+    sset(107, scan_fma_lines())
+    sset(109, scan_reassoc_lines())
+    sset(110, sget(111) | scan_tolerant_lines())
+    if (sget(101) == 1 and sget(110) == 1)
+    {
+        comp_error_lit(1, "strict and tolerant are mutually exclusive")
+    }
     if (sget(3) == 0)
     {
         let c = compile_all()
@@ -9186,6 +9650,8 @@ push ({g_scidx} = bytes_alloc(256))
 push ({g_ssimple} = bytes_alloc(256))
 push ({g_pval} = bytes_alloc(8))
 push ({g_argidx} = bytes_alloc(16))
+#% v17 O3 copy-propagation slot map
+push ({g_copymap} = bytes_alloc(0))
 #% immutable-global constant propagation table (32 entries)
 push ({g_scnt} = bytes_alloc(0))
 push ({g_gname} = bytes_alloc(128))
@@ -9765,6 +10231,16 @@ function optimize(level)
             set changed = changed + opt_pass_const_branch()
             set changed = changed + opt_pass_const_text()
         }
+        if (level >= 3)
+        {
+            set changed = changed + opt_pass_o3_float_fold()
+            set changed = changed + opt_pass_o3_copy_prop()
+            if (sget(101) == 0)
+            {
+                set changed = changed + opt_pass_o3_dead_store()
+            }
+            set changed = changed + opt_pass_math_mode_o3()
+        }
         if (changed == 0)
         {
             break
@@ -9941,6 +10417,59 @@ function mode_safe(op)
         return 1
     }
     return 0
+}
+
+#% O3: wider redundant MATH_MODE elimination (NOP/PUSH/POP/DUP/SWAP/locals/upvals/set_last)
+function mode_safe_o3(op)
+{
+    if (op >= 0 and op <= 10)
+    {
+        return 1
+    }
+    if (op == 14 or op == 15 or (op >= 47 and op <= 49))
+    {
+        return 1
+    }
+    return 0
+}
+
+function opt_pass_math_mode_o3()
+{
+    let n = ir_n()
+    let changed = 0
+    let i = 0
+    while (i < n)
+    {
+        if (bytes_get({g_ikeep}, i) == 1 and ir_frozen(i) == 0 and ir_op(i) == 84 and bytes_get({g_itarget}, i) == 0)
+        {
+            let k = ir_next(i)
+            while (k >= 0)
+            {
+                if (ir_frozen(k) == 1)
+                {
+                    break
+                }
+                let kop = ir_op(k)
+                if (kop == 84)
+                {
+                    let r = bytes_set({g_ikeep}, i, 0)
+                    set changed = changed + 1
+                    break
+                }
+                if (bytes_get({g_itarget}, k) == 1)
+                {
+                    break
+                }
+                if (mode_safe_o3(kop) == 0)
+                {
+                    break
+                }
+                set k = ir_next(k)
+            }
+        }
+        set i = i + 1
+    }
+    return changed
 }
 
 function opt_pass_math_mode()
@@ -10188,7 +10717,7 @@ function opt_pass_const_prop()
     let r1 = sset(81, 0)
     let r2 = sset(82, 1)
     let mode = sget(5)
-    if (mode > 5)
+    if (mode < 0 or mode > 6)
     {
         set mode = 3
     }
@@ -11209,7 +11738,7 @@ function opt_pass_const_fold()
     let n = ir_n()
     let changed = 0
     let mode = sget(5)
-    if (mode < 0 or mode > 5)
+    if (mode < 0 or mode > 6)
     {
         set mode = 3
     }
@@ -11536,6 +12065,439 @@ function fold_value()
 #% PUSH_I64 v ; JMP_IF_FALSE t  ->  JMP t (v != 0)
 #% PUSH_I64 0 ; JMP_IF_FALSE t  ->  deleted
 #% PUSH_I64 v ; JMP_IF_FALSE t  ->  JMP t (v != 0)
+#% replace instruction i with PUSH_F64 (append constant bits) and return its index
+function ir_replace_push_f64_bits(i, bits)
+{
+    let ci = add_f64_bits_const(bits)
+    let st = ir_begin_replace(i)
+    let x = ci & 4294967295
+    let a0 = ir_rput(2)
+    let a1 = ir_rput(x & 255)
+    let a2 = ir_rput((x >> 8) & 255)
+    let a3 = ir_rput((x >> 16) & 255)
+    let a4 = ir_rput((x >> 24) & 255)
+    let re = ir_end_replace(i, 5)
+    return 0
+}
+
+#% O3: floating-point constant folding.  Mirrors native/front/opt.c pass_o3_float_fold.
+function opt_pass_o3_float_fold()
+{
+    let n = ir_n()
+    let changed = 0
+    let mode = sget(5)
+    if (mode < 0 or mode > 6)
+    {
+        set mode = 3
+    }
+    let i = 0
+    while (i < n)
+    {
+        if (bytes_get({g_ikeep}, i) == 1)
+        {
+            let op = ir_op(i)
+            if (op == 84)
+            {
+                set mode = ir_get(i, 1)
+            }
+            else
+            {
+                if (ir_frozen(i) == 0 and op == 2 and bytes_get({g_itarget}, i) == 0 and (mode == 3 or mode == 6))
+                {
+                    let k = ir_next(i)
+                    if (k >= 0 and bytes_get({g_ikeep}, k) == 1 and ir_frozen(k) == 0 and bytes_get({g_itarget}, k) == 0 and ir_op(k) == 2)
+                    {
+                        let kk = ir_next(k)
+                        if (kk >= 0 and bytes_get({g_ikeep}, kk) == 1 and ir_frozen(kk) == 0 and bytes_get({g_itarget}, kk) == 0)
+                        {
+                            let kop = ir_op(kk)
+                            if (kop == 18 or kop == 19 or kop == 20 or kop == 21 or (kop >= 32 and kop <= 37))
+                            {
+                                let ca = ir_u32(i, 1)
+                                let cb = ir_u32(k, 1)
+                                let ba = bget_i64({g_const_num}, ca)
+                                let bb = bget_i64({g_const_num}, cb)
+                                let a = bits_f64(ba)
+                                let b = bits_f64(bb)
+                                if (mode == 6)
+                                {
+                                    set a = f32_round(a)
+                                    set b = f32_round(b)
+                                }
+                                if (kop == 18 or kop == 19 or kop == 20 or kop == 21)
+                                {
+                                    let okz = 1
+                                    if (kop == 21 and b == 0)
+                                    {
+                                        set okz = 0
+                                    }
+                                    if (okz == 1)
+                                    {
+                                        let r = 0
+                                        if (mode == 6 and kop != 21)
+                                        {
+                                            if (kop == 18)
+                                            {
+                                                set r = f32_round(a + b)
+                                            }
+                                            else
+                                            {
+                                                if (kop == 19)
+                                                {
+                                                    set r = f32_round(a - b)
+                                                }
+                                                else
+                                                {
+                                                    set r = f32_round(a * b)
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            if (kop == 18)
+                                            {
+                                                set r = a + b
+                                            }
+                                            else
+                                            {
+                                                if (kop == 19)
+                                                {
+                                                    set r = a - b
+                                                }
+                                                else
+                                                {
+                                                    if (kop == 20)
+                                                    {
+                                                        set r = a * b
+                                                    }
+                                                    else
+                                                    {
+                                                        set r = a / b
+                                                    }
+                                                }
+                                            }
+                                            if (mode == 6)
+                                            {
+                                                set r = f32_round(r)
+                                            }
+                                        }
+                                        if (is_finite(r) == 1)
+                                        {
+                                            let rb = f64_bits(r)
+                                            let rr = ir_replace_push_f64_bits(i, rb)
+                                            let r1 = bytes_set({g_ikeep}, k, 0)
+                                            let r2 = bytes_set({g_ikeep}, kk, 0)
+                                            set changed = changed + 1
+                                            set i = i + 1
+                                            continue
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    if (is_finite(a) == 1 and is_finite(b) == 1)
+                                    {
+                                        let v = 0
+                                        if (kop == 32)
+                                        {
+                                            if (a == b)
+                                            {
+                                                set v = 1
+                                            }
+                                        }
+                                        else
+                                        {
+                                            if (kop == 33)
+                                            {
+                                                if (a != b)
+                                                {
+                                                    set v = 1
+                                                }
+                                            }
+                                            else
+                                            {
+                                                if (kop == 34)
+                                                {
+                                                    if (a < b)
+                                                    {
+                                                        set v = 1
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    if (kop == 35)
+                                                    {
+                                                        if (a <= b)
+                                                        {
+                                                            set v = 1
+                                                        }
+                                                    }
+                                                    else
+                                                    {
+                                                        if (kop == 36)
+                                                        {
+                                                            if (a > b)
+                                                            {
+                                                                set v = 1
+                                                            }
+                                                        }
+                                                        else
+                                                        {
+                                                            if (a >= b)
+                                                            {
+                                                                set v = 1
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let rr2 = ir_replace_push_i64(i, v)
+                                        let r3 = bytes_set({g_ikeep}, k, 0)
+                                        let r4 = bytes_set({g_ikeep}, kk, 0)
+                                        set changed = changed + 1
+                                        set i = i + 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    #% PUSH_F64 ; NEG -> PUSH_F64 (-v)
+    let j = 0
+    while (j < n)
+    {
+        if (bytes_get({g_ikeep}, j) == 1 and ir_frozen(j) == 0 and ir_op(j) == 2 and bytes_get({g_itarget}, j) == 0)
+        {
+            let k2 = ir_next(j)
+            if (k2 >= 0 and bytes_get({g_ikeep}, k2) == 1 and ir_frozen(k2) == 0 and bytes_get({g_itarget}, k2) == 0 and ir_op(k2) == 25)
+            {
+                let cj = ir_u32(j, 1)
+                let bj = bget_i64({g_const_num}, cj)
+                let vj = bits_f64(bj)
+                if (is_finite(vj) == 1)
+                {
+                    let nv = 0 - vj
+                    let nb = f64_bits(nv)
+                    let r5 = ir_replace_push_f64_bits(j, nb)
+                    let r6 = bytes_set({g_ikeep}, k2, 0)
+                    set changed = changed + 1
+                }
+            }
+        }
+        set j = j + 1
+    }
+    return changed
+}
+
+#% O3: limited copy propagation (LOAD_LOCAL a ; STORE_LOCAL b -> later LOAD_LOCAL b -> LOAD_LOCAL a).
+#% Mirrors native/front/opt.c pass_o3_copy_prop.
+function opt_pass_o3_copy_prop()
+{
+    let n = ir_n()
+    let maxslot = 0
+    let s = 0
+    while (s < n)
+    {
+        if (bytes_get({g_ikeep}, s) == 1)
+        {
+            let op = ir_op(s)
+            if (op == 9 or op == 10)
+            {
+                let sl = ir_u32(s, 1)
+                if (sl > maxslot)
+                {
+                    set maxslot = sl
+                }
+            }
+        }
+        set s = s + 1
+    }
+    if (maxslot > 512)
+    {
+        return 0
+    }
+    let rz = bytes_resize({g_copymap}, (maxslot + 1) * 4)
+    let z = 0
+    while (z <= maxslot)
+    {
+        let r = vset({g_copymap}, z, 0 - 1)
+        set z = z + 1
+    }
+    let changed = 0
+    let flush = 1
+    let i = 0
+    while (i < n)
+    {
+        if (bytes_get({g_ikeep}, i) == 1)
+        {
+            let op = ir_op(i)
+            if (flush == 1 or bytes_get({g_itarget}, i) == 1 or ir_frozen(i) == 1)
+            {
+                let z2 = 0
+                while (z2 <= maxslot)
+                {
+                    let r2 = vset({g_copymap}, z2, 0 - 1)
+                    set z2 = z2 + 1
+                }
+                set flush = 0
+            }
+            if (op == 9)
+            {
+                let sl = ir_u32(i, 1)
+                let k = ir_next(i)
+                if (k >= 0 and bytes_get({g_ikeep}, k) == 1 and ir_frozen(k) == 0 and bytes_get({g_itarget}, k) == 0 and ir_op(k) == 10)
+                {
+                    let b = ir_u32(k, 1)
+                    if (b <= maxslot)
+                    {
+                        let r3 = vset({g_copymap}, b, sl)
+                        let t = 0
+                        while (t <= maxslot)
+                        {
+                            if (t != b and vget({g_copymap}, t) == b)
+                            {
+                                let r4 = vset({g_copymap}, t, 0 - 1)
+                            }
+                            set t = t + 1
+                        }
+                    }
+                }
+                else
+                {
+                    if (sl <= maxslot and vget({g_copymap}, sl) != 4294967295)
+                    {
+                        let r5 = ir_set_u32(i, 1, vget({g_copymap}, sl))
+                        set changed = changed + 1
+                    }
+                }
+            }
+            else
+            {
+                if (op == 10)
+                {
+                    let b2 = ir_u32(i, 1)
+                    if (b2 <= maxslot)
+                    {
+                        let t2 = 0
+                        while (t2 <= maxslot)
+                        {
+                            if (t2 != b2 and vget({g_copymap}, t2) == b2)
+                            {
+                                let r6 = vset({g_copymap}, t2, 0 - 1)
+                            }
+                            set t2 = t2 + 1
+                        }
+                    }
+                }
+                else
+                {
+                    if (op == 41 or (op >= 42 and op <= 45) or (op >= 53 and op <= 65) or op == 81 or op == 82 or op == 85 or op == 86 or op == 87 or op == 88 or op == 89 or op == 90 or op == 91 or op == 92 or op == 14 or op == 15 or op == 16 or op == 17)
+                    {
+                        let z3 = 0
+                        while (z3 <= maxslot)
+                        {
+                            let r7 = vset({g_copymap}, z3, 0 - 1)
+                            set z3 = z3 + 1
+                        }
+                        if ((op >= 42 and op <= 44) or op == 41)
+                        {
+                            set flush = 1
+                        }
+                    }
+                }
+            }
+        }
+        set i = i + 1
+    }
+    return changed
+}
+
+#% O3: dead store elimination for locals (non-strict only).  Mirrors pass_o3_dead_store.
+function opt_pass_o3_dead_store()
+{
+    let n = ir_n()
+    let changed = 0
+    let i = 0
+    while (i < n)
+    {
+        if (bytes_get({g_ikeep}, i) == 1 and ir_frozen(i) == 0 and ir_op(i) == 10 and bytes_get({g_itarget}, i) == 0)
+        {
+            let slot = ir_u32(i, 1)
+            let k = ir_next(i)
+            let dead = 0
+            while (k >= 0 and k < n)
+            {
+                if (bytes_get({g_ikeep}, k) == 0)
+                {
+                    set k = ir_next(k)
+                }
+                else
+                {
+                    if (ir_frozen(k) == 1 or bytes_get({g_itarget}, k) == 1)
+                    {
+                        set k = 0 - 1
+                    }
+                    else
+                    {
+                        let kop = ir_op(k)
+                        if (kop == 10)
+                        {
+                            if (ir_u32(k, 1) == slot)
+                            {
+                                set dead = 1
+                                set k = 0 - 1
+                            }
+                            else
+                            {
+                                set k = ir_next(k)
+                            }
+                        }
+                        else
+                        {
+                            if (kop == 9)
+                            {
+                                if (ir_u32(k, 1) == slot)
+                                {
+                                    set k = 0 - 1
+                                }
+                                else
+                                {
+                                    set k = ir_next(k)
+                                }
+                            }
+                            else
+                            {
+                                if (kop == 14 or kop == 15 or kop == 16 or kop == 17 or kop == 41 or (kop >= 42 and kop <= 46) or kop == 81 or kop == 82 or kop == 85 or kop == 86 or kop == 87 or kop == 88 or kop == 89 or kop == 90 or kop == 91 or kop == 92 or (kop >= 50 and kop <= 65))
+                                {
+                                    set k = 0 - 1
+                                }
+                                else
+                                {
+                                    set k = ir_next(k)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (dead == 1)
+            {
+                let r0 = ir_put(i, 0, 6)
+                let r1 = vset({g_olen}, i, 1)
+                set changed = changed + 1
+            }
+        }
+        set i = i + 1
+    }
+    return changed
+}
+
 function opt_pass_const_branch()
 {
     let n = ir_n()
@@ -11761,9 +12723,11 @@ function usage()
     print (<{"  --check             only parse/validate, emit diagnostics"}>)
     print (<{"  --json              with --check, report diagnostics as JSON"}>)
     print (<{"  --strict            enable strict mode (rejects unsafe/empty-value syntax)"}>)
+    print (<{"  --tolerant          enable tolerant mode (warnings + fallback values)"}>)
     print (<{"  --emit-pre          print the include-expanded + HOP-expanded source"}>)
     print (<{"  --target portable|host  bytecode target (default: portable)"}>)
-    print (<{"  -O0|-O1|-O2|--opt=N    optimisation level (default: -O0, byte-identical to stage0)"}>)
+    print (<{"  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint (CBC header byte 15)"}>)
+    print (<{"  -O0|-O1|-O2|-O3|--opt=N    optimisation level (default: -O0, byte-identical to stage0)"}>)
     print (<{"  --stats             print per-phase timings to stderr"}> )
     return 0
 }
@@ -11916,8 +12880,11 @@ function main_cli()
     let target = "portable"
     let opt = 0
     let stats = 0
+    let cpu = "auto"
     sset(100, 0)
     sset(101, 0)
+    sset(108, 0)
+    sset(111, 0)
     let t_start = monotonic_ms()
     let i = 0
     while (i < argc)
@@ -11945,6 +12912,12 @@ function main_cli()
                     if (a == "--strict")
                     {
                         sset(100, 1)
+                    }
+                    else
+                    {
+                    if (a == "--tolerant")
+                    {
+                        sset(111, 1)
                     }
                     else
                     {
@@ -11976,6 +12949,22 @@ function main_cli()
                             }
                             else
                             {
+                                if (a == "--cpu")
+                                {
+                                    if (i + 1 < argc)
+                                    {
+                                        set i = i + 1
+                                        set cpu = args_at(i)
+                                    }
+                                }
+                                else
+                                {
+                                    if (starts_with(a, "--cpu=") == 1)
+                                    {
+                                        set cpu = substr_bytes(a, 6, strlen(a) - 6)
+                                    }
+                                    else
+                                    {
                                 if (a == "-o" or a == "--output")
                                 {
                                     if (i + 1 < argc)
@@ -12010,6 +12999,12 @@ function main_cli()
                                             }
                                             else
                                             {
+                                                if (a == "-O3")
+                                                {
+                                                    set opt = 3
+                                                }
+                                                else
+                                                {
                                                 if (starts_with(a, "--opt=") == 1)
                                                 {
                                                     let ov = substr_bytes(a, 6, strlen(a) - 6)
@@ -12031,8 +13026,15 @@ function main_cli()
                                                             }
                                                             else
                                                             {
-                                                                print (<{"cosmicc: unknown optimisation level '"} (and) {a} (and) {"'"}>)
-                                                                return 2
+                                                                if (ov == "3")
+                                                                {
+                                                                    set opt = 3
+                                                                }
+                                                                else
+                                                                {
+                                                                    print (<{"cosmicc: unknown optimisation level '"} (and) {a} (and) {"'"}>)
+                                                                    return 2
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -12054,18 +13056,19 @@ function main_cli()
                                                         }
                                                     }
                                                 }
+                                                }
                                             }
                                         }
                                     }
                                     }
-                                    if (a == "-O" or a == "-O0" or a == "-O1" or a == "-O2" or starts_with(a, "--opt=") == 1)
+                                    if (a == "-O" or a == "-O0" or a == "-O1" or a == "-O2" or a == "-O3" or starts_with(a, "--opt=") == 1)
                                     {
                                         set i = i + 1
                                         continue
                                     }
                                     else
                                     {
-                                        if (a != "-O" and a != "-O0" and a != "-O1" and a != "-O2" and starts_with(a, "--opt=") == 0)
+                                        if (a != "-O" and a != "-O0" and a != "-O1" and a != "-O2" and a != "-O3" and starts_with(a, "--opt=") == 0)
                                         {
                                             if (in_path == "")
                                             {
@@ -12084,6 +13087,9 @@ function main_cli()
                     }
                 }
             }
+        }
+        }
+        }
         }
         }
         }
@@ -12111,6 +13117,53 @@ function main_cli()
             return 2
         }
     }
+    let cpu_tier = 0
+    if (cpu == "auto")
+    {
+        set cpu_tier = 0
+    }
+    else
+    {
+        if (cpu == "v1")
+        {
+            set cpu_tier = 1
+        }
+        else
+        {
+            if (cpu == "v1b")
+            {
+                set cpu_tier = 2
+            }
+            else
+            {
+                if (cpu == "v2")
+                {
+                    set cpu_tier = 3
+                }
+                else
+                {
+                    if (cpu == "v2a")
+                    {
+                        set cpu_tier = 4
+                    }
+                    else
+                    {
+                        if (cpu == "v3")
+                        {
+                            print (<{"cosmicc: CPU tier 'v3' (AVX-512) is undefined in this build"}>)
+                            return 2
+                        }
+                        else
+                        {
+                            print (<{"cosmicc: unknown CPU tier '"} (and) {cpu} (and) {"' (expected auto, v1, v1b, v2, v2a)"}>)
+                            return 2
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sset(108, cpu_tier)
     sset(60, host_target_value(host_target))
     sset(61, opt)
     sset(3, 0)

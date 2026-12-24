@@ -1,0 +1,85 @@
+#% Cosmic ASM v16 GalGame demo (no binary assets required).
+#% Run on Windows: cosmic run examples/galgame_demo.cos
+#% Headless/Linux: logic runs with the D2D/audio stubs (no window/audio).
+
+#%include = "../lib/galgame.cos"
+
+function demo_title_screen()
+{
+    if (d2d_is_open() == 0)
+    {
+        return 1
+    }
+    let frames = 0
+    let done = 0
+    while (done == 0)
+    {
+        d2d_clear(d2d_rgb(8, 12, 28))
+        d2d_fill_circle(480, 220, 130, d2d_rgba(80, 130, 255, 60))
+        d2d_fill_circle(480, 220, 90, d2d_rgba(140, 190, 255, 90))
+        d2d_fill_circle(480, 220, 50, d2d_rgb(235, 245, 255))
+        d2d_fill_rect(0, 400, 960, 140, d2d_rgba(4, 8, 20, 180))
+        d2d_text("COSMIC ASM", 480, 80, 62, d2d_rgb(235, 240, 255))
+        d2d_text("GalGame Framework Demo", 480, 160, 26, d2d_rgb(150, 190, 255))
+        d2d_text("Click or press Enter to start", 480, 452, 22, d2d_rgb(210, 220, 240))
+        d2d_text(text_concat("frame ", to_text(frames)), 860, 20, 16, d2d_rgb(110, 130, 170))
+        d2d_present()
+        await(16)
+        set frames = frames + 1
+        if (d2d_mouse_clicked(0) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_key_pressed(13) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_should_close())
+        {
+            set done = 1
+        }
+    }
+    return 1
+}
+
+function demo_play()
+{
+    gal_bg_color(0xFF18243A)
+    if (file_exists("assets/bgm.wav"))
+    {
+        gal_bgm("assets/bgm.wav", 80)
+    }
+    gal_say("Narrator", "The observatory hums under a quiet sky. Somewhere a tape is still running.")
+    gal_say("Mika", "You came! I was just about to compile the stars.")
+    gal_fade_out(240)
+    gal_bg_color(0xFF2A1C34)
+    gal_fade_in(240)
+    gal_say("Mika", "Which route should we take tonight?")
+    let choice = gal_choose("Follow the compiler\nFollow the cat")
+    if (choice == 0)
+    {
+        gal_say("Mika", "Then we optimize the night away!")
+    }
+    else
+    {
+        gal_say("Mika", "The cat always knows where the bugs hide.")
+    }
+    let saved = gal_save(1, text_concat("route=", to_text(choice)))
+    gal_say("System", text_concat("Saved slot 1: ", to_text(saved)))
+    let state = gal_load(1)
+    gal_say("System", text_concat("Loaded: ", state))
+    gal_auto_mode(1)
+    gal_say("Mika", "Thanks for playing. See you in the next release!")
+    gal_auto_mode(0)
+    gal_bgm_stop()
+    return 1
+}
+
+gal_init("Cosmic ASM GalGame Demo", 960, 540)
+gal_run_begin()
+demo_title_screen()
+demo_play()
+var shot_ok = gal_screenshot("galgame_demo_shot.png")
+gal_say("System", text_concat("Screenshot exported: ", to_text(shot_ok)))
+gal_shutdown()
+print("galgame_demo: done")

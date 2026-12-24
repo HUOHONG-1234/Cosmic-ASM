@@ -2,13 +2,13 @@
  *
  * This is the full-chain library (`libcosmic_core.dll` / `libcosmic_core.so`):
  * front-end preprocessing (#%include, HOP verbs, Chinese identifier mangling),
- * parsing, strict checks, CBC1 serialization, optimisation and (on Windows x64)
+ * parsing, strict checks, CBC2 serialization, optimisation and (on Windows x64)
  * the AOT executable writer.
  *
  * New hosts should prefer the forgiving full-stack CosmicSession ABI in
  * `cosmic/runtime.h` (host tables/options only; native owns compile + VM +
  * diagnostics + lifecycle). This header remains for compatibility: execution
- * is separate (compile here, then load CBC1 with `cosmic/vm.h`).
+ * is separate (compile here, then load CBC2 with `cosmic/vm.h`).
  *
  * Ownership:
  *   - Every output buffer/string returned by this header is owned by the caller

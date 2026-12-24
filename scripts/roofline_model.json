@@ -1,0 +1,7 @@
+{"kernels": {
+  "scalar_f64": {"strict_lower_bound_cycles_per_op": 8.0, "fma_lower_bound": 4.0},
+  "sum_f64": {"strict_lower_bound_cycles_per_elem": 4.0, "reassoc_lower_bound": 0.25},
+  "dot_f64": {"strict_lower_bound_cycles_per_elem": 4.0, "reassoc_lower_bound": 0.25},
+  "sum_f32": {"strict_lower_bound_cycles_per_elem": 4.0, "reassoc_lower_bound": 0.125},
+  "map_f64": {"strict_lower_bound_cycles_per_elem": 4.0, "reassoc_lower_bound": 0.25}
+}}

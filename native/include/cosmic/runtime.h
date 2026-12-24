@@ -132,6 +132,8 @@ typedef struct CosmicRunOptions {
     int32_t argc;
     int32_t reserved2;
     const char *const *argv; /* copied; NULL/negative argc -> empty */
+    int32_t no_warnings;     /* v21: 1 = suppress tolerant warning output */
+    int32_t reserved3;
 } CosmicRunOptions;
 
 typedef struct CosmicDiagnostic CosmicDiagnostic; /* opaque; accessors below */

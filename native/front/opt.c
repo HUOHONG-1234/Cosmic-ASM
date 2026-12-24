@@ -1,6 +1,6 @@
 /* v14 Nyx: C stage0 bytecode optimiser (mirrors native/front/asm/cosmicc.cos).
  *
- * The native compiler compiles each statement to CBC1 immediately; this file
+ * The native compiler compiles each statement to CBC2 immediately; this file
  * decodes the emitted bytes back into an instruction list (using the operand
  * length table below), runs the same passes as the self-hosted optimiser in
  * the same order, and re-encodes once (jump/TRY_ENTER targets and function
@@ -16,12 +16,13 @@
 #include "opt.h"
 #include "cb.h"
 #include "crypto.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ---- CBC1 instruction lengths (total bytes, including the opcode) ----
  * Source: native/isa/isa.h enum Opcode + native/back/disasm.c operand_len(). */
-static const unsigned char OP_TOTAL_LEN[91] = {
+static const unsigned char OP_TOTAL_LEN[93] = {
     /*  0 NOP                */ 1,
     /*  1 PUSH_I64           */ 9,
     /*  2 PUSH_F64           */ 5,
@@ -113,6 +114,8 @@ static const unsigned char OP_TOTAL_LEN[91] = {
     /* 88 MATCH_GLOBAL       */ 9,
     /* 89 TRY_ENTER          */ 9,
     /* 90 TRY_LEAVE          */ 1,
+    /* 91 LOAD_INDEX         */ 1,
+    /* 92 STORE_INDEX        */ 1,
 };
 
 typedef struct {
@@ -295,6 +298,37 @@ static int pass_branch_over_jump(Ir *ir) {
 /* Ops that neither read nor change the math mode and cannot raise on their own. */
 static int mode_safe(int op) {
     return op >= 1 && op <= 10;
+}
+
+/* O3: wider redundant MATH_MODE elimination.  Instruction opcode ranges that
+ * neither read the math mode nor fault, and cannot branch/observe state:
+ *   0 NOP, 1..5 PUSH_*, 6..10 POP/DUP/SWAP/LOAD_LOCAL/STORE_LOCAL,
+ *   14..15 LOAD/STORE_UPVAL, 46 RET_NONE? (RET consumes a value -> keep out),
+ *   47..49 SET_LAST*
+ * Any opcode not listed stops the scan (conservative). */
+static int mode_safe_o3(int op) {
+    return (op >= 0 && op <= 10) || op == 14 || op == 15 || (op >= 47 && op <= 49);
+}
+
+static int pass_math_mode_o3(Ir *ir) {
+    int changed = 0;
+    for (int i = 0; i < ir->n; i++) {
+        if (ir->keep[i] != 1 || ir->frozen[i] != 0 || ir_cur_op(ir, i) != 84 || ir->target[i] != 0) continue;
+        int k = ir_next(ir, i);
+        while (k >= 0) {
+            if (ir->frozen[k] == 1) break;
+            int kop = ir_cur_op(ir, k);
+            if (kop == 84) {
+                ir->keep[i] = 0;
+                changed++;
+                break;
+            }
+            if (ir->target[k] == 1) break;
+            if (!mode_safe_o3(kop)) break;
+            k = ir_next(ir, k);
+        }
+    }
+    return changed;
 }
 
 static int pass_math_mode(Ir *ir) {
@@ -705,6 +739,7 @@ typedef struct {
     uint32_t (*add_text_const)(void *ud, const char *s);
     uint32_t (*add_f64_bits)(void *ud, uint64_t bits);
     const char *(*const_text_at)(void *ud, uint32_t idx);
+    int (*const_f64_bits_at)(void *ud, uint32_t idx, uint64_t *bits);
     void *ud;
 } ConstHooks;
 
@@ -1181,6 +1216,236 @@ static int pass_const_text(Ir *ir, const ConstHooks *ch) {
     return changed;
 }
 
+/* ---------- O3: floating-point constant folding ---------- */
+
+static int op_is_float_cmp(int op) { return op >= 32 && op <= 37; }
+
+static int f64_put_const(Ir *ir, const ConstHooks *ch, int i, double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, 8);
+    uint32_t ci = ch->add_f64_bits(ch->ud, bits);
+    unsigned char b[5];
+    b[0] = 2; /* PUSH_F64 */
+    wr_u32(b + 1, ci);
+    ir_replace(ir, i, b, 5);
+    ir->olen[i] = 5;
+    return 1;
+}
+
+/* Fold PUSH_F64 a ; PUSH_F64 b ; op for ADD/SUB/MUL/DIV and comparisons.
+ * Only finite operands with finite results are folded (NaN/Inf must fault or
+ * propagate like the VM at runtime).  FLOAT32 (mode 6) rounds both operands
+ * and the result through binary32 exactly like the VM. */
+static int pass_o3_float_fold(Ir *ir, const ConstHooks *ch, int initial_mode) {
+    int changed = 0;
+    int mode = (initial_mode >= 0 && initial_mode <= 6) ? initial_mode : 3;
+    for (int i = 0; i < ir->n; i++) {
+        if (ir->keep[i] != 1) continue;
+        int op = ir_cur_op(ir, i);
+        if (op == 84) {
+            mode = ir_cptr(ir, i)[1];
+            continue;
+        }
+        if (ir->frozen[i] != 0 || op != 2 || ir->target[i] != 0) continue;
+        if (mode != 3 && mode != 6) continue;
+        int k = ir_next(ir, i);
+        if (k < 0 || ir->keep[k] != 1 || ir->frozen[k] != 0 || ir->target[k] != 0 || ir_cur_op(ir, k) != 2) continue;
+        int kk = ir_next(ir, k);
+        if (kk < 0 || ir->keep[kk] != 1 || ir->frozen[kk] != 0 || ir->target[kk] != 0) continue;
+        int kop = ir_cur_op(ir, kk);
+        if (!(kop == 18 || kop == 19 || kop == 20 || kop == 21 || op_is_float_cmp(kop) || kop == 25)) continue;
+        if (kop == 25) continue; /* NEG: handled only for direct PUSH_F64;NEG below */
+        double a = 0, b = 0;
+        {
+            uint32_t ci = ir_u32(ir, i, 1);
+            uint64_t bits = 0;
+            /* const pool bits: read via const_text_at side channel is not
+             * available; use the helper hook added for O3 (see OptInput). */
+            if (!ch->const_f64_bits_at) continue;
+            if (ch->const_f64_bits_at(ch->ud, ci, &bits) != 1) continue;
+            memcpy(&a, &bits, 8);
+            ci = ir_u32(ir, k, 1);
+            if (ch->const_f64_bits_at(ch->ud, ci, &bits) != 1) continue;
+            memcpy(&b, &bits, 8);
+        }
+        int is32 = (mode == 6);
+        if (is32) { a = (double)(float)a; b = (double)(float)b; }
+        int folded = 0;
+        double r = 0;
+        if (kop == 18 || kop == 19 || kop == 20 || kop == 21) {
+            if (kop == 21 && b == 0.0) continue; /* keep div-by-zero fault */
+            if (is32) {
+                float fa = (float)a, fb = (float)b;
+                if (kop == 18) r = (double)(fa + fb);
+                else if (kop == 19) r = (double)(fa - fb);
+                else if (kop == 20) r = (double)(fa * fb);
+                else r = (double)(fa / fb);
+            } else {
+                if (kop == 18) r = a + b;
+                else if (kop == 19) r = a - b;
+                else if (kop == 20) r = a * b;
+                else r = a / b;
+            }
+            if (!isfinite(r)) continue;
+            if (is32 && !isfinite((float)r)) continue;
+            folded = 1;
+        } else if (op_is_float_cmp(kop)) {
+            /* IEEE semantics: all finite operands, so NaN worries vanish. */
+            if (!isfinite(a) || !isfinite(b)) continue;
+            int eq = (a == b), lt = (a < b), gt = (a > b), le = (a <= b), ge = (a >= b);
+            int v = (kop == 32) ? eq : (kop == 33) ? !eq : (kop == 34) ? lt :
+                    (kop == 35) ? le : (kop == 36) ? gt : ge;
+            unsigned char buf[9];
+            buf[0] = 1;
+            wr_i64(buf + 1, v);
+            ir_replace(ir, i, buf, 9);
+            ir->keep[k] = 0;
+            ir->keep[kk] = 0;
+            changed++;
+            continue;
+        }
+        if (folded) {
+            uint64_t bits;
+            memcpy(&bits, &r, 8);
+            uint32_t ci = ch->add_f64_bits(ch->ud, bits);
+            unsigned char buf[5];
+            buf[0] = 2;
+            wr_u32(buf + 1, ci);
+            ir_replace(ir, i, buf, 5);
+            ir->olen[i] = 5;
+            ir->keep[k] = 0;
+            ir->keep[kk] = 0;
+            changed++;
+        }
+    }
+    /* PUSH_F64 ; NEG  ->  PUSH_F64 (-v) */
+    for (int i = 0; i < ir->n; i++) {
+        if (ir->keep[i] != 1 || ir->frozen[i] != 0 || ir_cur_op(ir, i) != 2 || ir->target[i] != 0) continue;
+        int k = ir_next(ir, i);
+        if (k < 0 || ir->keep[k] != 1 || ir->frozen[k] != 0 || ir->target[k] != 0 || ir_cur_op(ir, k) != 25) continue;
+        uint32_t ci = ir_u32(ir, i, 1);
+        uint64_t bits = 0;
+        if (!ch->const_f64_bits_at || ch->const_f64_bits_at(ch->ud, ci, &bits) != 1) continue;
+        double v;
+        memcpy(&v, &bits, 8);
+        if (!isfinite(v)) continue;
+        v = -v;
+        memcpy(&bits, &v, 8);
+        uint32_t ni = ch->add_f64_bits(ch->ud, bits);
+        ir_set_u32(ir, i, 1, ni);
+        ir->keep[k] = 0;
+        changed++;
+    }
+    (void)f64_put_const;
+    return changed;
+}
+
+/* ---------- O3: limited copy propagation (LOAD_LOCAL a ; STORE_LOCAL b) ---------- */
+
+/* Within a straight-line segment (no targets, no branches/calls/unknown ops),
+ * remember `b = a` copies and rewrite later `LOAD_LOCAL b` to `LOAD_LOCAL a`
+ * while neither side is overwritten.  Copies are dropped on any opaque op. */
+static int pass_o3_copy_prop(Ir *ir) {
+    int n = ir->n;
+    int maxslot = 0;
+    for (int i = 0; i < n; i++) {
+        if (ir->keep[i] == 1 && (ir_cur_op(ir, i) == 9 || ir_cur_op(ir, i) == 10)) {
+            uint32_t s = ir_u32(ir, i, 1);
+            if ((int)s > maxslot) maxslot = (int)s;
+        }
+    }
+    if (maxslot > 512) return 0;
+    int *copy_of = (int *)malloc(sizeof(int) * (size_t)(maxslot + 1));
+    if (!copy_of) return 0;
+    int changed = 0;
+    int flush = 1;
+    for (int i = 0; i < n; i++) {
+        if (ir->keep[i] != 1) continue;
+        int op = ir_cur_op(ir, i);
+        if (flush || ir->target[i] == 1 || ir->frozen[i] == 1) {
+            for (int s = 0; s <= maxslot; s++) copy_of[s] = -1;
+            flush = 0;
+            if (ir->target[i] == 1 || ir->frozen[i] == 1) { /* still allow straight-line work after */ }
+        }
+        if (op == 9) { /* LOAD_LOCAL */
+            uint32_t s = ir_u32(ir, i, 1);
+            if ((int)s <= maxslot) {
+                int k = ir_next(ir, i);
+                if (k >= 0 && ir->keep[k] == 1 && ir->frozen[k] == 0 && ir->target[k] == 0 &&
+                    ir_cur_op(ir, k) == 10) {
+                    /* LOAD_LOCAL a ; STORE_LOCAL b -> remember b -> a */
+                    uint32_t b = ir_u32(ir, k, 1);
+                    if ((int)b <= maxslot) {
+                        copy_of[b] = (int)s;
+                        for (int t = 0; t <= maxslot; t++) if (t != (int)b && copy_of[t] == (int)b) copy_of[t] = -1;
+                    }
+                    /* leave pair intact; next instruction still executes */
+                } else if (copy_of[s] >= 0) {
+                    ir_set_u32(ir, i, 1, (uint32_t)copy_of[s]);
+                    changed++;
+                }
+            }
+        } else if (op == 10) { /* STORE_LOCAL */
+            uint32_t b = ir_u32(ir, i, 1);
+            if ((int)b <= maxslot) {
+                for (int t = 0; t <= maxslot; t++) if (t != (int)b && copy_of[t] == (int)b) copy_of[t] = -1;
+            }
+        } else if (op == 41 || (op >= 42 && op <= 45) || (op >= 53 && op <= 65) || op == 81 ||
+                   op == 82 || op == 85 || op == 86 || op == 87 || op == 88 || op == 89 || op == 90 ||
+                   op == 91 || op == 92 ||
+                   op == 14 || op == 15 || op == 16 || op == 17) {
+            /* branches, calls, upvals, last-value/global/tape reads: conservative reset */
+            for (int s = 0; s <= maxslot; s++) copy_of[s] = -1;
+            if ((op >= 42 && op <= 44) || op == 41) flush = 1;
+        }
+    }
+    free(copy_of);
+    return changed;
+}
+
+/* ---------- O3: dead store elimination for locals (non-strict only) ---------- */
+
+/* STORE_LOCAL s inside a straight-line segment (not a jump target, no branch,
+ * call, or opaque op between) that is overwritten by another STORE_LOCAL s
+ * before any LOAD_LOCAL s / upval access -> the first store becomes POP.
+ * Only in non-strict code: a strict store can raise on an empty value. */
+static int pass_o3_dead_store(Ir *ir, int strict) {
+    if (strict) return 0;
+    int changed = 0;
+    int n = ir->n;
+    for (int i = 0; i < n; i++) {
+        if (ir->keep[i] != 1 || ir->frozen[i] != 0 || ir_cur_op(ir, i) != 10 || ir->target[i] == 1) continue;
+        uint32_t slot = ir_u32(ir, i, 1);
+        int k = ir_next(ir, i);
+        int dead = 0;
+        while (k >= 0 && k < n) {
+            if (ir->keep[k] != 1) { k = ir_next(ir, k); continue; }
+            if (ir->frozen[k] == 1 || ir->target[k] == 1) break;
+            int kop = ir_cur_op(ir, k);
+            if (kop == 10) {
+                uint32_t s2 = ir_u32(ir, k, 1);
+                if (s2 == slot) { dead = 1; break; }
+            } else if (kop == 9) {
+                if (ir_u32(ir, k, 1) == slot) break; /* read before overwrite */
+            } else if (kop == 14 || kop == 15 || kop == 16 || kop == 17 || kop == 41 ||
+                       (kop >= 42 && kop <= 46) || kop == 81 || kop == 82 || kop == 85 ||
+                       kop == 86 || kop == 87 || kop == 88 || kop == 89 || kop == 90 ||
+                       kop == 91 || kop == 92 ||
+                       (kop >= 50 && kop <= 65)) {
+                /* control flow, calls, globals/last/upval/array ops: stop */
+                break;
+            }
+            k = ir_next(ir, k);
+        }
+        if (dead) {
+            ir_put_u8(ir, i, 0, 6); /* STORE_LOCAL -> POP (keeps stack balance) */
+            ir->olen[i] = 1;
+            changed++;
+        }
+    }
+    return changed;
+}
+
 /* ---------- freeze detection (#%no-precompute / #%no-precompute-next) ---------- */
 
 static int is_ident_char(unsigned char c) {
@@ -1289,7 +1554,7 @@ int cosmic_optimize_code(OptInput *in, int level) {
     uint32_t li = 0;
     while (p < code_len) {
         unsigned char op = code[p];
-        if (op > 90) { free(pc); free(olen_orig); return 0; }
+        if (op > 92) { free(pc); free(olen_orig); return 0; }
         int len = OP_TOTAL_LEN[op];
         if (p + (size_t)len > code_len) { free(pc); free(olen_orig); return 0; }
         if (n == cap) {
@@ -1340,6 +1605,7 @@ int cosmic_optimize_code(OptInput *in, int level) {
     ch.add_text_const = in->add_text_const;
     ch.add_f64_bits = in->add_f64_bits;
     ch.const_text_at = in->const_text_at;
+    ch.const_f64_bits_at = in->const_f64_bits_at;
     ch.ud = in->ud;
 
     int round = 0;
@@ -1362,6 +1628,12 @@ int cosmic_optimize_code(OptInput *in, int level) {
             changed += pass_const_fold(&ir, &ch, in->initial_mode);
             changed += pass_const_branch(&ir);
             changed += pass_const_text(&ir, &ch);
+        }
+        if (level >= 3) {
+            changed += pass_o3_float_fold(&ir, &ch, in->initial_mode);
+            changed += pass_o3_copy_prop(&ir);
+            changed += pass_o3_dead_store(&ir, in->strict);
+            changed += pass_math_mode_o3(&ir);
         }
         if (changed == 0) break;
         round++;

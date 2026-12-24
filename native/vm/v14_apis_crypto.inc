@@ -1,7 +1,7 @@
 /* v14 Crypto extra (12) APIs. */
 
 static Value bi_sha3_512(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha3_512 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha3_512 expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha3_512", 1);
     unsigned char digest[64];
     cosmic_sha3_512(d.data, d.len, digest);
@@ -9,19 +9,19 @@ static Value bi_sha3_512(Vm *vm, Value *args, int argc) {
     return bytes_new(digest, 64);
 }
 static Value bi_sha3_512_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha3_512_hex expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha3_512_hex expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha3_512_hex", 1);
     unsigned char digest[64];
     cosmic_sha3_512(d.data, d.len, digest);
     bin_release(&d);
-    return bytes_hex_text(digest, 64);
+    return bytes_hex_text(vm, digest, 64);
 }
 
 static Value v14_shake_impl(Vm *vm, Value *args, int argc, const char *who, int is128) {
-    if (argc != 2) vm_fail(vm, "%s expects 2 arguments", who);
+    if (argc != 2) vm_fail_or_warn(vm, "%s expects 2 arguments", who);
     BinArg d = bin_arg(vm, args, argc, 0, who, 1);
     int64_t outlen = v14_arg_i64(vm, args, argc, 1, who);
-    if (outlen < 0 || outlen > 1048576) { bin_release(&d); vm_fail(vm, "%s output length out of range", who); }
+    if (outlen < 0 || outlen > 1048576) { bin_release(&d); vm_fail_or_warn(vm, "%s output length out of range", who); }
     unsigned char *out = (unsigned char *)xcalloc((size_t)(outlen ? outlen : 1), 1);
     if (is128) cosmic_shake128(d.data, d.len, out, (size_t)outlen);
     else cosmic_shake256(d.data, d.len, out, (size_t)outlen);
@@ -34,7 +34,7 @@ static Value bi_shake128(Vm *vm, Value *args, int argc) { return v14_shake_impl(
 static Value bi_shake256(Vm *vm, Value *args, int argc) { return v14_shake_impl(vm, args, argc, "shake256", 0); }
 
 static Value bi_hmac_sha512(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "hmac_sha512 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "hmac_sha512 expects 2 arguments");
     BinArg key = bin_arg(vm, args, argc, 0, "hmac_sha512", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "hmac_sha512", 1);
     unsigned char mac[64];
@@ -45,25 +45,25 @@ static Value bi_hmac_sha512(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_hmac_sha512_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "hmac_sha512_hex expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "hmac_sha512_hex expects 2 arguments");
     BinArg key = bin_arg(vm, args, argc, 0, "hmac_sha512_hex", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "hmac_sha512_hex", 1);
     unsigned char mac[64];
     cosmic_hmac_sha512(key.data, key.len, msg.data, msg.len, mac);
     bin_release(&key); bin_release(&msg);
-    Value v = bytes_hex_text(mac, 64);
+    Value v = bytes_hex_text(vm, mac, 64);
     cosmic_secure_zero(mac, sizeof mac);
     return v;
 }
 static Value bi_hkdf_sha512(Vm *vm, Value *args, int argc) {
-    if (argc != 4) vm_fail(vm, "hkdf_sha512 expects 4 arguments");
+    if (argc != 4) vm_fail_or_warn(vm, "hkdf_sha512 expects 4 arguments");
     BinArg ikm = bin_arg(vm, args, argc, 0, "hkdf_sha512", 1);
     BinArg salt = bin_arg(vm, args, argc, 1, "hkdf_sha512", 1);
     BinArg info = bin_arg(vm, args, argc, 2, "hkdf_sha512", 1);
     int64_t outlen = v14_arg_i64(vm, args, argc, 3, "hkdf_sha512");
     if (outlen < 0 || outlen > 255 * 64) {
         bin_release(&ikm); bin_release(&salt); bin_release(&info);
-        vm_fail(vm, "hkdf_sha512 length out of range");
+        vm_fail_or_warn(vm, "hkdf_sha512 length out of range");
     }
     unsigned char *out = (unsigned char *)xcalloc((size_t)(outlen ? outlen : 1), 1);
     if (outlen > 0 && cosmic_hkdf_sha512(ikm.data, ikm.len, salt.data, salt.len, info.data, info.len, out, (size_t)outlen) != 0) {
@@ -77,14 +77,14 @@ static Value bi_hkdf_sha512(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_pbkdf2_sha512(Vm *vm, Value *args, int argc) {
-    if (argc != 4) vm_fail(vm, "pbkdf2_sha512 expects 4 arguments");
+    if (argc != 4) vm_fail_or_warn(vm, "pbkdf2_sha512 expects 4 arguments");
     BinArg pw = bin_arg(vm, args, argc, 0, "pbkdf2_sha512", 1);
     BinArg salt = bin_arg(vm, args, argc, 1, "pbkdf2_sha512", 1);
     int64_t iterations = v14_arg_i64(vm, args, argc, 2, "pbkdf2_sha512");
     int64_t dklen = v14_arg_i64(vm, args, argc, 3, "pbkdf2_sha512");
     if (iterations < 1 || iterations > 10000000 || dklen < 1 || dklen > 4096) {
         bin_release(&pw); bin_release(&salt);
-        vm_fail(vm, "pbkdf2_sha512 parameters out of range");
+        vm_fail_or_warn(vm, "pbkdf2_sha512 parameters out of range");
     }
     unsigned char out[4096];
     cosmic_pbkdf2_sha512(pw.data, pw.len, salt.data, salt.len, (uint32_t)iterations, out, (size_t)dklen);
@@ -94,9 +94,9 @@ static Value bi_pbkdf2_sha512(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_random_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "random_hex expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "random_hex expects 1 argument");
     int64_t n = v14_arg_i64(vm, args, argc, 0, "random_hex");
-    if (n < 0 || n > 1048576) vm_fail(vm, "random_hex length out of range");
+    if (n < 0 || n > 1048576) vm_fail_or_warn(vm, "random_hex length out of range");
     unsigned char *buf = (unsigned char *)xcalloc((size_t)(n ? n : 1), 1);
     v14_random_fill(vm, buf, (size_t)n, "random_hex");
     char *out = (char *)xmalloc((size_t)n * 2 + 1);
@@ -108,13 +108,13 @@ static Value bi_random_hex(Vm *vm, Value *args, int argc) {
     out[2 * n] = 0;
     cosmic_secure_zero(buf, (size_t)n);
     free(buf);
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     return v;
 }
 static Value bi_random_u64(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "random_u64 expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "random_u64 expects no arguments");
     unsigned char b[8];
     v14_random_fill(vm, b, sizeof b, "random_u64");
     uint64_t u = 0;
@@ -126,7 +126,7 @@ static Value bi_random_u64(Vm *vm, Value *args, int argc) {
 /* Adobe ASCII85 (RFC 1924-compatible subset): encoder compresses all-zero
  * groups as 'z', optional <~ ~> delimiters accepted by the decoder. */
 static Value bi_base85_encode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base85_encode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base85_encode expects 1 argument");
     BinArg b = bin_arg(vm, args, argc, 0, "base85_encode", 1);
     size_t cap = (b.len / 4 + 1) * 5 + 1;
     char *out = (char *)xmalloc(cap);
@@ -146,13 +146,13 @@ static Value bi_base85_encode(Vm *vm, Value *args, int argc) {
         for (size_t k = 0; k < rem + 1; k++) out[o++] = (char)('!' + (v / pow85[k]) % 85u);
     }
     out[o] = 0;
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     bin_release(&b);
     return v;
 }
 static Value bi_base85_decode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base85_decode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base85_decode expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "base85_decode");
     size_t n = strlen(s), i = 0;
     int had_open = 0;
@@ -170,7 +170,7 @@ static Value bi_base85_decode(Vm *vm, Value *args, int argc) {
             for (int k = 0; k < 4; k++) out[o++] = 0;
             continue;
         }
-        if (c < '!' || c > 'u') { free(out); vm_fail(vm, "base85_decode: invalid character"); }
+        if (c < '!' || c > 'u') { free(out); vm_fail_or_warn(vm, "base85_decode: invalid character"); }
         tuple = tuple * 85u + (uint64_t)(c - '!');
         count++;
         if (count == 5) {

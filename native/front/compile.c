@@ -1,5 +1,7 @@
 #include "internal.h"
 #include "opt.h"
+#include "cbc.h"
+#include "typeinfo.h"
 #include <ctype.h>
 #include <time.h>
 #include <errno.h>
@@ -9,6 +11,10 @@
 static int g_host_target;
 void cosmic_compile_set_host_target(int host_target) { g_host_target = host_target ? 1 : 0; }
 int cosmic_compile_host_target(void) { return g_host_target; }
+/* v18.1: CPU tier header hint (0 = auto, 1..4 = v1..v2a). */
+static int g_cpu_tier;
+void cosmic_compile_set_cpu_tier(int tier) { g_cpu_tier = tier > 0 ? tier : 0; }
+int cosmic_compile_cpu_tier(void) { return g_cpu_tier; }
 
 /* ============================================================
  * Compiler structures
@@ -96,7 +102,58 @@ typedef struct {
     /* v14 strict mode (static checks + CBC_FLAG_STRICT header flag) */
     int strict;
     int expr_mode;
+    /* v18.1: #%fma = on (CBC_FLAG_FMA header flag) */
+    int fma_on;
+    /* v18: #%reassoc = on (CBC_FLAG_REASSOC): allow JIT/AOT float reduction reordering */
+    int reassoc_on;
+    /* v21: #%tolerant = on|php (CBC_FLAG_TOLERANT): PHP-style warnings + fallbacks */
+    int tolerant;
 } Compiler;
+
+/* v18.1: #%fma = on is a file-level flag like strict; scan the source lines
+ * before compilation so forward declarations work regardless of order. */
+static int scan_fma_source(const LineList *ll) {
+    for (int i = 0; i < ll->n; i++) {
+        const char *t = ll->v[i].text;
+        if (strncmp(t, "#%", 2) != 0) continue;
+        const char *p = t + 2;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!str_starts_ci(p, "fma")) continue;
+        const char *q = p + 3;
+        if (!(*q == 0 || *q == ' ' || *q == '\t' || *q == '=')) continue;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        const char *vs = q;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+        size_t n = (size_t)(q - vs);
+        if (n == 2 && (vs[0] == 'o' || vs[0] == 'O') && (vs[1] == 'n' || vs[1] == 'N')) return 1;
+    }
+    return 0;
+}
+
+/* v18: #%reassoc = on - file-level flag (CBC_FLAG_REASSOC). */
+static int scan_reassoc_source(const LineList *ll) {
+    for (int i = 0; i < ll->n; i++) {
+        const char *t = ll->v[i].text;
+        if (strncmp(t, "#%", 2) != 0) continue;
+        const char *p = t + 2;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!str_starts_ci(p, "reassoc")) continue;
+        const char *q = p + 7;
+        if (!(*q == 0 || *q == ' ' || *q == '\t' || *q == '=')) continue;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        const char *vs = q;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+        size_t n = (size_t)(q - vs);
+        if (n == 2 && (vs[0] == 'o' || vs[0] == 'O') && (vs[1] == 'n' || vs[1] == 'N')) return 1;
+    }
+    return 0;
+}
 
 /* v14: optimisation level selected by the caller (cosmicc / cosmic). 0 by default. */
 static int g_opt_level;
@@ -105,6 +162,34 @@ int cosmic_compile_opt_level(void) { return g_opt_level; }
 static int g_cli_strict;
 void cosmic_compile_set_strict(int on) { g_cli_strict = on ? 1 : 0; }
 int cosmic_compile_strict(void) { return g_cli_strict; }
+static int g_cli_tolerant;
+void cosmic_compile_set_tolerant(int on) { g_cli_tolerant = on ? 1 : 0; }
+int cosmic_compile_tolerant(void) { return g_cli_tolerant; }
+
+/* v21: #%tolerant = on|php - file-level flag (CBC_FLAG_TOLERANT). */
+static int scan_tolerant_source(const LineList *ll) {
+    for (int i = 0; i < ll->n; i++) {
+        const char *t = ll->v[i].text;
+        if (strncmp(t, "#%", 2) != 0) continue;
+        const char *p = t + 2;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!str_starts_ci(p, "tolerant")) continue;
+        const char *q = p + 8;
+        if (!(*q == 0 || *q == ' ' || *q == '\t' || *q == '=')) continue;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        const char *vs = q;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+        size_t n = (size_t)(q - vs);
+        if ((n == 2 && (vs[0] == 'o' || vs[0] == 'O') && (vs[1] == 'n' || vs[1] == 'N')) ||
+            (n == 3 && (vs[0] == 'p' || vs[0] == 'P') && (vs[1] == 'h' || vs[1] == 'H') &&
+             (vs[2] == 'p' || vs[2] == 'P')))
+            return 1;
+    }
+    return 0;
+}
 static double g_last_opt_ms, g_last_ser_ms;
 double cosmic_compile_last_opt_ms(void) { return g_last_opt_ms; }
 double cosmic_compile_last_serialize_ms(void) { return g_last_ser_ms; }
@@ -487,7 +572,8 @@ static void compile_record_op(EP *e, int rec_id, char op, int left_slot, int rig
 static int parse_primary(EP *e);
 
 static int strict_mode_is_int(int mode) {
-    return mode == MATH_INT32 || mode == MATH_INT64 || mode == MATH_UINT32 || mode == MATH_BIGINT;
+    return mode == MATH_INT32 || mode == MATH_INT64 || mode == MATH_UINT32 ||
+           mode == MATH_BIGINT || mode == MATH_PYINT;
 }
 static int strict_to_number_literal(EP *e, const char *lower) {
     Compiler *c = e->c;
@@ -869,6 +955,18 @@ static int parse_postfix(EP *e) {
             if (idx < 0) { comp_error(e->c, e->line, "record '%s' has no field '%s'", e->c->records[r].name, field); e->error = 1; free(field); return -1; }
             free(field);
             emit_op(e->c, OP_FIELD_GET); emit_u32(e->c, (uint32_t)idx);
+            e->lit_kind = 0;
+            r = -1;
+            continue;
+        }
+        if (*e->p == '[') {
+            e->p++;
+            parse_expr(e);
+            if (e->error) return -1;
+            ep_skip(e);
+            if (*e->p != ']') { ep_error(e, "missing ']' in index expression"); return -1; }
+            e->p++;
+            emit_op(e->c, OP_LOAD_INDEX);
             e->lit_kind = 0;
             r = -1;
             continue;
@@ -1570,8 +1668,10 @@ static void compile_math_run(Compiler *c, Scope *scope, const char *line, int li
         else if (str_ieq(m, "int64")) mode = MATH_INT64;
         else if (str_ieq(m, "uint32")) mode = MATH_UINT32;
         else if (str_ieq(m, "float64")) mode = MATH_FLOAT64;
+        else if (str_ieq(m, "float32")) mode = MATH_FLOAT32;
         else if (str_ieq(m, "complex")) mode = MATH_COMPLEX;
         else if (str_ieq(m, "bigint")) mode = MATH_BIGINT;
+        else if (str_ieq(m, "int") || str_ieq(m, "pyint")) mode = MATH_PYINT;
         else { comp_error(c, line_no, "unknown math mode '%s'", m); }
         free(m);
     } else if (*mode_text) {
@@ -1903,7 +2003,9 @@ static void compile_start_block(Compiler *c, const char *line, int line_no) {
  * pinned to float64 exactly like before. */
 static int cond_math_mode(const Compiler *c) {
     int m = c->default_mode;
-    return (m == MATH_INT32 || m == MATH_INT64 || m == MATH_UINT32 || m == MATH_BIGINT) ? m : MATH_FLOAT64;
+    if (m == MATH_FLOAT32) return MATH_FLOAT32;
+    return (m == MATH_INT32 || m == MATH_INT64 || m == MATH_UINT32 || m == MATH_BIGINT ||
+            m == MATH_PYINT) ? m : MATH_FLOAT64;
 }
 
 static void compile_if_block(Compiler *c, Scope *scope, int in_func, const char *cond, int line_no) {
@@ -2120,6 +2222,59 @@ static void compile_statement_top(Compiler *c, const Line *ln) {
             }
             return;
         }
+        if (str_starts_ci(p, "fma")) {
+            const char *q = p + 3;
+            if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '=') {
+                    q++; while (*q == ' ') q++;
+                    char *v = str_trim(q);
+                    for (char *x = v; *x; x++) *x = (char)tolower((unsigned char)*x);
+                    if (strcmp(v, "on") == 0) c->fma_on = 1;
+                    else if (strcmp(v, "off") == 0) c->fma_on = 0;
+                    else comp_error(c, line_no, "unknown fma setting '%s' (expected on or off)", v);
+                    free(v);
+                }
+                return;
+            }
+        }
+        if (str_starts_ci(p, "reassoc")) {
+            const char *q = p + 7;
+            if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '=') {
+                    q++; while (*q == ' ') q++;
+                    char *v = str_trim(q);
+                    for (char *x = v; *x; x++) *x = (char)tolower((unsigned char)*x);
+                    if (strcmp(v, "on") == 0) c->reassoc_on = 1;
+                    else if (strcmp(v, "off") == 0) c->reassoc_on = 0;
+                    else comp_error(c, line_no, "unknown reassoc setting '%s' (expected on or off)", v);
+                    free(v);
+                }
+                return;
+            }
+        }
+        if (str_starts_ci(p, "tolerant")) {
+            const char *q = p + 8;
+            if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '=') {
+                    q++; while (*q == ' ') q++;
+                    char *v = str_trim(q);
+                    for (char *x = v; *x; x++) *x = (char)tolower((unsigned char)*x);
+                    if (strcmp(v, "on") == 0 || strcmp(v, "php") == 0) {
+                        if (c->strict) comp_error(c, line_no, "strict and tolerant are mutually exclusive");
+                        c->tolerant = 1;
+                    } else if (strcmp(v, "off") == 0) {
+                        if (!g_cli_tolerant) c->tolerant = 0;
+                    } else {
+                        comp_error(c, line_no, "unknown tolerant setting '%s' (expected on, off or php)", v);
+                    }
+                    free(v);
+                }
+                return;
+            }
+        }
         if (str_starts_ci(p, "math")) {
             const char *q = p + 4;
             while (*q == ' ') q++;
@@ -2130,8 +2285,10 @@ static void compile_statement_top(Compiler *c, const Line *ln) {
                 else if (str_ieq(m, "int64")) c->default_mode = MATH_INT64;
                 else if (str_ieq(m, "uint32")) c->default_mode = MATH_UINT32;
                 else if (str_ieq(m, "float64")) c->default_mode = MATH_FLOAT64;
+                else if (str_ieq(m, "float32")) c->default_mode = MATH_FLOAT32;
                 else if (str_ieq(m, "complex")) c->default_mode = MATH_COMPLEX;
                 else if (str_ieq(m, "bigint")) c->default_mode = MATH_BIGINT;
+                else if (str_ieq(m, "int") || str_ieq(m, "pyint")) c->default_mode = MATH_PYINT;
                 else comp_error(c, line_no, "unknown math mode '%s'", m);
                 c->expr_mode = c->default_mode;
                 free(m);
@@ -2844,6 +3001,18 @@ static void compile_statement_top(Compiler *c, const Line *ln) {
         return;
     }
     if (try_compile_bash(c, line, line_no)) return;
+    /* bare call statement at top level, e.g. gc_lazy(1) or gal_init() */
+    {
+        const char *q = line;
+        while (ep_ident_char(*q)) q++;
+        const char *after = q;
+        while (*after == ' ') after++;
+        if (q > line && *after == '(') {
+            compile_expr(c, NULL, line, line_no);
+            if (!c->error) emit_op(c, OP_POP);
+            return;
+        }
+    }
     /* encoding statement: name = GBK */
     {
         const char *eq = strchr(line, '=');
@@ -2914,8 +3083,38 @@ static void compile_func_body(Compiler *c, Scope *scope) {
             if (!eq) { comp_error(c, line_no, "invalid set statement"); return; }
             char *target = str_trim(xstrndup(text + 4, (size_t)(eq - text - 4)));
             char *expr = str_trim(xstrdup(eq + 1));
+            char *lb = strchr(target, '[');
             char *dot = strchr(target, '.');
-            if (dot) {
+            if (lb && (!dot || lb < dot)) {
+                size_t n = strlen(target);
+                if (n < 2 || target[n - 1] != ']') {
+                    comp_error(c, line_no, "invalid set statement");
+                    free(target); free(expr);
+                    continue;
+                }
+                *lb = 0;
+                char *base = str_trim(target);
+                char *idx_text = xstrndup(lb + 1, n - (size_t)(lb - target) - 2);
+                int slot = 0, rid = -1;
+                int depth = scope_lookup(scope, base, &slot, &rid);
+                if (depth < 0 || depth > 1) comp_error(c, line_no, "unknown local '%s'", base);
+                else {
+                    if (c->strict && depth == 0) {
+                        Scope *owner = scope_at_depth(scope, 0);
+                        if (owner && !owner->init[slot]) comp_error(c, line_no, "strict: local variable '%s' may be uninitialized", base);
+                    }
+                    if (!c->error) {
+                        emit_op(c, depth == 0 ? OP_LOAD_LOCAL : OP_LOAD_UPVAL);
+                        emit_u32(c, (uint32_t)slot);
+                        char *it = str_trim(idx_text);
+                        compile_expr(c, scope, it, line_no);
+                        free(it);
+                        compile_expr(c, scope, expr, line_no);
+                        if (!c->error) emit_op(c, OP_STORE_INDEX);
+                    }
+                }
+                free(base); free(idx_text);
+            } else if (dot) {
                 *dot = 0;
                 char *base = str_trim(target);
                 char *field = str_trim(dot + 1);
@@ -3059,10 +3258,9 @@ static void bytes_f64(Bytes *b, double d) { int64_t bits; memcpy(&bits, &d, 8); 
 
 static int serialize(Compiler *c, unsigned char **out, size_t *outlen) {
     Bytes b; memset(&b, 0, sizeof(b));
-    /* header placeholder */
-    unsigned char header[CBC_HEADER_SIZE];
+    /* v21: CBC2 header (96 bytes) + 4-entry section table (64 bytes) placeholder */
+    unsigned char header[CBC2_HEADER_SIZE + 4 * CBC2_SECTION_ENTRY_SIZE];
     memset(header, 0, sizeof(header));
-    memcpy(header, CBC_MAGIC, 4);
     bytes_add(&b, header, sizeof(header));
     /* pre-add function names into the const pool before writing it */
     uint32_t *func_name_consts = xcalloc((size_t)(c->nfuncs ? c->nfuncs : 1), sizeof(uint32_t));
@@ -3101,50 +3299,51 @@ static int serialize(Compiler *c, unsigned char **out, size_t *outlen) {
     /* code */
     uint32_t code_off = (uint32_t)b.len;
     bytes_add(&b, c->code, c->code_len);
-    /* header */
-    memcpy(b.data, CBC_MAGIC, 4);
-    uint16_t version = CBC_VERSION;
-    uint16_t flags = c->strict ? CBC_FLAG_STRICT : 0;
-    uint32_t caps = c->caps | CAP_FILESYSTEM | CAP_SUBPROCESS | CAP_THREADS;
-    uint8_t target = TARGET_PORTABLE;
+    /* v21: fill CBC2 header + section table + CRC32 */
+    Cbc2HeaderFields hf;
+    memset(&hf, 0, sizeof(hf));
+    hf.flags = (uint16_t)((c->strict ? CBC_FLAG_STRICT : 0) | (c->fma_on ? CBC_FLAG_FMA : 0) |
+                          (c->reassoc_on ? CBC_FLAG_REASSOC : 0) | (c->tolerant ? CBC_FLAG_TOLERANT : 0));
+    hf.caps = c->caps | CAP_FILESYSTEM | CAP_SUBPROCESS | CAP_THREADS;
+    hf.target = TARGET_PORTABLE;
     if (g_host_target) {
 #ifdef _WIN32
-        target = TARGET_WIN64;
+        hf.target = TARGET_WIN64;
 #else
-        target = TARGET_LINUX64;
+        hf.target = TARGET_LINUX64;
 #endif
     }
-    uint8_t math_mode = (uint8_t)c->default_mode;
-    uint8_t precision = (uint8_t)c->precision;
-    uint32_t entry_pc = 0;
-    uint32_t const_count = (uint32_t)c->nconsts;
-    uint32_t code_count = (uint32_t)c->code_len;
-    uint32_t local_max = (uint32_t)c->local_max;
-    uint32_t stack_max = 1024;
-    uint32_t func_count = (uint32_t)c->nfuncs;
-    uint32_t line_count = (uint32_t)c->nlt;
-    unsigned char *h = b.data;
-    h[0] = 'C'; h[1] = 'B'; h[2] = 'C'; h[3] = '1';
-    cbc_put_u16(h + 4, version);
-    cbc_put_u16(h + 6, flags);
-    cbc_put_u32(h + 8, caps);
-    h[12] = target; h[13] = math_mode; h[14] = precision; h[15] = 0;
-    cbc_put_u32(h + 16, entry_pc);
-    cbc_put_u32(h + 20, const_count);
-    cbc_put_u32(h + 24, code_count);
-    cbc_put_u32(h + 28, local_max);
-    cbc_put_u32(h + 32, stack_max);
-    cbc_put_u32(h + 36, func_count);
-    cbc_put_u32(h + 40, line_off);
-    cbc_put_u32(h + 44, line_count);
-    cbc_put_u32(h + 48, const_off);
-    cbc_put_u32(h + 52, code_off);
-    cbc_put_u32(h + 56, func_off);
-    cbc_put_u32(h + 60, 0);
-    uint32_t crc = crc32_compute(b.data, b.len);
-    cbc_put_u32(h + 60, crc);
-    *out = b.data;
-    *outlen = b.len;
+    hf.math_mode = (uint8_t)c->default_mode;
+    hf.precision = (uint8_t)c->precision;
+    hf.cpu_tier = (uint8_t)g_cpu_tier;
+    hf.entry_pc = 0;
+    hf.const_count = (uint32_t)c->nconsts;
+    hf.code_count = (uint32_t)c->code_len;
+    hf.local_max = (uint32_t)c->local_max;
+    hf.stack_max = 1024;
+    hf.func_count = (uint32_t)c->nfuncs;
+    hf.line_table_off = line_off;
+    hf.line_count = (uint32_t)c->nlt;
+    hf.const_off = const_off;
+    hf.code_off = code_off;
+    hf.func_off = func_off;
+    char *werr = NULL;
+    if (cbc2_fill_header(b.data, b.len, &hf, &werr) != 0) {
+        free(werr);
+        free(b.data);
+        return -1;
+    }
+    /* v22: append the deterministic TYP1 static type/flag blob. */
+    unsigned char *typed = NULL;
+    size_t typed_len = 0;
+    if (typeinfo_attach_cbc2(b.data, b.len, &typed, &typed_len, &werr) != 0) {
+        free(werr);
+        free(b.data);
+        return -1;
+    }
+    free(b.data);
+    *out = typed;
+    *outlen = typed_len;
     return 0;
 }
 
@@ -3165,6 +3364,13 @@ static const char *opt_cb_text(void *ud, uint32_t idx) {
     if (c->consts[idx].kind != CONST_TEXT) return NULL;
     return c->consts[idx].text;
 }
+static int opt_cb_f64_bits(void *ud, uint32_t idx, uint64_t *bits) {
+    Compiler *c = (Compiler *)ud;
+    if (idx >= (uint32_t)c->nconsts) return 0;
+    if (c->consts[idx].kind != CONST_F64) return 0;
+    memcpy(bits, &c->consts[idx].f, 8);
+    return 1;
+}
 static int opt_cb_has_func(void *ud, const char *name) {
     Compiler *c = (Compiler *)ud;
     for (int i = 0; i < c->nfuncs; i++) {
@@ -3179,9 +3385,11 @@ static void run_stage0_optimizer(Compiler *c) {
     memset(&in, 0, sizeof(in));
     in.ud = c;
     in.initial_mode = c->default_mode;
+    in.strict = c->strict;
     in.add_text_const = opt_cb_add_text;
     in.add_f64_bits = opt_cb_add_f64_bits;
     in.const_text_at = opt_cb_text;
+    in.const_f64_bits_at = opt_cb_f64_bits;
     in.has_func = opt_cb_has_func;
     in.nfuncs = c->nfuncs;
     uint32_t *entries = xcalloc((size_t)(c->nfuncs ? c->nfuncs : 1), sizeof(uint32_t));
@@ -3231,30 +3439,7 @@ static void run_stage0_optimizer(Compiler *c) {
 }
 
 static uint32_t front_operand_bytes(unsigned char op) {
-    switch (op) {
-        case OP_PUSH_I64: case OP_SLEEP: return 8;
-        case OP_PUSH_F64: case OP_PUSH_TEXT: case OP_PUSH_BIGINT:
-        case OP_LOAD_LOCAL: case OP_STORE_LOCAL: case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:
-        case OP_DELETE_GLOBAL: case OP_LOAD_UPVAL: case OP_STORE_UPVAL: case OP_LOAD_TAPE:
-        case OP_JMP: case OP_JMP_IF_FALSE: case OP_JMP_IF_TRUE: case OP_ARRAY: case OP_MATRIX:
-        case OP_RECORD_NEW: case OP_FIELD_GET: case OP_SET_FIELD: case OP_START_BLOCK:
-        case OP_EXIT: case OP_JUMP: case OP_REQUIRE_OK: case OP_TAPE_CREATE:
-        case OP_TAPE_WRITE: case OP_TAPE_READ: case OP_GC_PIN: case OP_GC_UNPIN:
-        case OP_CALLDLL: case OP_LOAD_GLOBAL_SOFT: case OP_CONCAT: case OP_MATCH_STATUS:
-        case OP_MATCH_LAST_VALUE:
-            return 4;
-        case OP_CALL: case OP_PRINT: case OP_BASH: case OP_LOCK_BEGIN: case OP_PROTON:
-        case OP_NUCLEAR_REACTOR: case OP_NEUTRON: case OP_SET_ENCODING:
-        case OP_MATCH_GLOBAL: case OP_TRY_ENTER:
-            return 8;
-        case OP_DOG: return 12;
-        case OP_ASK: return 9;
-        case OP_CDLL: return 13;
-        case OP_EXTERN: return 16;
-        case OP_KILL: case OP_TAPE_MOVE: case OP_NBOMB: return 5;
-        case OP_SET_LAST_STATUS: case OP_THE_WORLD: case OP_MATH_MODE: return 1;
-        default: return 0;
-    }
+    return cbc_operand_bytes(op);
 }
 static int front_line_for_pc(const Compiler *c, uint32_t pc) {
     int line = 0;
@@ -3344,6 +3529,14 @@ int cosmic_compile_source(const char *source, const char *path, unsigned char **
         return -1;
     }
     c.strict = g_cli_strict || strict_val;
+    c.fma_on = scan_fma_source(&c.lines);
+    c.reassoc_on = scan_reassoc_source(&c.lines);
+    c.tolerant = g_cli_tolerant || scan_tolerant_source(&c.lines);
+    if (c.strict && c.tolerant) {
+        front_diag_set(diag, 1, "strict and tolerant are mutually exclusive");
+        free_lines(&c.lines);
+        return -1;
+    }
     compile_top_sequence(&c, 0);
     if (!c.error && c.strict) strict_verify_globals(&c);
     int rc = -1;

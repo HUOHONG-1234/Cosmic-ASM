@@ -4,6 +4,54 @@
 
 v15 是 v10（Omega）之后原生工具链的集成收尾版本：把 v11–v14 的原生化、自举、优化器、密码学与严格模式完整打包，并新增 **CosmicSession 全栈嵌入 ABI** 与 **Linux（Debian / Arch x86_64）支持**。仓库只保留源码；预编译包以 GitHub Releases 附件为准，本地可用被 git 忽略的 `prebuilt/v15/` 暂存。
 
+## v22 — 乐观执行基础设施、CBC2 TYPES 与快速矩阵内核
+
+- **CBC2 TYPES（TYP1）**：`required_features` bit2；头部 80/84 改为 `types_off/types_size`（88..95 保留 0），TYP1 追加在 CODE 之后，CRC 覆盖全文件。提供确定性的 CFG 类型/纯度/内联/单写者分析器、TYP1 序列化与严格校验（错误前缀 `corrupt CBC2 types:`）。
+- **双端发射与运行时**：C `compile.c` 与自举 `cosmicc.cos`（经内部 `__cbc2_types` 复用同一 C 分析器）都发射 TYPES；stage0/stage1 与 `-O3` 优化器对拍逐字节一致。`cosmic dump` 显示 `types=yes/no` 并支持 `--types` 摘要；VM/AOT 懒加载 TYPES（无 TYPES 时加载期推导并缓存），提供 `vm_get_typeinfo()/vm_typeinfo_*` 查询。
+- **运行期类型反馈**：新增 `native/vm/feedback.{h,c}`，热循环懒分配，记录执行/稳定/deopt 次数、局部 tag/冲突、site 类型、调用点与分支计数；`--jit-stats` 打印摘要。
+- **JIT/数值循环**：缓存 `COSMIC_JIT_DEBUG` 判定修复未编译回边的 `getenv` 热路径开销；`numloop` 支持 `MATH_INT64` 简单整数循环与 `&`/`|`/`^` 位运算；保留 x2 展开、多累加器与 CPU 分级。
+- **快速矩阵乘法**：`matrix_mul` 改为 i-k-j 行主序（保持逐元素 k 升序位级一致），x86-64 上 v2+ 使用 AVX2 4 路内核、v2a 且 `#%fma=on` 使用 FMA；256×256 基准约 1.6 → 0.2 ns/乘加。
+- **v22.1 类型化循环编译器（JIT + AOT）**：新增 `native/vm/v22loop.{h,c}` 寄存器机循环编译器，支持结构化 CFG 分支、入口守卫版本化 BCE、INT/FP/数组局部直落 GPR/XMM、精确 deopt/guard-fail 重物化；peephole 覆盖标量 FMA 链、整数自增/自加减 out-of-line 溢出桩、`(x & mask) == 0` 无分支菱形、数组 map 与归约整体融合；默认模式 8 路展开保序归约，`#%reassoc` 时改用 4 独立累加器重结合；纯数值叶函数内联；循环旋转+32 字节对齐消除每轮多余分支；JIT 对嵌套外层循环快速放弃以避免编译开销。
+- **基准与测试**：`scripts/bench_v22.py`（8 内核 vs V8，支持 `--optin`、`--gate`；opt-in 允许重结合容差校验）、`scripts/bench_vs_luajit.py`；`native/tests/{test_typeinfo,test_feedback,test_v22_runtime}.c`、`tests/test_v22_types.py`、`tests/test_v22_matmul.py`、`tests/test_v22_loops.py`。
+- **尚未完成**：完整 Tier1 通用 Baseline JIT、Tier2 类型特化/PIC/内联、Tier3 NIR（GVN/LICM/BCE/PBQP/展开/调度）、Tier3b Trace、显式 SIMD 归约/映射向量化（当前为 4 路展开多累加器）与 AOT 静态 Tier3 共享。
+
+## v21（6.0.0 发行线）— CBC2 主线、CBC1 ESU、任意精度 int 与 PHP 风格容错
+
+### CBC2 字节码（默认且唯一输出）
+
+- 新格式 `CBC2`：96 字节扩展头（`version=2`、`header_size=96`、`isa_version=2`、段表指针、`required_features`、`build_id` 等）+ 4×16 字节段表（CONST/FUNC/LINE/CODE）+ 全文件 CRC32；常量池/函数表/行表/代码段编码与既有 opcode 编号保持不变。
+- 所有消费者统一走 `cbc_open()` / `cbc_verify2()`（`native/isa/cbc.c`）：校验头/段/CRC/常量/函数/行表/线性解码/分支与 try 目标/栈深 BFS/入口边界/feature 与 math_mode 匹配；畸形输入给出明确错误。
+- `cosmicc`、`cosmic build`、`cosmic run` 缓存、`vm_load`、AOT `x64_codegen.c`、反汇编 `disasm.c` 与自举 `cosmicc.cos` 全部输出或读取 CBC2；stage0/stage1 对普通、PYINT 与 tolerant 源文件逐字节一致。
+- `cosmic dump` 自动识别 CBC2 / CBC1（ESU legacy）。
+
+### CBC1 进入 3 个月 ESU（只读兼容）
+
+- CBC1 不再作为编译输出；ESU 期间仅修复重大安全问题，期满冻结为长期只读兼容加载。
+- 加载 CBC1 打印一次性提示 `warning: CBC1 bytecode is in ESU legacy mode; rebuild as CBC2`；`--no-warnings` / `COSMIC_NO_DEPRECATION=1` 可静默。
+- `cosmic convert <in.cbc> -o <out.cbc>`：CBC1→CBC2 迁移（校验后重写头/段表/CRC 并复制代码段）；CBC2 输入校验后拷贝。
+- `cosmic build <CBC1.cbc>`（非 `--x64`）拒绝并提示迁移；`--x64` 打印弃用警告后仍可构建原生可执行文件。
+- 新增 `tests/fixtures/cbc1/{simple,loops,tryfunc}.{cos,cbc}` 固定回归样本。
+
+### Python 风格任意精度 int（`#%math = int` / `pyint`）
+
+- 新增 `MATH_PYINT = 7`；`#%math = int` 与别名 `pyint`、`math_run ... = ? -int` / `-pyint`；CBC2 `required_features` bit0。
+- 小整数继续 `V_INT` 快路径，溢出自动提升 `V_BIGINT`；`/` 真除法返回 float，`//` floor 除法，`%` 符号随除数，`**` 精确整数幂/负指数浮点，任意精度补码位运算与算术右移，int/bigint/float 精确混合比较。
+- `type_of`/`is_int`/`is_bigint`、`to_number`、`pow`、`abs`、`hex`/`unhex`、`json_encode`/`json_decode`（超大 JSON 整数不再降级 double）完成 bigint 审计；数组/矩阵仍为 double 存储并在文档中列为已知限制。
+- 解释器、通用 JIT 与 x64 AOT 结果一致；默认数学模式仍为 `float64`，旧程序零回归。
+
+### PHP 风格 opt-in 容错（`#%tolerant = on|off|php` / `--tolerant`）
+
+- 新增 CBC2 flag bit3 与 `required_features` bit1；`strict` 与 `tolerant` 互斥（同时开启为编译错误）。
+- 可恢复错误变为 `line N: warning: ...` + 回退值继续执行（退出码 0，不触发 try/catch）：浮点 `/0` → `±inf`/`nan`、整数 `//`/`%0` → `none`、数组/记录/全局/`up`/数值强制与 `want_int` 错误按表回退、常见 builtin 参数/格式错误 → warning + `none`；编译错误、校验错误、OOM、递归超限、raise/宿主错误与 I/O 仍硬失败。
+- 新增 `warnings_count()`、`warnings_get(i)`、`warnings_last()`、`warnings_clear()`；warning 上限 1024 条并记录丢弃数；`--no-warnings` 静默 stderr 但保留计数。
+- 嵌入 API：`CosmicHooks.warning`、`COSMIC_OPT_TOLERANT`、`COSMIC_OPT_NO_WARNINGS`、`CosmicRunOptions.no_warnings`；`VmHostHooks.warning`。
+- `vm->tolerant` 时禁用数值循环特化（`jit_compile_numeric` / AOT），通用 JIT/AOT 快路径在可恢复错误处 deopt/回退共享 VM helper，三后端 warning 与输出一致。
+
+### 验证与示例
+
+- 新增 C 单测 `native/tests/test_cbc2.c` 与 Python 测试 `tests/test_v21_cbc2.py`、`tests/test_v21_pyint.py`、`tests/test_v21_tolerant.py`。
+- 新增示例 `examples/v21_pyint.cos`、`examples/v21_tolerant.cos`；完整规格与回退表见 `README-syntax.md` 的 v21 章。
+
 ## v15 新增
 
 ### CosmicSession：宿主只填表，VM/运行时层负责全部收尾

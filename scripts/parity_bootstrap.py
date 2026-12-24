@@ -66,8 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--examples", action="store_true", help="also run every examples/*.cos")
     parser.add_argument("--self", dest="self_host", action="store_true",
                         help="also check the fixed point: stage1 compiles itself into stage2 == stage1")
-    parser.add_argument("--opt", type=int, default=0, choices=(0, 1, 2),
-                        help="optimisation level passed to stage1 (-O0/-O1/-O2); 0 keeps byte parity")
+    parser.add_argument("--opt", type=int, default=0, choices=(0, 1, 2, 3),
+                        help="optimisation level passed to stage1 (-O0/-O1/-O2/-O3); 0 keeps byte parity")
     parser.add_argument("--semantic", action="store_true",
                         help="compare execution results (stdout + exit code) instead of bytes; "
                              "needed for -O1/-O2 where stage0 has no optimiser")
@@ -123,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
             "monte_carlo_pi.cos": "uses random numbers",
             "csv_report.cos": "needs data/sales.csv relative to the working directory",
             "gui_hello.cos": "opens an interactive GUI window",
+            "galgame_demo.cos": "opens an interactive GalGame window",
+            # v16: interactive GalGame window
         }
 
         def compare(source: Path, tag: str) -> bool:

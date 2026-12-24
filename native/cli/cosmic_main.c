@@ -1,5 +1,7 @@
 #include "front.h"
 #include "vm.h"
+#include "cpu.h"
+#include "cbc.h"
 #include "cosp.h"
 #include "disasm.h"
 #include "x64_codegen.h"
@@ -21,8 +23,12 @@
 
 static int g_jit = 1;
 static int g_strict = 0;
+static int g_tolerant = 0;
+static int g_no_warnings = 0;
 static int g_jit_threshold = 200;
 static int g_jit_stats = 0;
+/* v18.1: CPU tier target (0 = auto -> host tier; 1..4 = v1..v2a). */
+static int g_cpu_tier = 0;
 static int g_no_cache = 0;
 static int g_no_color = 0;
 /* v12.2: program arguments (`cosmic run prog.cbc a b` -> args_count()/args_at(i)) */
@@ -31,6 +37,36 @@ static char **g_prog_argv;
 
 static void configure_jit(Vm *vm) {
     vm_jit_configure(vm, g_jit, g_jit_threshold, g_jit_stats);
+    if (g_cpu_tier > 0) vm_set_cpu_tier(vm, g_cpu_tier);
+}
+
+static void apply_load_warning_options(void) {
+    if (!g_no_warnings) return;
+#ifdef _WIN32
+    _putenv_s("COSMIC_NO_DEPRECATION", "1");
+#else
+    setenv("COSMIC_NO_DEPRECATION", "1", 1);
+#endif
+}
+
+static int apply_runtime_modes(Vm *vm) {
+    if ((vm->strict || g_strict) && (vm->tolerant || g_tolerant)) {
+        fprintf(stderr, "cosmic: strict and tolerant are mutually exclusive\n");
+        return -1;
+    }
+    if (g_strict) vm_set_strict(vm, 1);
+    if (g_tolerant) vm_set_tolerant(vm, 1);
+    if (g_no_warnings) vm_set_no_warnings(vm, 1);
+    return 0;
+}
+
+/* Parse --cpu=<tier> / --cpu <tier>.  Returns 0 ok, -1 unknown, -2 v3 undefined. */
+static int parse_cpu_flag(const char *value, int *tier_out) {
+    if (strcmp(value, "v3") == 0) return -2;
+    int tier = cosmic_cpu_parse(value);
+    if (tier < 0) return -1;
+    *tier_out = tier;
+    return 0;
 }
 
 #define COSMIC_VERSION "6.0.0"
@@ -69,10 +105,12 @@ typedef struct { const char *name; const char *summary; } CmdInfo;
 static const CmdInfo COMMANDS[] = {
     { "run",     "compile (if needed) and run a .cos or .cbc program" },
     { "build",   "compile a .cos source to bytecode or a native x64 executable" },
+    { "convert", "migrate legacy CBC1 bytecode to CBC2" },
     { "check",   "parse and validate a source file, print diagnostics" },
-    { "dump",    "disassemble CBC1 bytecode (or a .cos source)" },
+    { "dump",    "disassemble CBC2 bytecode (or a .cos source)" },
     { "vm",      "run a compiled .cbc file directly (alias of run)" },
     { "version", "print version information (use --json for machine output)" },
+    { "cpu",     "detect and print the CosmicCPU tier and instruction-set capabilities" },
     { "help",    "show the command list or help for one command" },
     { "pkg",     "package manager commands (cosp)" },
     { "init",    "package manager: initialize a project in the current directory" },
@@ -111,7 +149,10 @@ static void print_global_help(FILE *out) {
           "  --boot-trace   print in-process startup timings to stderr\n"
           "\n"
           "Compiler options (run, build, dump):\n"
-          "  -O0 | -O1 | -O2 | -O | --opt=N   optimisation level (see 'cosmic help build')\n"
+          "  -O0 | -O1 | -O2 | -O3 | -O | --opt=N   optimisation level (see 'cosmic help build')\n"
+          "  --cpu auto|v1|v1b|v2|v2a               CosmicCPU tier (SSE2 .. AVX2+FMA3; v3 undefined)\n"
+          "  --tolerant                              warning + fallback runtime mode\n"
+          "  --no-warnings                           suppress runtime warnings\n"
           "\n"
           "Examples:\n"
           "  cosmic run examples/demo.cos\n"
@@ -127,17 +168,20 @@ static void print_cmd_help(const char *name, FILE *out) {
     if (strcmp(name, "run") == 0) {
         fputs("usage: cosmic run <file.cos|file.cbc> [options] [--] [program-args...]\n"
               "\n"
-              "Compile a .cos source (default -O2) and run it on the CBC1 VM with the\n"
+              "Compile a .cos source (default -O2) and run it on the CBC2 VM with the\n"
               "hybrid loop JIT, or run an existing .cbc file directly.\n"
               "\n"
               "Options:\n"
-              "  -O0|-O1|-O2|-O|--opt=N   optimisation level for .cos sources (default -O2)\n"
+              "  -O0|-O1|-O2|-O3|-O|--opt=N   optimisation level for .cos sources (default -O2)\n"
+              "  --cpu auto|v1|v1b|v2|v2a  JIT codegen target (default auto = host, capped at v2a)\n"
               "  --no-jit                 disable the loop JIT\n"
               "  --jit                    enable the loop JIT (default)\n"
               "  --jit-threshold N        loop back-edges before compiling (default 200)\n"
               "  --jit-stats              print JIT statistics to stderr at exit\n"
               "  --no-cache               ignore the compiled-bytecode cache\n"
               "  --strict                 enable strict mode (rejects unsafe/empty-value syntax)\n"
+              "  --tolerant               enable tolerant mode (warnings + fallback values)\n"
+              "  --no-warnings            suppress runtime warnings (tolerant warnings stay counted)\n"
               "  --boot-trace             print in-process startup timings to stderr\n"
               "  --no-external-commands   reject bash statements\n"
               "  --no-input               reject ask statements\n"
@@ -152,20 +196,33 @@ static void print_cmd_help(const char *name, FILE *out) {
     } else if (strcmp(name, "build") == 0) {
         fputs("usage: cosmic build <file.cos|file.cbc> [options]\n"
               "\n"
-              "Compile a .cos source to portable CBC1 bytecode (default), or to a native\n"
+              "Compile a .cos source to portable CBC2 bytecode (default), or to a native\n"
               "x86-64 executable with --x64. A .cbc input can be re-used with --x64.\n"
               "\n"
               "Options:\n"
               "  -o, --output PATH        output path (default: <source>.cbc or <source>.exe)\n"
-              "  -O0|-O1|-O2|-O|--opt=N   optimisation level (default -O2; -O0 disables)\n"
+              "  -O0|-O1|-O2|-O3|-O|--opt=N   optimisation level (default -O2; -O0 disables)\n"
               "  --x64, --native          emit a native win-x64 executable\n"
               "  --target portable|host   bytecode target header (default portable)\n"
+              "  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint (AOT emits v1 baseline + tier loop)\n"
               "  --strict                 enable strict mode (rejects unsafe/empty-value syntax)\n"
+              "  --tolerant               enable tolerant mode (warnings + fallback values)\n"
               "  -q, --quiet              suppress the success summary (errors still print)\n"
               "  --no-color               disable ANSI colour\n"
               "  -h, --help               show this help\n"
               "\n"
               "Exit status: 0 on success, 1 on compile/IO failure, 2 on usage errors.\n", out);
+    } else if (strcmp(name, "convert") == 0) {
+        fputs("usage: cosmic convert <in.cbc> -o <out.cbc> [options]\n"
+              "\n"
+              "Migrate a legacy CBC1 bytecode file to CBC2. A CBC2 input is verified and copied.\n"
+              "\n"
+              "Options:\n"
+              "  -o, --output PATH   output .cbc path (required)\n"
+              "  -q, --quiet         suppress the success summary\n"
+              "  -h, --help          show this help\n"
+              "\n"
+              "Exit status: 0 on success, 1 on read/convert/IO failure, 2 on usage errors.\n", out);
     } else if (strcmp(name, "check") == 0) {
         fputs("usage: cosmic check <file.cos> [--json] [options]\n"
               "\n"
@@ -175,6 +232,7 @@ static void print_cmd_help(const char *name, FILE *out) {
               "Options:\n"
               "  --json        report diagnostics as JSON on stdout\n"
               "  --strict      enable strict mode (rejects unsafe/empty-value syntax)\n"
+              "  --tolerant    enable tolerant mode (warnings + fallback values)\n"
               "  --no-color    disable ANSI colour\n"
               "  -h, --help    show this help\n"
               "\n"
@@ -182,11 +240,13 @@ static void print_cmd_help(const char *name, FILE *out) {
     } else if (strcmp(name, "dump") == 0) {
         fputs("usage: cosmic dump <file.cbc|file.cos> [options]\n"
               "\n"
-              "Disassemble CBC1 bytecode. A .cos input is compiled first (default -O0 so the\n"
-              "raw compiler output is shown; pass -O2 to inspect optimised bytecode).\n"
+              "Disassemble CBC2 bytecode (CBC1 ESU legacy files are also readable). A .cos\n"
+              "input is compiled first (default -O0 so the raw compiler output is shown; pass\n"
+              "-O2 to inspect optimised bytecode).\n"
               "\n"
               "Options:\n"
-              "  -O0|-O1|-O2|-O|--opt=N   optimisation level for .cos input (default -O0)\n"
+              "  -O0|-O1|-O2|-O3|-O|--opt=N   optimisation level for .cos input (default -O0)\n"
+              "  --types                  also print the CBC2 TYPES (TYP1) summary\n"
               "  --no-color               disable ANSI colour\n"
               "  -h, --help               show this help\n"
               "\n"
@@ -200,8 +260,18 @@ static void print_cmd_help(const char *name, FILE *out) {
         fputs("usage: cosmic version [--json]\n"
               "\n"
               "Print `cosmic <version> (<codename>)` and a capability line; --json prints a\n"
-              "JSON object with name/version/codename/backend/features.\n"
+              "JSON object with name/version/codename/backend/features/cpu.\n"
               "\n"
+              "Exit status: 0.\n", out);
+    } else if (strcmp(name, "cpu") == 0) {
+        fputs("usage: cosmic cpu [--json]\n"
+              "\n"
+              "Detect the host CPU instruction-set capabilities and print the CosmicCPU tier:\n"
+              "  v1  SSE2 (x86-64 baseline)     v1b SSE4 (SSE4.1/4.2 + POPCNT)\n"
+              "  v2  AVX2                       v2a AVX2 + FMA3\n"
+              "  v3  AVX-512: undefined in this build (only detected informationally)\n"
+              "\n"
+              "--json prints detected tier, capability names and the available tiers.\n"
               "Exit status: 0.\n", out);
     } else if (strcmp(name, "help") == 0) {
         fputs("usage: cosmic help [command]\n"
@@ -290,11 +360,13 @@ static int parse_opt_flag(const char *a, int *level) {
     if (strcmp(a, "-O0") == 0) { *level = 0; return 1; }
     if (strcmp(a, "-O1") == 0) { *level = 1; return 1; }
     if (strcmp(a, "-O2") == 0) { *level = 2; return 1; }
+    if (strcmp(a, "-O3") == 0) { *level = 3; return 1; }
     if (strncmp(a, "--opt=", 6) == 0) {
         const char *v = a + 6;
         if (strcmp(v, "0") == 0) { *level = 0; return 1; }
         if (strcmp(v, "1") == 0) { *level = 1; return 1; }
         if (strcmp(v, "2") == 0) { *level = 2; return 1; }
+        if (strcmp(v, "3") == 0) { *level = 3; return 1; }
         return -1;
     }
     if (strncmp(a, "-O", 2) == 0) return -1;
@@ -344,6 +416,8 @@ static char *cache_path_for(const char *source, size_t len, int opt_level) {
     uint64_t v = fnv1a64(COSMIC_VERSION, strlen(COSMIC_VERSION));
     /* v14: optimisation level is part of the key so -O0/-O1/-O2 never alias */
     v ^= (uint64_t)(opt_level & 0xFF) * 1099511628211ULL;
+    /* v18.1: CPU tier hint is part of the key so --cpu=v1/v2a never alias */
+    v ^= (uint64_t)(g_cpu_tier & 0xFF) * 0x9e3779b97f4a7c15ULL;
     char name[64];
     snprintf(name, sizeof(name), "%016llx%08x.cbc", (unsigned long long)h, (unsigned)(v & 0xFFFFFFFFu));
     char *path = path_join(dir, name);
@@ -376,6 +450,7 @@ static int run_bytecode_file(const char *path, int no_external, int no_input, lo
     char *data = read_file_text(path, &len);
     if (!data) { fprintf(stderr, "cosmic: cannot read %s\n", path); return 1; }
     boot_trace_mark("read");
+    apply_load_warning_options();
     char *err = NULL;
     Vm *vm = vm_load((const unsigned char *)data, len, &err);
     if (!vm) {
@@ -384,7 +459,7 @@ static int run_bytecode_file(const char *path, int no_external, int no_input, lo
         return 1;
     }
     boot_trace_mark("loaded");
-    if (g_strict) vm_set_strict(vm, 1);
+    if (apply_runtime_modes(vm) != 0) { vm_free(vm); free(data); return 1; }
     vm->allow_external_commands = !no_external;
     vm->no_input = no_input;
     vm->max_loop_iterations = max_loop;
@@ -408,13 +483,14 @@ static int run_bytecode_file(const char *path, int no_external, int no_input, lo
 
 static int run_bytecode_bytes(const unsigned char *data, size_t len) {
     char *err = NULL;
+    apply_load_warning_options();
     Vm *vm = vm_load(data, len, &err);
     if (!vm) {
         fprintf(stderr, "cosmic: %s\n", err ? err : "invalid bytecode");
         free(err);
         return 1;
     }
-    if (g_strict) vm_set_strict(vm, 1);
+    if (apply_runtime_modes(vm) != 0) { vm_free(vm); return 1; }
     boot_trace_mark("loaded");
     vm->prog_argc = g_prog_argc;
     vm->prog_argv = (const char *const *)g_prog_argv;
@@ -461,6 +537,17 @@ static int cmd_build(int argc, char **argv) {
             quiet = 1;
         } else if (strcmp(a, "--strict") == 0) {
             g_strict = 1;
+        } else if (strcmp(a, "--tolerant") == 0) {
+            g_tolerant = 1;
+        } else if (strncmp(a, "--cpu=", 6) == 0) {
+            int rc = parse_cpu_flag(a + 6, &g_cpu_tier);
+            if (rc == -2) { fprintf(stderr, "cosmic build: CPU tier 'v3' (AVX-512) is undefined in this build\n"); return 2; }
+            if (rc < 0) { fprintf(stderr, "cosmic build: unknown CPU tier '%s' (expected auto, v1, v1b, v2, v2a)\n", a + 6); return 2; }
+        } else if (strcmp(a, "--cpu") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "cosmic build: missing value for --cpu\n"); return 2; }
+            int rc = parse_cpu_flag(argv[++i], &g_cpu_tier);
+            if (rc == -2) { fprintf(stderr, "cosmic build: CPU tier 'v3' (AVX-512) is undefined in this build\n"); return 2; }
+            if (rc < 0) { fprintf(stderr, "cosmic build: unknown CPU tier '%s' (expected auto, v1, v1b, v2, v2a)\n", argv[i]); return 2; }
         } else if (a[0] == '-' && a[1] != 0) {
             return usage_error("build", a, "unknown option");
         } else if (!source) {
@@ -471,6 +558,11 @@ static int cmd_build(int argc, char **argv) {
         }
     }
     if (!source) { fprintf(stderr, "cosmic build: missing source file\nhint: run 'cosmic build --help'\n"); return 2; }
+    if (g_cpu_tier > 0 && g_cpu_tier > cosmic_cpu_host_tier()) {
+        fprintf(stderr, "cosmic build: CPU tier '%s' is not supported by this host (detected %s)\n",
+                cosmic_cpu_tier_name(g_cpu_tier), cosmic_cpu_tier_name(cosmic_cpu_host_tier()));
+        return 2;
+    }
     if (target) {
         if (strcmp(target, "host") == 0) cosmic_compile_set_host_target(1);
         else if (strcmp(target, "portable") == 0) cosmic_compile_set_host_target(0);
@@ -490,12 +582,29 @@ static int cmd_build(int argc, char **argv) {
             fprintf(stderr, "cosmic build: cannot read %s\n", source);
             return 1;
         }
+        CbcImage img;
+        char *cerr = NULL;
+        if (!cbc_open((const unsigned char *)data, got, &img, &cerr)) {
+            fprintf(stderr, "cosmic build: %s\n", cerr ? cerr : "invalid bytecode");
+            free(cerr);
+            free(data);
+            return 1;
+        }
+        if (img.legacy && !native_x64) {
+            fprintf(stderr, "cosmic build: CBC1 bytecode is ESU legacy and cannot be emitted; use 'cosmic convert' to migrate to CBC2\n");
+            free(data);
+            return 1;
+        }
+        if (img.legacy)
+            fprintf(stderr, "warning: CBC1 bytecode is in ESU legacy mode; rebuild as CBC2\n");
         bytes = (unsigned char *)data;
         len = got;
     } else {
         FrontDiag diag = { 0, NULL, NULL };
         cosmic_compile_set_opt_level(opt);
         cosmic_compile_set_strict(g_strict);
+        cosmic_compile_set_tolerant(g_tolerant);
+        cosmic_compile_set_cpu_tier(g_cpu_tier);
         if (cosmic_compile_path(source, &bytes, &len, &diag) != 0) {
             print_text_diag(stderr, source, diag.line ? diag.line : 1, diag.message ? diag.message : "compile error");
             front_diag_free(&diag);
@@ -548,6 +657,64 @@ static int cmd_build(int argc, char **argv) {
     return 0;
 }
 
+/* ---------- convert (CBC1 -> CBC2 migration) ---------- */
+static int cmd_convert(int argc, char **argv) {
+    const char *input = NULL;
+    const char *output = NULL;
+    int quiet = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { print_cmd_help("convert", stdout); return 0; }
+        if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) { quiet = 1; continue; }
+        if (strcmp(a, "-o") == 0 || strcmp(a, "--output") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "cosmic convert: missing value for %s\n", a); return 2; }
+            output = argv[++i];
+            continue;
+        }
+        if (strncmp(a, "--output=", 9) == 0) { output = a + 9; continue; }
+        if (a[0] == '-' && a[1] != 0) return usage_error("convert", a, "unknown option");
+        if (!input) input = a;
+        else return usage_error("convert", a, "unexpected argument");
+    }
+    if (!input) { fprintf(stderr, "cosmic convert: missing input .cbc file\nhint: run 'cosmic convert --help'\n"); return 2; }
+    if (!output) { fprintf(stderr, "cosmic convert: missing -o <output.cbc>\nhint: run 'cosmic convert --help'\n"); return 2; }
+    size_t len = 0;
+    char *data = read_file_text(input, &len);
+    if (!data) { fprintf(stderr, "cosmic convert: cannot read %s\n", input); return 1; }
+    CbcImage img;
+    char *cerr = NULL;
+    if (!cbc_open((const unsigned char *)data, len, &img, &cerr)) {
+        fprintf(stderr, "cosmic convert: %s\n", cerr ? cerr : "invalid bytecode");
+        free(cerr); free(data);
+        return 1;
+    }
+    unsigned char *out = NULL;
+    size_t outlen = 0;
+    if (img.legacy) {
+        char *e = NULL;
+        if (cbc_convert_cbc1_to_cbc2((const unsigned char *)data, len, &out, &outlen, &e) != 0) {
+            fprintf(stderr, "cosmic convert: %s\n", e ? e : "conversion failed");
+            free(e); free(data);
+            return 1;
+        }
+    } else {
+        out = (unsigned char *)data;
+        outlen = len;
+    }
+    if (write_file_text(output, (const char *)out, outlen) != 0) {
+        fprintf(stderr, "cosmic convert: cannot write %s\n", output);
+        if (out != (unsigned char *)data) free(out);
+        free(data);
+        return 1;
+    }
+    if (!quiet)
+        fprintf(stderr, "Converted %s -> %s (%zu bytes, %s)\n", input, output, outlen,
+                img.legacy ? "CBC1 -> CBC2" : "CBC2 -> CBC2");
+    if (out != (unsigned char *)data) free(out);
+    free(data);
+    return 0;
+}
+
 /* ---------- check ---------- */
 static int cmd_check(int argc, char **argv) {
     const char *source = NULL;
@@ -558,6 +725,7 @@ static int cmd_check(int argc, char **argv) {
         if (strcmp(a, "--json") == 0) { json = 1; continue; }
         if (strcmp(a, "--no-color") == 0) { g_no_color = 1; continue; }
         if (strcmp(a, "--strict") == 0) { g_strict = 1; continue; }
+        if (strcmp(a, "--tolerant") == 0) { g_tolerant = 1; continue; }
         if (a[0] == '-' && a[1] != 0) return usage_error("check", a, "unknown option");
         if (!source) source = a;
     }
@@ -566,6 +734,7 @@ static int cmd_check(int argc, char **argv) {
     unsigned char *bytes = NULL;
     size_t len = 0;
     cosmic_compile_set_strict(g_strict);
+    cosmic_compile_set_tolerant(g_tolerant);
     int rc = cosmic_compile_path(source, &bytes, &len, &diag);
     if (rc != 0) {
         if (json) print_error_result(stdout, diag.line, diag.message);
@@ -583,10 +752,12 @@ static int cmd_check(int argc, char **argv) {
 static int cmd_dump(int argc, char **argv) {
     const char *file = NULL;
     int opt = 0; /* dump shows the raw compiler output by default */
+    int show_types = 0;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { print_cmd_help("dump", stdout); return 0; }
         if (strcmp(a, "--no-color") == 0) { g_no_color = 1; continue; }
+        if (strcmp(a, "--types") == 0) { show_types = 1; continue; }
         int pf = parse_opt_flag(a, &opt);
         if (pf == 1) continue;
         if (pf < 0) return usage_error("dump", a, "unknown optimisation level");
@@ -616,11 +787,13 @@ static int cmd_dump(int argc, char **argv) {
         bytes = compiled;
         code_len = compiled_len;
         rc = bc_disasm(bytes, code_len, stdout);
+        if (rc == 0 && show_types) rc = bc_types_summary(bytes, code_len, stdout);
         free(compiled);
         free(data);
         return rc == 0 ? 0 : 1;
     }
     rc = bc_disasm(bytes, code_len, stdout);
+    if (rc == 0 && show_types) rc = bc_types_summary(bytes, code_len, stdout);
     free(data);
     return rc == 0 ? 0 : 1;
 }
@@ -651,6 +824,21 @@ static int cmd_run(int argc, char **argv) {
             if (strcmp(a, "--jit-stats") == 0) { g_jit_stats = 1; continue; }
             if (strcmp(a, "--no-cache") == 0) { g_no_cache = 1; continue; }
             if (strcmp(a, "--strict") == 0) { g_strict = 1; continue; }
+            if (strcmp(a, "--tolerant") == 0) { g_tolerant = 1; continue; }
+            if (strcmp(a, "--no-warnings") == 0) { g_no_warnings = 1; continue; }
+            if (strncmp(a, "--cpu=", 6) == 0) {
+                int rc = parse_cpu_flag(a + 6, &g_cpu_tier);
+                if (rc == -2) { fprintf(stderr, "cosmic run: CPU tier 'v3' (AVX-512) is undefined in this build\n"); return 2; }
+                if (rc < 0) { fprintf(stderr, "cosmic run: unknown CPU tier '%s' (expected auto, v1, v1b, v2, v2a)\n", a + 6); return 2; }
+                continue;
+            }
+            if (strcmp(a, "--cpu") == 0) {
+                if (i + 1 >= argc) { fprintf(stderr, "cosmic run: missing value for --cpu\n"); return 2; }
+                int rc = parse_cpu_flag(argv[++i], &g_cpu_tier);
+                if (rc == -2) { fprintf(stderr, "cosmic run: CPU tier 'v3' (AVX-512) is undefined in this build\n"); return 2; }
+                if (rc < 0) { fprintf(stderr, "cosmic run: unknown CPU tier '%s' (expected auto, v1, v1b, v2, v2a)\n", argv[i]); return 2; }
+                continue;
+            }
             if (strcmp(a, "--boot-trace") == 0) { boot_trace_force_enable(); continue; }
             if (strcmp(a, "--jit-threshold") == 0) {
                 if (i + 1 >= argc) { fprintf(stderr, "cosmic run: missing value for --jit-threshold\nhint: run 'cosmic run --help'\n"); return 2; }
@@ -669,6 +857,11 @@ static int cmd_run(int argc, char **argv) {
         g_prog_argv[g_prog_argc++] = argv[i];
     }
     if (!file) { fprintf(stderr, "cosmic run: missing source file\nhint: run 'cosmic run --help'\n"); return 2; }
+    if (g_cpu_tier > 0 && g_cpu_tier > cosmic_cpu_host_tier()) {
+        fprintf(stderr, "cosmic run: CPU tier '%s' is not supported by this host (detected %s)\n",
+                cosmic_cpu_tier_name(g_cpu_tier), cosmic_cpu_tier_name(cosmic_cpu_host_tier()));
+        return 2;
+    }
     size_t n = strlen(file);
     if (n > 4 && str_ieq(file + n - 4, ".cbc")) {
         if (opt_given) { fprintf(stderr, "cosmic run: -O only applies to .cos sources\n"); return 2; }
@@ -685,7 +878,7 @@ static int cmd_run(int argc, char **argv) {
     char *src = NULL;
     size_t src_len = 0;
     int src_selfcontained = 0;
-    if (!g_no_cache && !g_strict) {
+    if (!g_no_cache && !g_strict && !g_tolerant) {
         src = read_file_text(file, &src_len);
         if (src) {
             boot_trace_mark("src");
@@ -697,7 +890,9 @@ static int cmd_run(int argc, char **argv) {
                     if (cache_path) {
                         size_t clen = 0;
                         char *cdata = read_file_text(cache_path, &clen);
-                        if (cdata && clen >= CBC_HEADER_SIZE && memcmp(cdata, CBC_MAGIC, 4) == 0) {
+                        CbcImage cimg;
+                        char *cerr = NULL;
+                        if (cdata && cbc_open((const unsigned char *)cdata, clen, &cimg, &cerr) && !cimg.legacy) {
                             bytes = (unsigned char *)cdata;
                             len = clen;
                             used_cache = 1;
@@ -705,6 +900,7 @@ static int cmd_run(int argc, char **argv) {
                         } else {
                             free(cdata);
                         }
+                        free(cerr);
                     }
                 }
             }
@@ -714,6 +910,8 @@ static int cmd_run(int argc, char **argv) {
         FrontDiag diag = { 0, NULL, NULL };
         cosmic_compile_set_opt_level(opt);
         cosmic_compile_set_strict(g_strict);
+        cosmic_compile_set_tolerant(g_tolerant);
+        cosmic_compile_set_cpu_tier(g_cpu_tier);
         int compiled_ok = src && src_selfcontained
             ? cosmic_compile_source(src, file, &bytes, &len, &diag)
             : cosmic_compile_path(file, &bytes, &len, &diag);
@@ -746,14 +944,49 @@ static int cmd_version(int argc, char **argv) {
         return usage_error("version", a, "unknown option");
     }
     if (json) {
+        const CosmicCpuInfo *info = cosmic_cpu_detect();
+        char caps[128];
+        cosmic_cpu_caps_text(info->caps, caps, sizeof(caps));
         printf("{\"name\":\"cosmic\",\"version\":\"%s\",\"codename\":\"%s\","
-               "\"backend\":\"cbc1-vm+loop-jit+x64-aot\","
-               "\"features\":[\"cbc1-vm\",\"loop-jit\",\"x64-aot\",\"optimizer-v2\"]}\n",
-               COSMIC_VERSION, COSMIC_CODENAME);
+               "\"backend\":\"cbc2-vm+loop-jit+x64-aot\","
+               "\"features\":[\"cbc2-vm\",\"cbc1-vm\",\"loop-jit\",\"x64-aot\",\"optimizer-v2\",\"cpu-tiers\",\"pyint\",\"tolerant\"],"
+               "\"cpu\":{\"tier\":\"%s\",\"level\":%d,\"caps\":\"%s\",\"avx512\":%s,"
+               "\"tiers\":[\"v1\",\"v1b\",\"v2\",\"v2a\"],\"v3\":\"undefined\"}}\n",
+               COSMIC_VERSION, COSMIC_CODENAME,
+               cosmic_cpu_tier_name(info->tier), info->tier, caps,
+               info->has_avx512 ? "true" : "false");
         return 0;
     }
     printf("cosmic %s (%s)\n", COSMIC_VERSION, COSMIC_CODENAME);
-    printf("CBC1 bytecode VM + hybrid loop JIT; x64 AOT backend with built-in PE writer (win-x64)\n");
+    printf("CBC2 bytecode VM + hybrid loop JIT; x64 AOT backend with built-in PE writer (win-x64)\n");
+    printf("CosmicCPU tier: %s (host)\n", cosmic_cpu_tier_name(cosmic_cpu_detect()->tier));
+    return 0;
+}
+
+/* ---------- cpu ---------- */
+static int cmd_cpu(int argc, char **argv) {
+    int json = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { print_cmd_help("cpu", stdout); return 0; }
+        if (strcmp(a, "--json") == 0) { json = 1; continue; }
+        if (strcmp(a, "--no-color") == 0) { g_no_color = 1; continue; }
+        return usage_error("cpu", a, "unknown option");
+    }
+    const CosmicCpuInfo *info = cosmic_cpu_detect();
+    char caps[128];
+    cosmic_cpu_caps_text(info->caps, caps, sizeof(caps));
+    if (json) {
+        printf("{\"detected\":\"%s\",\"level\":%d,\"caps\":\"%s\",\"avx512\":%s,"
+               "\"tiers\":[\"v1\",\"v1b\",\"v2\",\"v2a\"],\"v3\":\"undefined\"}\n",
+               cosmic_cpu_tier_name(info->tier), info->tier, caps,
+               info->has_avx512 ? "true" : "false");
+        return 0;
+    }
+    printf("CosmicCPU detected: %s\n", cosmic_cpu_tier_name(info->tier));
+    printf("capabilities: %s\n", caps);
+    printf("tiers: v1 (SSE2), v1b (SSE4), v2 (AVX2), v2a (AVX2+FMA3); v3 (AVX-512) undefined\n");
+    printf("legend: v1=SSE2, v1b=SSE4, v2=AVX2, v2a=AVX2+FMA3, v3=unknown territory\n");
     return 0;
 }
 
@@ -793,6 +1026,7 @@ int main(int argc, char **argv) {
     char **rest = argv + 2;
     if (strcmp(cmd, "run") == 0) return cmd_run(rest_argc, rest);
     if (strcmp(cmd, "build") == 0) return cmd_build(rest_argc, rest);
+    if (strcmp(cmd, "convert") == 0) return cmd_convert(rest_argc, rest);
     if (strcmp(cmd, "check") == 0) return cmd_check(rest_argc, rest);
     if (strcmp(cmd, "dump") == 0) return cmd_dump(rest_argc, rest);
     if (strcmp(cmd, "vm") == 0) {
@@ -804,6 +1038,7 @@ int main(int argc, char **argv) {
         return cmd_run(rest_argc, rest);
     }
     if (strcmp(cmd, "version") == 0) return cmd_version(rest_argc, rest);
+    if (strcmp(cmd, "cpu") == 0) return cmd_cpu(rest_argc, rest);
     if (strcmp(cmd, "pkg") == 0) return cosp_main(rest_argc, rest, "cosmic");
     if (strcmp(cmd, "init") == 0 || strcmp(cmd, "new") == 0 || strcmp(cmd, "add") == 0 ||
         strcmp(cmd, "remove") == 0 || strcmp(cmd, "install") == 0 || strcmp(cmd, "index") == 0 ||

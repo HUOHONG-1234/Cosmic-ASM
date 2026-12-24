@@ -33,6 +33,7 @@ set(wanted
   vm_do_set_last_none
   vm_do_match_status
   vm_do_call_begin
+  vm_do_call_direct
   vm_do_ret
 )
 

@@ -23,6 +23,13 @@ typedef struct BigInt BigInt;
 typedef struct ArrayVal ArrayVal;
 typedef struct RecordVal RecordVal;
 typedef struct BytesVal BytesVal;
+/* v22: CBC2 TYPES runtime metadata (see isa/typeinfo.h for the full structs) */
+struct TypeInfo;
+struct TypeFuncInfo;
+struct TypeSite;
+struct TypeGlobalInfo;
+struct VmFeedback;
+struct VmFeedbackRegion;
 
 struct ArrayVal {
     double *data;
@@ -79,6 +86,14 @@ char *bi_to_hex(const BigInt *b);
 BigInt *bi_from_hex(const char *hex, int *ok);
 double bi_to_double(const BigInt *a);
 int bi_is_zero(const BigInt *a);
+/* v21: arbitrary-precision bitwise/shift (two's-complement infinite sign) */
+BigInt *bi_bitand(const BigInt *a, const BigInt *b);
+BigInt *bi_bitor(const BigInt *a, const BigInt *b);
+BigInt *bi_bitxor(const BigInt *a, const BigInt *b);
+BigInt *bi_bitnot(const BigInt *a);
+BigInt *bi_shl(const BigInt *a, uint64_t shift); /* NULL when result exceeds the digit cap */
+BigInt *bi_shr(const BigInt *a, uint64_t shift);
+int bi_fits_i64(const BigInt *a, int64_t *out);
 
 /* ---------- value helpers ---------- */
 Value v_none(void);
@@ -135,6 +150,12 @@ typedef struct {
     int has;
 } LastResult;
 
+/* v21: PHP-style tolerant runtime warning record. */
+typedef struct VmWarning {
+    int line;
+    char *message;
+} VmWarning;
+
 typedef struct Trap {
     size_t catch_pc;
     size_t finally_pc;
@@ -181,6 +202,8 @@ typedef struct VmHostHooks {
     int  (*call)(void *userdata, const char *name, const Value *args, int argc, Value *result);
     /* `call` returns 0 when it handled the call (fills *result), nonzero to let the
      * VM report "unknown function". To fail from a host function, raise instead. */
+    /* v21: tolerant runtime warning callback (line + message, message not NUL-owned). */
+    void (*warning)(void *userdata, int line, const char *message);
 } VmHostHooks;
 
 typedef struct Vm {
@@ -246,6 +269,8 @@ typedef struct Vm {
     const char *const *prog_argv;
     /* error jump */
     jmp_buf *err_jmp;
+    /* v21: tolerant builtin argument-error abort target (NULL outside builtin calls) */
+    jmp_buf *bi_jmp;
     int error_flag;
     char error_message[1024];
     int error_line;
@@ -267,16 +292,78 @@ typedef struct Vm {
     int ndlls, dlls_cap;
     /* v12.1: embed host hooks (all NULL by default) */
     VmHostHooks host;
-    int strict; /* v14 strict mode flag from the CBC1 header (CBC_FLAG_STRICT) */
+    int strict; /* v14 strict mode flag from the CBC header (CBC_FLAG_STRICT) */
+    /* v21: PHP-style tolerance (#%tolerant = on/php, CBC_FLAG_TOLERANT) */
+    int tolerant;
+    int no_warnings;
+    VmWarning *warnings;
+    int nwarnings, warnings_cap, warnings_dropped;
+    /* v16: isolated task runtime (NULL until first task/sync builtin) */
+    void *task_rt;
+    /* v16: lazy GC policy and pin bookkeeping (native VM values are process-lifetime) */
+    int gc_lazy;
+    int ngc_pins;
+    int gc_pins_cap;
+    struct GcPin { char *name; int count; } *gc_pins;
+    int is_task_worker; /* v16: worker VMs must stay off the UI/audio thread */
+    /* v17: PC of the stack value that triggered the most recent JIT loop entry.
+     * The region prologue uses it to materialise the loop predicate's inputs
+     * (already popped by the interpreter before the back edge is taken). */
+    int jit_entry_pred_pc;
+    int jit_entry_pred_valid;
+    /* v18.1 CosmicCPU tiers: runtime CPU tier for AOT dispatch / JIT codegen
+     * (1..4 = v1..v2a; 0 = unknown -> treated as v1) and CBC_FLAG_FMA hint. */
+    int cpu_tier;
+    int fma_allowed;
+    int reassoc_allowed; /* v18: CBC_FLAG_REASSOC (#%reassoc = on) */
+    /* v18: per-VM string intern table (see vm_intern_text).  Keys are stable
+     * pointers until vm_free(); const_text_cache entries point into it. */
+    char **intern_slots;
+    uint32_t *intern_hash;
+    uint32_t *intern_len;
+    size_t intern_cap;
+    size_t intern_count;
+    /* v22: CBC2 TYPES metadata (lazily parsed from the TYP1 blob, or derived
+     * from bytecode when the file has no TYPES section). */
+    uint32_t types_off;
+    uint32_t types_size;
+    int has_types;
+    struct TypeInfo *typeinfo;
+    int typeinfo_state; /* 0 = unloaded, 1 = TYPES, 2 = derived, -1 = failed */
+    /* v22: runtime type feedback (NULL until a loop becomes hot). */
+    struct VmFeedback *feedback;
+    struct VmFeedbackRegion *feedback_active;
 } Vm;
 
 Vm *vm_load(const unsigned char *data, size_t len, char **err);
 void vm_free(Vm *vm);
 int vm_run(Vm *vm, int *exit_code, char **err);
+/* v22: cached runtime type metadata (NULL for legacy CBC1 or on failure). */
+struct TypeInfo *vm_get_typeinfo(Vm *vm);
+const struct TypeFuncInfo *vm_typeinfo_func(Vm *vm, uint32_t func_index);
+const struct TypeSite *vm_typeinfo_site(Vm *vm, uint32_t func_index, uint32_t pc);
+const struct TypeGlobalInfo *vm_typeinfo_global(Vm *vm, uint32_t name_const);
 void vm_set_strict(Vm *vm, int on);
 int vm_is_strict(const Vm *vm);
+/* v21: tolerant mode + warning channel */
+void vm_set_tolerant(Vm *vm, int on);
+int vm_is_tolerant(const Vm *vm);
+void vm_set_no_warnings(Vm *vm, int on);
+void vm_warn(Vm *vm, const char *fmt, ...);
+/* Returns 1 when tolerant (warning recorded); otherwise raises a hard error. */
+int vm_fail_or_warn(Vm *vm, const char *fmt, ...);
+/* v18.1: CPU tier limit applied when the JIT compiles a loop (0 = host tier). */
+void vm_set_cpu_tier(Vm *vm, int tier);
+int vm_get_cpu_tier(const Vm *vm);
 void vm_request_stop(Vm *vm);
 int vm_was_stopped(const Vm *vm);
+/* v16: lazy GC policy / pin / The_world bookkeeping */
+void vm_gc_pin(Vm *vm, const char *name);
+void vm_gc_unpin(Vm *vm, const char *name);
+void vm_gc_world(Vm *vm, int op);
+int vm_gc_pinned_total(const Vm *vm);
+/* v16: task runtime cleanup (defined in task.c; called from vm_free) */
+void vm_tasks_shutdown(Vm *vm);
 
 /* helpers exported to builtins */
 Value *vm_pop(Vm *vm);
@@ -319,13 +406,21 @@ void vm_do_set_last_status(Vm *vm, uint32_t status);
 void vm_do_set_last_none(Vm *vm);
 void vm_do_match_status(Vm *vm, uint32_t expected_idx);
 int vm_do_call_begin(Vm *vm, uint32_t name_idx, uint32_t argc);
+int vm_do_call_direct(Vm *vm, uint32_t fi, uint32_t argc);
 uint32_t vm_do_ret(Vm *vm, int has_value);
 
 /* builtins */
 typedef Value (*BuiltinFn)(Vm *vm, Value *args, int argc);typedef struct { const char *name; BuiltinFn fn; } Builtin;
 BuiltinFn find_builtin(const char *name);
+/* v21: invoke a builtin; in tolerant mode argument errors become warnings + V_NONE. */
+Value vm_builtin_call(Vm *vm, BuiltinFn fn, Value *args, int argc);
 int builtin_arity(Vm *vm, const char *name, int argc, int *ok);
 const char *vm_const_text(Vm *vm, uint32_t index);
+/* v18: interned text (open-addressing table owned by the VM; pointers are
+ * stable until vm_free).  Two equal contents return the same pointer. */
+const char *vm_intern_text(Vm *vm, const char *s);
+const char *vm_intern_text_len(Vm *vm, const char *s, size_t len);
+Value vm_text(Vm *vm, const char *s);
 /* Resolves OP_CALL names through the per-VM cache: 1 = user function (user_fi),
  * 2 = builtin (bf), 0 = neither (host hook or unknown-function error). */
 int vm_resolve_call(Vm *vm, uint32_t name_idx, int *user_fi, BuiltinFn *bf);

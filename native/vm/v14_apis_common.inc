@@ -23,17 +23,17 @@ static Value v14_bigint_value(BigInt *b) {
 }
 
 static int64_t v14_arg_i64(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
     Value v = args[i];
     if (v.tag == V_INT) return v.u.i;
     if (v.tag == V_BIGINT) {
         int64_t out = 0;
         if (v14_bigint_i64(v.u.big, &out)) return out;
-        vm_fail(vm, "%s integer out of range", who);
+        vm_fail_or_warn(vm, "%s integer out of range", who);
     }
     double d = arg_num(vm, args, argc, i, who);
-    if (!(d == d) || d != floor(d)) vm_fail(vm, "%s expects integer arguments", who);
-    if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) vm_fail(vm, "%s integer out of range", who);
+    if (!(d == d) || d != floor(d)) vm_fail_or_warn(vm, "%s expects integer arguments", who);
+    if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) vm_fail_or_warn(vm, "%s integer out of range", who);
     return (int64_t)d;
 }
 

@@ -45,7 +45,7 @@ def _run(cmd: list[str], timeout: int = 3600) -> subprocess.CompletedProcess:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="stage1 optimiser bootstrap / fixed point")
     parser.add_argument("--native-dir", default=str(_REPO_ROOT / "native" / "build"))
-    parser.add_argument("--level", type=int, default=2, choices=(1, 2))
+    parser.add_argument("--level", type=int, default=2, choices=(1, 2, 3))
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 

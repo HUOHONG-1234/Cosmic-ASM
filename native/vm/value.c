@@ -348,6 +348,221 @@ BigInt *bi_from_hex(const char *hex, int *ok) {
     return r;
 }
 
+/* ============================================================
+ * v21: BigInt bitwise / shift (base 1e9 <-> base 2^32 words)
+ * ============================================================ */
+static uint32_t *bi_to_words(const BigInt *a, size_t *outn) {
+    size_t cap = (size_t)a->len * 2 + 4;
+    uint32_t *w = (uint32_t *)xcalloc(cap, sizeof(uint32_t));
+    size_t n = 0;
+    if (a->sign != 0) {
+        BigInt *cur = bi_copy(a);
+        cur->sign = 1;
+        while (!(cur->len == 1 && cur->d[0] == 0)) {
+            uint64_t rem = 0;
+            for (int i = cur->len - 1; i >= 0; i--) {
+                uint64_t v = rem * (uint64_t)BI_BASE + (uint64_t)cur->d[i];
+                cur->d[i] = (uint32_t)(v >> 32);
+                rem = v & 0xFFFFFFFFu;
+            }
+            bi_trim(cur);
+            if (cur->len == 1 && cur->d[0] == 0) cur->sign = 0;
+            if (n >= cap) {
+                cap *= 2;
+                w = (uint32_t *)xrealloc(w, cap * sizeof(uint32_t));
+            }
+            w[n++] = (uint32_t)rem;
+        }
+    }
+    *outn = n;
+    return w;
+}
+
+static BigInt *bi_from_words(const uint32_t *w, size_t n, int sign) {
+    while (n > 0 && w[n - 1] == 0) n--;
+    if (n == 0) return bi_from_i64(0);
+    BigInt *r = bi_from_i64(0);
+    for (size_t i = n; i-- > 0; ) {
+        BigInt *nr = bi_alloc(r->len + 3);
+        uint64_t carry = w[i];
+        for (int k = 0; k < r->len; k++) {
+            uint64_t cur = (uint64_t)r->d[k] * 4294967296ULL + carry;
+            nr->d[k] = (uint32_t)(cur % BI_BASE);
+            carry = cur / BI_BASE;
+        }
+        int k = r->len;
+        while (carry > 0) {
+            nr->d[k++] = (uint32_t)(carry % BI_BASE);
+            carry /= BI_BASE;
+        }
+        nr->len = k;
+        nr->sign = (k == 1 && nr->d[0] == 0) ? 0 : 1;
+        bi_trim(nr);
+        r = nr;
+    }
+    if (r->sign != 0) r->sign = sign < 0 ? -1 : 1;
+    else r->sign = 0;
+    return r;
+}
+
+static void twos_from_mag(const uint32_t *mag, size_t n, uint32_t *w, size_t W, int neg) {
+    for (size_t i = 0; i < W; i++) w[i] = 0;
+    for (size_t i = 0; i < n && i < W; i++) w[i] = mag[i];
+    if (!neg) return;
+    for (size_t i = 0; i < W; i++) w[i] = ~w[i];
+    uint64_t carry = 1;
+    for (size_t i = 0; i < W; i++) {
+        uint64_t s = (uint64_t)w[i] + carry;
+        w[i] = (uint32_t)s;
+        carry = s >> 32;
+    }
+}
+
+static BigInt *bi_from_twos(uint32_t *w, size_t W) {
+    while (W > 0 && w[W - 1] == 0) W--;
+    if (W == 0) return bi_from_i64(0);
+    int neg = (w[W - 1] & 0x80000000u) != 0;
+    if (!neg) return bi_from_words(w, W, 1);
+    uint64_t carry = 1;
+    for (size_t i = 0; i < W; i++) {
+        uint64_t s = (uint64_t)(uint32_t)~w[i] + carry;
+        w[i] = (uint32_t)s;
+        carry = s >> 32;
+    }
+    return bi_from_words(w, W, -1);
+}
+
+static BigInt *bi_bitop(const BigInt *a, const BigInt *b, int op) {
+    size_t na = 0, nb = 0;
+    uint32_t *ma = bi_to_words(a, &na);
+    uint32_t *mb = bi_to_words(b, &nb);
+    size_t W = (na > nb ? na : nb) + 2;
+    uint32_t *ta = (uint32_t *)xcalloc(W, sizeof(uint32_t));
+    uint32_t *tb = (uint32_t *)xcalloc(W, sizeof(uint32_t));
+    twos_from_mag(ma, na, ta, W, a->sign < 0);
+    twos_from_mag(mb, nb, tb, W, b->sign < 0);
+    for (size_t i = 0; i < W; i++) {
+        if (op == 0) ta[i] &= tb[i];
+        else if (op == 1) ta[i] |= tb[i];
+        else ta[i] ^= tb[i];
+    }
+    BigInt *r = bi_from_twos(ta, W);
+    free(ma); free(mb); free(ta); free(tb);
+    return r;
+}
+
+BigInt *bi_bitand(const BigInt *a, const BigInt *b) { return bi_bitop(a, b, 0); }
+BigInt *bi_bitor(const BigInt *a, const BigInt *b) { return bi_bitop(a, b, 1); }
+BigInt *bi_bitxor(const BigInt *a, const BigInt *b) { return bi_bitop(a, b, 2); }
+BigInt *bi_bitnot(const BigInt *a) { return bi_sub(bi_from_i64(-1), a); }
+
+BigInt *bi_shl(const BigInt *a, uint64_t shift) {
+    if (a->sign == 0 || shift == 0) return bi_copy(a);
+    if (shift > 1000000ull) return NULL;
+    size_t na = 0;
+    uint32_t *ma = bi_to_words(a, &na);
+    size_t ws = (size_t)(shift >> 5);
+    unsigned b = (unsigned)(shift & 31);
+    if (na + ws > 120002) { free(ma); return NULL; }
+    size_t W = ws + na + 2;
+    uint32_t *o = (uint32_t *)xcalloc(W, sizeof(uint32_t));
+    if (b == 0) {
+        memcpy(o + ws, ma, na * sizeof(uint32_t));
+    } else {
+        for (size_t i = 0; i < na; i++) {
+            uint64_t v = ((uint64_t)ma[i]) << b;
+            o[ws + i] |= (uint32_t)v;
+            o[ws + i + 1] |= (uint32_t)(v >> 32);
+        }
+    }
+    BigInt *r = bi_from_words(o, W, a->sign);
+    free(ma); free(o);
+    return r;
+}
+
+BigInt *bi_shr(const BigInt *a, uint64_t shift) {
+    if (a->sign == 0 || shift == 0) return bi_copy(a);
+    size_t na = 0;
+    uint32_t *ma = bi_to_words(a, &na);
+    size_t ws = (size_t)(shift >> 5);
+    unsigned b = (unsigned)(shift & 31);
+    int neg = a->sign < 0;
+    if (ws >= na) {
+        free(ma);
+        return neg ? bi_from_i64(-1) : bi_from_i64(0);
+    }
+    size_t outn = na - ws;
+    uint32_t *o = (uint32_t *)xcalloc(outn, sizeof(uint32_t));
+    int rem = 0;
+    for (size_t i = 0; i < ws; i++) if (ma[i]) rem = 1;
+    if (b && (ma[ws] & ((1u << b) - 1u))) rem = 1;
+    for (size_t i = 0; i < outn; i++) {
+        uint32_t lo = ma[i + ws] >> b;
+        uint32_t hi = (b && i + ws + 1 < na) ? (ma[i + ws + 1] << (32 - b)) : 0;
+        o[i] = lo | hi;
+    }
+    BigInt *q = bi_from_words(o, outn, 1);
+    free(ma); free(o);
+    if (!neg) return q;
+    if (rem) q = bi_add(q, bi_from_i64(1));
+    return bi_sub(bi_from_i64(0), q);
+}
+
+int bi_fits_i64(const BigInt *a, int64_t *out) {
+    if (a->sign == 0) { if (out) *out = 0; return 1; }
+    if (a->len > 3) return 0;
+    __int128 v = 0;
+    for (int i = a->len - 1; i >= 0; i--) v = v * 1000000000 + a->d[i];
+    if (a->sign < 0) v = -v;
+    if (v < (__int128)INT64_MIN || v > (__int128)INT64_MAX) return 0;
+    if (out) *out = (int64_t)v;
+    return 1;
+}
+
+/* Exact comparison: |b| vs m * 2^e (both non-negative). */
+static int cmp_mag_pow2(const BigInt *b, uint64_t m, int e) {
+    BigInt *ab = bi_copy(b);
+    ab->sign = ab->sign ? 1 : 0;
+    BigInt *mb = bi_from_i64((int64_t)m);
+    mb->sign = mb->sign ? 1 : 0;
+    BigInt *lhs;
+    BigInt *rhs;
+    if (e >= 0) {
+        lhs = ab;
+        rhs = bi_shl(mb, (uint64_t)e);
+    } else {
+        lhs = bi_shl(ab, (uint64_t)(-e));
+        rhs = mb;
+    }
+    if (!lhs || !rhs) return bi_cmp(ab, mb);
+    return bi_cmp(lhs, rhs);
+}
+
+/* Compare a finite/infinite double with a BigInt.  *ok = 0 for NaN. */
+static int compare_bigint_double(const BigInt *b, double d, int *ok) {
+    if (ok) *ok = 1;
+    if (isnan(d)) { if (ok) *ok = 0; return 0; }
+    if (isinf(d)) return d > 0 ? -1 : 1;
+    int bneg = b->sign < 0;
+    int bzero = b->sign == 0;
+    int dneg = signbit(d) != 0 && d != 0.0;
+    int dzero = d == 0.0;
+    if (bzero && dzero) return 0;
+    if (bzero) return dneg ? 1 : -1;
+    if (dzero) return bneg ? -1 : 1;
+    if (bneg != dneg) return bneg ? -1 : 1;
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    int bexp = (int)((bits >> 52) & 0x7FF);
+    uint64_t frac = bits & ((1ULL << 52) - 1);
+    uint64_t m;
+    int e;
+    if (bexp == 0) { m = frac; e = -1074; }
+    else { m = (1ULL << 52) | frac; e = bexp - 1023 - 52; }
+    int c = cmp_mag_pow2(b, m, e);
+    return dneg ? -c : c;
+}
+
 double bi_to_double(const BigInt *a) {
     int sign = a->sign;
     BigInt *b = bi_copy(a);
@@ -487,10 +702,28 @@ int v_equal(const Value *a, const Value *b, int precision) {
                 return bi_cmp(x, y) == 0;
             }
         }
+        /* v21: exact int/bigint vs float equality (no double rounding loss) */
+        if (a->tag == V_FLOAT && (b->tag == V_INT || b->tag == V_BIGINT)) {
+            BigInt *tmp = b->tag == V_INT ? bi_from_i64(b->u.i) : NULL;
+            const BigInt *bi = b->tag == V_BIGINT ? b->u.big : tmp;
+            int ok = 1;
+            int c = compare_bigint_double(bi, a->u.f, &ok);
+            return ok && c == 0;
+        }
+        if (b->tag == V_FLOAT && (a->tag == V_INT || a->tag == V_BIGINT)) {
+            BigInt *tmp = a->tag == V_INT ? bi_from_i64(a->u.i) : NULL;
+            const BigInt *bi = a->tag == V_BIGINT ? a->u.big : tmp;
+            int ok = 1;
+            int c = compare_bigint_double(bi, b->u.f, &ok);
+            return ok && c == 0;
+        }
         double x = v_as_double(a, &ok1), y = v_as_double(b, &ok2);
         if (ok1 && ok2) return x == y;
     }
-    if (a->tag == V_TEXT && b->tag == V_TEXT) return strcmp(a->u.s, b->u.s) == 0;
+    if (a->tag == V_TEXT && b->tag == V_TEXT) {
+        if (a->u.s == b->u.s) return 1; /* v18: interned pointers are canonical */
+        return strcmp(a->u.s, b->u.s) == 0;
+    }
     if (a->tag == V_NONE && b->tag == V_NONE) return 1;
     char *sa = v_format(a, precision), *sb = v_format(b, precision);
     int eq = strcmp(sa, sb) == 0;
@@ -508,6 +741,23 @@ int v_compare(const Value *a, const Value *b, int *ok) {
             BigInt *y = b->tag == V_BIGINT ? b->u.big : bi_from_i64(b->u.i);
             return bi_cmp(x, y);
         }
+        /* v21: exact int/bigint vs float ordering */
+        if (a->tag == V_FLOAT && (b->tag == V_INT || b->tag == V_BIGINT)) {
+            BigInt *tmp = b->tag == V_INT ? bi_from_i64(b->u.i) : NULL;
+            const BigInt *bi = b->tag == V_BIGINT ? b->u.big : tmp;
+            int ok2 = 1;
+            int c = compare_bigint_double(bi, a->u.f, &ok2);
+            if (!ok2) { if (ok) *ok = 0; return 0; }
+            return -c;
+        }
+        if (b->tag == V_FLOAT && (a->tag == V_INT || a->tag == V_BIGINT)) {
+            BigInt *tmp = a->tag == V_INT ? bi_from_i64(a->u.i) : NULL;
+            const BigInt *bi = a->tag == V_BIGINT ? a->u.big : tmp;
+            int ok2 = 1;
+            int c = compare_bigint_double(bi, b->u.f, &ok2);
+            if (!ok2) { if (ok) *ok = 0; return 0; }
+            return c;
+        }
         int ok1 = 1, ok2 = 1;
         double x = v_as_double(a, &ok1), y = v_as_double(b, &ok2);
         if (ok1 && ok2) return x < y ? -1 : x > y ? 1 : 0;
@@ -515,6 +765,7 @@ int v_compare(const Value *a, const Value *b, int *ok) {
         return 0;
     }
     if (a->tag == V_TEXT && b->tag == V_TEXT) {
+        if (a->u.s == b->u.s) return 0; /* v18: interned pointers are canonical */
         int c = strcmp(a->u.s, b->u.s);
         return c < 0 ? -1 : c > 0 ? 1 : 0;
     }

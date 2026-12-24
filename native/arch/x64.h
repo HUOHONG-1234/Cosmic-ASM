@@ -17,7 +17,10 @@ enum {
 };
 
 /* xmm registers (0..15) */
-enum { X64_XMM0 = 0, X64_XMM1 = 1, X64_XMM2 = 2, X64_XMM3 = 3 };
+enum { X64_XMM0 = 0, X64_XMM1 = 1, X64_XMM2 = 2, X64_XMM3 = 3,
+       X64_XMM4 = 4, X64_XMM5 = 5, X64_XMM6 = 6, X64_XMM7 = 7,
+       X64_XMM8 = 8, X64_XMM9 = 9, X64_XMM10 = 10, X64_XMM11 = 11,
+       X64_XMM12 = 12, X64_XMM13 = 13, X64_XMM14 = 14, X64_XMM15 = 15 };
 
 /* condition codes (0F 8x / 0F 9x low nibble) */
 enum {
@@ -43,6 +46,8 @@ typedef struct {
     X64Fixup *fixups;
     size_t nfixups;
     size_t fixups_cap;
+    int cpu_tier; /* v18.1: COSMIC_CPU_* target for VEX/FMA emission (0 treated as v1) */
+    int allow_fma; /* #%fma = on: v2a may fuse mul+add */
 } X64Buf;
 
 void x64_init(X64Buf *buf);
@@ -100,9 +105,13 @@ void x64_add_ri(X64Buf *buf, int dst, int32_t value);
 void x64_sub_ri(X64Buf *buf, int dst, int32_t value);
 void x64_and_ri(X64Buf *buf, int dst, int32_t value);
 void x64_cmp_ri(X64Buf *buf, int reg, int32_t value);
+void x64_cmp_rm(X64Buf *buf, int reg, int base, int32_t disp); /* cmp reg, [base+disp] */
 void x64_cmp_rr(X64Buf *buf, int left, int right);
 void x64_test_rr(X64Buf *buf, int left, int right);
 void x64_test_rr32(X64Buf *buf, int left, int right); /* 32-bit test (for int-returning helpers) */
+void x64_test_ri(X64Buf *buf, int reg, int32_t value);
+void x64_cmovz_rr(X64Buf *buf, int dst, int src);
+void x64_cmovnz_rr(X64Buf *buf, int dst, int src);
 void x64_shl_ri(X64Buf *buf, int reg, unsigned char count);
 void x64_shr_ri(X64Buf *buf, int reg, unsigned char count);
 void x64_sar_ri(X64Buf *buf, int reg, unsigned char count);
@@ -128,6 +137,105 @@ void x64_cvttsd2si(X64Buf *buf, int gpr, int xmm);
 /* move between a general register and the low 64 bits of an xmm register */
 void x64_movq_xr(X64Buf *buf, int xmm, int gpr);
 void x64_movq_rx(X64Buf *buf, int gpr, int xmm);
+void x64_movq_xx(X64Buf *buf, int dst, int src); /* movq xmm, xmm (copies low 64 bits, zero-extends) */
+void x64_movdqu_store(X64Buf *buf, int base, int32_t disp, int xmm); /* movups [base+disp], xmm */
+void x64_movdqu_load(X64Buf *buf, int xmm, int base, int32_t disp);  /* movups xmm, [base+disp] */
+
+/* scalar single (v17 float32) */
+void x64_movss_xm(X64Buf *buf, int xmm, int base, int32_t disp);
+void x64_movss_mx(X64Buf *buf, int base, int32_t disp, int xmm);
+void x64_movss_xx(X64Buf *buf, int dst, int src);
+void x64_addss(X64Buf *buf, int dst, int src);
+void x64_subss(X64Buf *buf, int dst, int src);
+void x64_mulss(X64Buf *buf, int dst, int src);
+void x64_divss(X64Buf *buf, int dst, int src);
+void x64_sqrtss(X64Buf *buf, int dst, int src);
+void x64_ucomiss(X64Buf *buf, int left, int right);
+void x64_xorps(X64Buf *buf, int dst, int src);
+void x64_cvtsi2ss(X64Buf *buf, int xmm, int gpr);
+void x64_cvttss2si(X64Buf *buf, int gpr, int xmm);
+void x64_cvtss2sd(X64Buf *buf, int dst, int src);
+void x64_cvtsd2ss(X64Buf *buf, int dst, int src);
+void x64_cvtss2sd_m(X64Buf *buf, int xmm, int base, int32_t disp); /* float32 memory -> double in xmm */
+void x64_addss_xx(X64Buf *buf, int dst, int src); /* alias of addss */
+
+/* integer conditional moves / increment / decrement */
+void x64_cmq(X64Buf *buf, int cc, int dst, int src);
+void x64_inc_r(X64Buf *buf, int reg);
+void x64_dec_r(X64Buf *buf, int reg);
+void x64_or_ri(X64Buf *buf, int reg, int32_t value);
+void x64_xor_ri(X64Buf *buf, int reg, int32_t value);
+void x64_setcc_m8(X64Buf *buf, int cc, int base, int32_t disp);
+void x64_movzx_r32_m8(X64Buf *buf, int dst, int base, int32_t disp);
+void x64_addsd_m(X64Buf *buf, int xmm, int base, int32_t disp);
+void x64_mulsd_m(X64Buf *buf, int xmm, int base, int32_t disp);
+void x64_vmulsd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp);
+void x64_vaddsd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp);
+void x64_vsubsd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp);
+void x64_vaddsd_xmi(X64Buf *buf, int dst, int src1, int base, int index, int scale_log, int32_t disp);
+void x64_vsubsd_xmi(X64Buf *buf, int dst, int src1, int base, int index, int scale_log, int32_t disp);
+void x64_vcvtsd2ss_xmi(X64Buf *buf, int dst, int src1_merge, int base, int index, int scale_log, int32_t disp);
+void x64_vfmadd231sd_m(X64Buf *buf, int dst, int src2, int base, int32_t disp);
+void x64_vfmadd213sd_m(X64Buf *buf, int dst, int mul, int base, int32_t disp);
+void x64_vfmsub213sd_m(X64Buf *buf, int dst, int mul, int base, int32_t disp);
+void x64_vfmadd132sd_m(X64Buf *buf, int dst, int add, int base, int32_t disp);
+void x64_vfmsub132sd_m(X64Buf *buf, int dst, int add, int base, int32_t disp);
+void x64_movsd_std(X64Buf *buf, int xmm, int gpr);
+
+/* ---------- v18.1: VEX / AVX / AVX2 / FMA3 scalar instructions ----------
+ * Emitted when buf->cpu_tier >= COSMIC_CPU_V2 (AVX2). 128-bit VEX scalar forms
+ * (3-operand where the ISA has an NDS form) so they interoperate with the
+ * existing XMM register allocation and XMM6..15 save/restore.
+ * FMA helpers use the 213 form: dst = dst * mul + add  (or dst * mul - add) and
+ * are only emitted when buf->cpu_tier >= v2a and buf->allow_fma is set. */
+void x64_vaddsd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vsubsd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vmulsd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vdivsd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vsqrtsd(X64Buf *buf, int dst, int src1);
+void x64_vaddss(X64Buf *buf, int dst, int src1, int src2);
+void x64_vsubss(X64Buf *buf, int dst, int src1, int src2);
+void x64_vmulss(X64Buf *buf, int dst, int src1, int src2);
+void x64_vdivss(X64Buf *buf, int dst, int src1, int src2);
+void x64_vsqrtss(X64Buf *buf, int dst, int src1);
+void x64_vucomisd(X64Buf *buf, int left, int right);
+void x64_vucomiss(X64Buf *buf, int left, int right);
+void x64_vmovsd_xx(X64Buf *buf, int dst, int src);
+void x64_vmovss_xx(X64Buf *buf, int dst, int src);
+void x64_vmovsd_xm(X64Buf *buf, int dst, int base, int32_t disp);
+void x64_vmovsd_mx(X64Buf *buf, int base, int32_t disp, int src);
+void x64_vmovss_xm(X64Buf *buf, int dst, int base, int32_t disp);
+void x64_vmovss_mx(X64Buf *buf, int base, int32_t disp, int src);
+void x64_vmovq_xr(X64Buf *buf, int dst, int gpr);
+void x64_vmovq_rx(X64Buf *buf, int gpr, int src);
+void x64_vmovq_xx(X64Buf *buf, int dst, int src);
+void x64_vcvtsi2sd(X64Buf *buf, int dst, int src1_merge, int gpr);
+void x64_vcvtsi2ss(X64Buf *buf, int dst, int src1_merge, int gpr);
+void x64_vcvtsd2ss(X64Buf *buf, int dst, int src1_merge, int src2);
+void x64_vcvtss2sd(X64Buf *buf, int dst, int src1_merge, int src2);
+void x64_vxorpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vxorps(X64Buf *buf, int dst, int src1, int src2);
+/* FMA3 213 form: dst = dst * mul + add / dst = dst * mul - add */
+void x64_vfmaddsd(X64Buf *buf, int dst, int mul, int add);
+void x64_vfmsub_sd(X64Buf *buf, int dst, int mul, int add);
+void x64_vfmaddss(X64Buf *buf, int dst, int mul, int add);
+void x64_vfmsub_ss(X64Buf *buf, int dst, int mul, int add);
+/* FMA3 231 form: dst = src2 * src3 + dst */
+void x64_vfmadd231sd(X64Buf *buf, int dst, int src2, int src3);
+void x64_vfmadd231ss(X64Buf *buf, int dst, int src2, int src3);
+int x64_buf_tier(const X64Buf *buf); /* normalized tier (0 -> v1) */
+
+/* ---------- v18: SIB indexed memory ([base + index*scale + disp]) ----------
+ * scale_log is 0/1/2/3 for x1/x2/x4/x8; index must not be rsp/r12.  The SSE2
+ * forms work at every tier; the VEX forms require tier >= v2. */
+void x64_movsd_xmi(X64Buf *buf, int xmm, int base, int index, int scale_log, int32_t disp);
+void x64_movsd_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int xmm);
+void x64_movss_xmi(X64Buf *buf, int xmm, int base, int index, int scale_log, int32_t disp);
+void x64_movss_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int xmm);
+void x64_vmovsd_xmi(X64Buf *buf, int dst, int base, int index, int scale_log, int32_t disp);
+void x64_vmovsd_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int src);
+void x64_vmovss_xmi(X64Buf *buf, int dst, int base, int index, int scale_log, int32_t disp);
+void x64_vmovss_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int src);
 
 /* Win64 ABI helpers: stack alignment and outgoing-arg registers */
 #define X64_WIN64_SHADOW 32

@@ -73,10 +73,10 @@ static void expect_opt(const char *src, const char *want, int exit_code) {
 
 /* Returns 1 when the bytecode contains `needle` as a byte at an instruction boundary. */
 static int count_opcode(const unsigned char *bytes, size_t len, int op) {
-    static const unsigned char oplen[91] = {
+    static const unsigned char oplen[93] = {
         1,9,5,5,5,1,1,1,1,5,5,5,5,5,5,5,1,5,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
         1,1,1,1,1,1,1,1,1,1,9,5,5,5,1,1,1,2,1,9,5,5,5,5,5,5,13,6,9,5,9,10,
-        5,5,5,5,6,5,5,2,9,1,9,9,9,6,5,14,17,1,5,5,2,9,5,5,9,9,1
+        5,5,5,5,6,5,5,2,9,1,9,9,9,6,5,14,17,1,5,5,2,9,5,5,9,9,1,1,1
     };
     if (len < CBC_HEADER_SIZE) return 0;
     uint32_t code_off = cbc_get_u32(bytes + 52);
@@ -86,7 +86,7 @@ static int count_opcode(const unsigned char *bytes, size_t len, int op) {
     int n = 0;
     while (p < end) {
         int o = bytes[p];
-        if (o > 90) break;
+        if (o > 92) break;
         if (o == op) n++;
         p += oplen[o];
     }

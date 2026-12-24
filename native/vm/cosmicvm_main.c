@@ -8,7 +8,9 @@ static void print_usage(FILE *out) {
     fputs(
         "usage: cosmicvm <file.cbc> [options] [-- program-args...]\n"
         "\n"
-        "Run CBC1 bytecode (hybrid stack + frame-slot ISA) on the Cosmic v12 VM.\n"
+        "Run CBC2 bytecode (hybrid stack + frame-slot ISA; CBC1 ESU legacy readable).\n"
+        "  --tolerant               enable tolerant mode (warnings + fallback values)\n"
+        "  --no-warnings            suppress runtime warnings\n"
         "  --no-external-commands   reject bash statements\n"
         "  --no-input               reject ask statements\n"
         "  --max-loop-iterations N  safety limit for loops/blocks\n"
@@ -29,6 +31,7 @@ int main(int argc, char **argv) {
     boot_trace_mark("entry");
     const char *path = NULL;
     int no_external = 0, no_input = 0;
+    int tolerant = 0, no_warnings = 0;
     long max_loop = 0;
     int jit = 1, jit_stats = 0, jit_threshold = 200;
     /* v12.2: everything after the bytecode file (or after `--`) is a program argument */
@@ -41,6 +44,8 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(stdout); return 0; }
             else if (strcmp(argv[i], "--no-external-commands") == 0) no_external = 1;
             else if (strcmp(argv[i], "--no-input") == 0) no_input = 1;
+            else if (strcmp(argv[i], "--tolerant") == 0) tolerant = 1;
+            else if (strcmp(argv[i], "--no-warnings") == 0) no_warnings = 1;
             else if (strcmp(argv[i], "--jit") == 0) jit = 1;
             else if (strcmp(argv[i], "--no-jit") == 0) jit = 0;
             else if (strcmp(argv[i], "--jit-stats") == 0) jit_stats = 1;
@@ -72,6 +77,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     boot_trace_mark("loaded");
+    if (vm->strict && (vm->tolerant || tolerant)) {
+        fprintf(stderr, "cosmicvm: strict and tolerant are mutually exclusive\n");
+        vm_free(vm); free(data);
+        return 1;
+    }
+    if (tolerant) vm_set_tolerant(vm, 1);
+    if (no_warnings) vm_set_no_warnings(vm, 1);
     vm->allow_external_commands = !no_external;
     vm->no_input = no_input;
     vm->max_loop_iterations = max_loop;

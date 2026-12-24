@@ -44,15 +44,15 @@ static int v14_is_prime_u64(uint64_t n) {
 }
 
 static Value bi_round(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "round expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "round expects 1 argument");
     return v_float(round(arg_num(vm, args, argc, 0, "round")));
 }
 static Value bi_trunc(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "trunc expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "trunc expects 1 argument");
     return v_float(trunc(arg_num(vm, args, argc, 0, "trunc")));
 }
 static Value bi_sign(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sign expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sign expects 1 argument");
     double x = arg_num(vm, args, argc, 0, "sign");
     if (x > 0) return v_int(1);
     if (x < 0) return v_int(-1);
@@ -60,7 +60,7 @@ static Value bi_sign(Vm *vm, Value *args, int argc) {
 }
 #define V14_UNARY_MATH_C(fnname, cname) \
     static Value bi_##fnname(Vm *vm, Value *args, int argc) { \
-        if (argc != 1) vm_fail(vm, #fnname " expects 1 argument"); \
+        if (argc != 1) vm_fail_or_warn(vm, #fnname " expects 1 argument"); \
         return v_float(cname(arg_num(vm, args, argc, 0, #fnname))); \
     }
 V14_UNARY_MATH_C(cbrt, cbrt)
@@ -71,37 +71,37 @@ V14_UNARY_MATH_C(acosh, acosh)
 V14_UNARY_MATH_C(atanh, atanh)
 
 static Value bi_degrees(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "degrees expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "degrees expects 1 argument");
     return v_float(arg_num(vm, args, argc, 0, "degrees") * (180.0 / 3.14159265358979323846));
 }
 static Value bi_radians(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "radians expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "radians expects 1 argument");
     return v_float(arg_num(vm, args, argc, 0, "radians") * (3.14159265358979323846 / 180.0));
 }
 static Value bi_is_nan(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "is_nan expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "is_nan expects 1 argument");
     return v_int(isnan(arg_num(vm, args, argc, 0, "is_nan")) ? 1 : 0);
 }
 static Value bi_is_inf(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "is_inf expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "is_inf expects 1 argument");
     return v_int(isinf(arg_num(vm, args, argc, 0, "is_inf")) ? 1 : 0);
 }
 static Value bi_is_finite(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "is_finite expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "is_finite expects 1 argument");
     return v_int(isfinite(arg_num(vm, args, argc, 0, "is_finite")) ? 1 : 0);
 }
 static Value bi_lerp(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "lerp expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "lerp expects 3 arguments");
     double a = arg_num(vm, args, argc, 0, "lerp");
     double b = arg_num(vm, args, argc, 1, "lerp");
     double t = arg_num(vm, args, argc, 2, "lerp");
     return v_float(a + (b - a) * t);
 }
 static Value bi_random_int(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "random_int expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "random_int expects 2 arguments");
     int64_t lo = v14_arg_i64(vm, args, argc, 0, "random_int");
     int64_t hi = v14_arg_i64(vm, args, argc, 1, "random_int");
-    if (lo > hi) vm_fail(vm, "random_int requires lo <= hi");
+    if (lo > hi) vm_fail_or_warn(vm, "random_int requires lo <= hi");
     uint64_t span = (uint64_t)hi - (uint64_t)lo + 1ULL;
     if (span == 0) vm_fail(vm, "random_int range is too large");
     uint64_t r = 0;
@@ -110,16 +110,16 @@ static Value bi_random_int(Vm *vm, Value *args, int argc) {
 }
 static Value bi_random_float(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "random_float expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "random_float expects no arguments");
     uint64_t r = 0;
     v14_random_fill(vm, &r, sizeof r, "random_float");
     return v_float((double)(r >> 11) * (1.0 / 9007199254740992.0));
 }
 
 static Value bi_factorial(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "factorial expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "factorial expects 1 argument");
     int64_t n = v14_arg_i64(vm, args, argc, 0, "factorial");
-    if (n < 0) vm_fail(vm, "factorial expects a non-negative integer");
+    if (n < 0) vm_fail_or_warn(vm, "factorial expects a non-negative integer");
     if (n > 3000) vm_fail(vm, "factorial argument too large");
     if (n <= 20) {
         uint64_t r = 1;
@@ -131,14 +131,14 @@ static Value bi_factorial(Vm *vm, Value *args, int argc) {
     return v14_bigint_value(r);
 }
 static Value v14_comb_perm(Vm *vm, Value *args, int argc, const char *who, int is_perm) {
-    if (argc != 2) vm_fail(vm, "%s expects 2 arguments", who);
+    if (argc != 2) vm_fail_or_warn(vm, "%s expects 2 arguments", who);
     int64_t n = v14_arg_i64(vm, args, argc, 0, who);
     int64_t k = v14_arg_i64(vm, args, argc, 1, who);
-    if (n < 0 || k < 0) vm_fail(vm, "%s expects non-negative arguments", who);
+    if (n < 0 || k < 0) vm_fail_or_warn(vm, "%s expects non-negative arguments", who);
     if (is_perm) {
-        if (k > n) vm_fail(vm, "%s requires k <= n", who);
+        if (k > n) vm_fail_or_warn(vm, "%s requires k <= n", who);
     } else {
-        if (k > n) vm_fail(vm, "%s requires k <= n", who);
+        if (k > n) vm_fail_or_warn(vm, "%s requires k <= n", who);
         if (k > n - k) k = n - k;
     }
     if (n > 5000 || k > 5000) vm_fail(vm, "%s argument too large", who);
@@ -164,7 +164,7 @@ static BigInt *v14_bigint_from_u64(uint64_t u) {
     return bi_from_text(buf);
 }
 static Value bi_lcm(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "lcm expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "lcm expects 2 arguments");
     int64_t a = v14_arg_i64(vm, args, argc, 0, "lcm");
     int64_t b = v14_arg_i64(vm, args, argc, 1, "lcm");
     if (a == 0 || b == 0) return v_int(0);
@@ -184,13 +184,13 @@ static Value bi_lcm(Vm *vm, Value *args, int argc) {
 }
 
 static Value bi_is_prime(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "is_prime expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "is_prime expects 1 argument");
     int64_t n = v14_arg_i64(vm, args, argc, 0, "is_prime");
     if (n < 2) return v_int(0);
     return v_int(v14_is_prime_u64((uint64_t)n) ? 1 : 0);
 }
 static Value bi_next_prime(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "next_prime expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "next_prime expects 1 argument");
     int64_t n = v14_arg_i64(vm, args, argc, 0, "next_prime");
     if (n < 2) return v_int(2);
     if (n >= INT64_MAX - 2) vm_fail(vm, "next_prime overflow");
@@ -201,10 +201,10 @@ static Value bi_next_prime(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)x);
 }
 static Value bi_mod_inverse(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "mod_inverse expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "mod_inverse expects 2 arguments");
     int64_t a = v14_arg_i64(vm, args, argc, 0, "mod_inverse");
     int64_t m = v14_arg_i64(vm, args, argc, 1, "mod_inverse");
-    if (m <= 1) vm_fail(vm, "mod_inverse modulus must be > 1");
+    if (m <= 1) vm_fail_or_warn(vm, "mod_inverse modulus must be > 1");
     int64_t am = a % m;
     if (am < 0) am += m;
     int64_t r0 = m, r1 = am;
@@ -225,11 +225,11 @@ static Value bi_mod_inverse(Vm *vm, Value *args, int argc) {
 /* ---------- Bytes APIs ---------- */
 
 static Value bi_bytes_write_u64(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "bytes_write_u64 expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "bytes_write_u64 expects 3 arguments");
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_write_u64");
     int64_t off = v14_arg_i64(vm, args, argc, 1, "bytes_write_u64");
     int64_t val = v14_arg_i64(vm, args, argc, 2, "bytes_write_u64");
-    if (off < 0 || (uint64_t)off + 8 > b->len) vm_fail(vm, "bytes_write_u64 offset out of range");
+    if (off < 0 || (uint64_t)off + 8 > b->len) vm_fail_or_warn(vm, "bytes_write_u64 offset out of range");
     uint64_t u = (uint64_t)val;
     for (int i = 0; i < 8; i++) b->data[off + i] = (unsigned char)(u >> (8 * i));
     return args[0];
@@ -241,7 +241,7 @@ static Value v14_bytes_append_int(BytesVal *b, uint64_t u, int nbytes) {
     return v_none();
 }
 static Value bi_bytes_append_u32(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_append_u32 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_append_u32 expects 2 arguments");
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_append_u32");
     int64_t val = v14_arg_i64(vm, args, argc, 1, "bytes_append_u32");
     if (b->len + 4 > 256u * 1024u * 1024u) vm_fail(vm, "bytes buffer is too large");
@@ -249,7 +249,7 @@ static Value bi_bytes_append_u32(Vm *vm, Value *args, int argc) {
     return args[0];
 }
 static Value bi_bytes_append_u64(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_append_u64 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_append_u64 expects 2 arguments");
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_append_u64");
     int64_t val = v14_arg_i64(vm, args, argc, 1, "bytes_append_u64");
     if (b->len + 8 > 256u * 1024u * 1024u) vm_fail(vm, "bytes buffer is too large");
@@ -258,7 +258,7 @@ static Value bi_bytes_append_u64(Vm *vm, Value *args, int argc) {
 }
 
 static Value bi_bytes_find(Vm *vm, Value *args, int argc) {
-    if (argc != 2 && argc != 3) vm_fail(vm, "bytes_find expects 2 or 3 arguments");
+    if (argc != 2 && argc != 3) vm_fail_or_warn(vm, "bytes_find expects 2 or 3 arguments");
     BinArg h = bin_arg(vm, args, argc, 0, "bytes_find", 1);
     BinArg n = bin_arg(vm, args, argc, 1, "bytes_find", 1);
     int64_t start = argc == 3 ? v14_arg_i64(vm, args, argc, 2, "bytes_find") : 0;
@@ -275,7 +275,7 @@ static Value bi_bytes_find(Vm *vm, Value *args, int argc) {
     return v_int(res);
 }
 static Value bi_bytes_contains(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_contains expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_contains expects 2 arguments");
     BinArg h = bin_arg(vm, args, argc, 0, "bytes_contains", 1);
     BinArg n = bin_arg(vm, args, argc, 1, "bytes_contains", 1);
     int ok = (n.len == 0) ? 1 : (v14_mem_find(h.data, h.len, n.data, n.len) != NULL);
@@ -283,7 +283,7 @@ static Value bi_bytes_contains(Vm *vm, Value *args, int argc) {
     return v_int(ok);
 }
 static Value bi_bytes_starts_with(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_starts_with expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_starts_with expects 2 arguments");
     BinArg h = bin_arg(vm, args, argc, 0, "bytes_starts_with", 1);
     BinArg n = bin_arg(vm, args, argc, 1, "bytes_starts_with", 1);
     int ok = n.len <= h.len && (n.len == 0 || memcmp(h.data, n.data, n.len) == 0);
@@ -291,7 +291,7 @@ static Value bi_bytes_starts_with(Vm *vm, Value *args, int argc) {
     return v_int(ok);
 }
 static Value bi_bytes_ends_with(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_ends_with expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_ends_with expects 2 arguments");
     BinArg h = bin_arg(vm, args, argc, 0, "bytes_ends_with", 1);
     BinArg n = bin_arg(vm, args, argc, 1, "bytes_ends_with", 1);
     int ok = n.len <= h.len && (n.len == 0 || memcmp(h.data + h.len - n.len, n.data, n.len) == 0);
@@ -299,7 +299,7 @@ static Value bi_bytes_ends_with(Vm *vm, Value *args, int argc) {
     return v_int(ok);
 }
 static Value bi_bytes_reverse(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "bytes_reverse expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "bytes_reverse expects 1 argument");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_reverse", 1);
     unsigned char *out = (unsigned char *)xmalloc(b.len ? b.len : 1);
     for (size_t i = 0; i < b.len; i++) out[i] = b.data[b.len - 1 - i];
@@ -309,10 +309,10 @@ static Value bi_bytes_reverse(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_bytes_xor(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_xor expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_xor expects 2 arguments");
     BinArg a = bin_arg(vm, args, argc, 0, "bytes_xor", 1);
     BinArg b = bin_arg(vm, args, argc, 1, "bytes_xor", 1);
-    if (a.len != b.len) { bin_release(&a); bin_release(&b); vm_fail(vm, "bytes_xor requires equal lengths"); }
+    if (a.len != b.len) { bin_release(&a); bin_release(&b); vm_fail_or_warn(vm, "bytes_xor requires equal lengths"); }
     unsigned char *out = (unsigned char *)xmalloc(a.len ? a.len : 1);
     for (size_t i = 0; i < a.len; i++) out[i] = (unsigned char)(a.data[i] ^ b.data[i]);
     Value v = bytes_new(out, a.len);
@@ -321,10 +321,10 @@ static Value bi_bytes_xor(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_bytes_fill(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_fill expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_fill expects 2 arguments");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_fill", 1);
     int64_t val = v14_arg_i64(vm, args, argc, 1, "bytes_fill");
-    if (val < 0 || val > 255) { bin_release(&b); vm_fail(vm, "bytes_fill value must be in 0..255"); }
+    if (val < 0 || val > 255) { bin_release(&b); vm_fail_or_warn(vm, "bytes_fill value must be in 0..255"); }
     unsigned char *out = (unsigned char *)xmalloc(b.len ? b.len : 1);
     memset(out, (int)val, b.len);
     Value v = bytes_new(out, b.len);

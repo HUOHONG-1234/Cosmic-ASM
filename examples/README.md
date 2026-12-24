@@ -1,6 +1,6 @@
 # 示例索引
 
-32 个可运行程序，每一个都经过测试：用原生 `cosmic run`（默认 `-O2` + JIT）跑通，多数也验证过 AOT 编译版输出一致。
+33 个可运行程序，每一个都经过测试：用原生 `cosmic run`（默认 `-O2` + JIT）跑通，多数也验证过 AOT 编译版输出一致（`galgame_demo.cos` 为交互窗口演示，Linux 上为无画面逻辑）。
 
 ## 怎么跑
 
@@ -241,6 +241,14 @@ AES-128(key=000102...0f, plaintext=00112233...ff) = 69c4e0d86a7b0430d8cdb78070b4
 > 生产加密请走 [`dll_status.cos`](./dll_status.cos) 那种方式调用 OpenSSL / CNG。
 
 ---
+
+## v16 GalGame 与并发
+
+| 文件 | 内容 |
+|---|---|
+| [`galgame_demo.cos`](./galgame_demo.cos) | 按需导入 `../lib/galgame.cos` 的 GalGame 演示：D2D 标题画面、对话、选项、转场、存读档与截图；无二进制素材 |
+
+`galgame_demo.cos` 在 Windows 上运行会打开 960×540 窗口（点击/Enter 推进对话与选项）；Linux 上 D2D/音频为 stub，逻辑与存档仍可运行。模块导入即 `gc_lazy(1)`，资源由 GalGame 模块资源表持有到 `gal_shutdown()`。并发 API（`task_*`/`chan_*`/`mutex_*`/`atomic_*`）见 [README-syntax.md](../README-syntax.md) v16 章。
 
 ## 写自己的示例
 

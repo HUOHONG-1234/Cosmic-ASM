@@ -1,0 +1,12 @@
+function greet(n)
+{
+    return n * 2
+}
+try
+{
+    print(greet(5))
+}
+catch
+{
+    print({failed})
+}

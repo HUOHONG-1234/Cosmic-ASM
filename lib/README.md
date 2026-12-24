@@ -150,6 +150,26 @@ print (<{TERM_ESC} (and) {"38;5;33m"}>)        # 256 色前景
 需要按行列拼数值的序列（如 `ESC[<行>;<列>H`）在 v14 起（Python 解释器 / TUI 已移除）
 由调用方直接用 `text_concat` / `to_text` 拼装，cos 侧只暴露静态常量。
 
+### lib/galgame.cos（v16，按需导入）
+
+GalGame 框架不会预加载，也不会影响非 GalGame 程序；只有显式包含时才展开：
+
+```cos
+#%include = "lib/galgame.cos"     # 路径相对声明文件；examples 下写 "../lib/galgame.cos"
+```
+
+模块顶层第一条可执行语句调用 `gc_lazy(1)`，导入后暂停自动回收；D2D 图片/立绘/音频句柄由模块资源表持有，直到 `gal_shutdown()` 才释放。提供生命周期、背景/立绘、打字机对话框、选项、BGM/SE、淡入淡出、历史/自动、`saves/slotN.sav` 存读档和离屏截图。Windows 上使用 Direct2D/DirectWrite/WIC 与 MCI 音频，Linux 可编译并运行逻辑（画面/音频为 stub 错误）。详见 [README-syntax.md](../README-syntax.md) 的 v16 章。
+
+`gal_render()` 可把当前场景和最近一次 `gal_say` 的 speaker/正文立即绘制出来；窗口模式下 `gal_say` 本身负责逐帧绘制，这个函数主要用于 `gal_init_offscreen()` 的无窗口预览与截图。
+
+选项由 `gal_choose` 接收一段用 `\n` 分隔文本（语言数组只能存数值，不能装文本），返回 0 基下标；无窗口/离屏时返回 0：
+
+```cos
+let pick = gal_choose("选项一\n选项二\n选项三")
+```
+
+`gal_say` 的打字机按 Unicode 码点逐字显示，中文与英文混排正常。
+
 ## 验证方式
 
 每个 `lib/*.cos` 都用如下步骤跑过：

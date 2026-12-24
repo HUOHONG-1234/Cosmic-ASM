@@ -3,15 +3,62 @@
 
 #include <stdint.h>
 
-/* .cbc (Cosmic ByteCode) format v1: hybrid stack machine + frame slots.
- * Multi-byte header/integer fields are little-endian. */
+/* .cbc (Cosmic ByteCode) format: hybrid stack machine + frame slots.
+ * Multi-byte header/integer fields are little-endian.
+ *
+ * v21: CBC2 is the primary format.  The first 64 header bytes keep the CBC1
+ * field offsets; CBC2 extends the header to 96 bytes and appends a 16-byte
+ * section table.  CBC1 is an ESU legacy read-only format. */
 
-#define CBC_MAGIC "CBC1"
-#define CBC_VERSION 1u
-#define CBC_HEADER_SIZE 64u
+#define CBC1_MAGIC "CBC1"
+#define CBC1_VERSION 1u
+#define CBC1_HEADER_SIZE 64u
+/* legacy aliases (CBC1) kept for code that still refers to the old names */
+#define CBC_MAGIC CBC1_MAGIC
+#define CBC_VERSION CBC1_VERSION
+#define CBC_HEADER_SIZE CBC1_HEADER_SIZE
+
+#define CBC2_MAGIC "CBC2"
+#define CBC2_VERSION 2u
+#define CBC2_HEADER_SIZE 96u
+#define CBC2_ISA_VERSION 2u
+#define CBC2_SECTION_ENTRY_SIZE 16u
+#define CBC2_MAX_SECTIONS 16
+
+/* CBC2 section ids */
+#define CBC2_SECTION_CONST 1u
+#define CBC2_SECTION_FUNC  2u
+#define CBC2_SECTION_LINE  3u
+#define CBC2_SECTION_CODE  4u
+
+/* CBC2 section flags */
+#define CBC2_SECTION_FLAG_CRITICAL 0x0001u
+
+/* CBC2 required_features bits */
+#define CBC2_FEAT_PYINT    0x0001u
+#define CBC2_FEAT_TOLERANT 0x0002u
+/* v22: TYP1 static type/flag blob appended after CODE (header 80/84) */
+#define CBC2_FEAT_TYPES    0x0004u
 
 /* header flags (offset 6, u16) */
 #define CBC_FLAG_STRICT 0x0001u
+/* v18.1: #%fma = on allows v2a (AVX2+FMA3) mul+add fusion; default off keeps
+ * interpreter/JIT/AOT results bit-identical. */
+#define CBC_FLAG_FMA    0x0002u
+/* v18: #%reassoc = on allows JIT/AOT to reorder float reductions (multiple
+ * accumulators); default off keeps interpreter/JIT/AOT bit-identical. */
+#define CBC_FLAG_REASSOC 0x0004u
+/* v21: CBC2 #%tolerant = on (PHP-style warning + fallback); CBC1 rejects/ignores */
+#define CBC_FLAG_TOLERANT 0x0008u
+#define CBC_FLAG_KNOWN (CBC_FLAG_STRICT | CBC_FLAG_FMA | CBC_FLAG_REASSOC | CBC_FLAG_TOLERANT)
+#define CBC1_FLAG_KNOWN (CBC_FLAG_STRICT | CBC_FLAG_FMA | CBC_FLAG_REASSOC)
+
+/* header byte 15: cpu tier hint (0 = auto / CPU independent, 1..4 = v1..v2a) */
+#define CPU_HDR_AUTO 0
+#define CPU_HDR_V1   1
+#define CPU_HDR_V1B  2
+#define CPU_HDR_V2   3
+#define CPU_HDR_V2A  4
 
 /* capability bitmap (flags field) */
 #define CAP_DLL        0x0001u
@@ -32,6 +79,9 @@
 #define MATH_FLOAT64 3
 #define MATH_COMPLEX 4
 #define MATH_BIGINT  5
+#define MATH_FLOAT32 6
+#define MATH_PYINT   7 /* v21: Python-style arbitrary-precision int (with float interop) */
+#define MATH_MODE_MAX MATH_PYINT
 
 /* constant pool tags */
 #define CONST_I64    0
@@ -59,7 +109,7 @@ typedef struct {
     uint8_t target;          /* 12     TARGET_* */
     uint8_t math_mode;       /* 13     MATH_* */
     uint8_t precision;       /* 14     1..17 */
-    uint8_t reserved0;       /* 15 */
+    uint8_t cpu_tier;        /* 15     v18.1: CPU_HDR_* (was reserved0, 0 = auto) */
     uint32_t entry_pc;       /* 16..19 */
     uint32_t const_count;    /* 20..23 */
     uint32_t code_count;     /* 24..27  code size in bytes */
@@ -166,6 +216,8 @@ typedef enum {
     OP_MATCH_GLOBAL,  /* u32 name const, u32 expected const: push 1/0 */
     OP_TRY_ENTER,     /* u32 catch_pc (or 0xFFFFFFFF), u32 finally_pc (or 0xFFFFFFFF) */
     OP_TRY_LEAVE,     /* pop trap */
+    OP_LOAD_INDEX,    /* v18: array, index -> value (pushes float) */
+    OP_STORE_INDEX,   /* v18: array, index, value -> (in-place a[i] = v, no result) */
     OP_COUNT
 } Opcode;
 

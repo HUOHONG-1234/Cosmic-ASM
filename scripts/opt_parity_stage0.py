@@ -39,7 +39,7 @@ def default_corpus() -> list[Path]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--level", type=int, choices=(1, 2), default=2)
+    ap.add_argument("--level", type=int, choices=(1, 2, 3), default=2)
     ap.add_argument("--native-dir", default=str(ROOT / "native" / "build"))
     ap.add_argument("--files", nargs="*", help="explicit source files (default: bootstrap corpus + examples)")
     ap.add_argument("--timeout", type=int, default=300)

@@ -20,6 +20,8 @@ typedef struct {
     uint32_t (*add_f64_bits)(void *ud, uint64_t bits);
     /* Returns the text of a CONST_TEXT slot, or NULL when the index/kind is not text. */
     const char *(*const_text_at)(void *ud, uint32_t idx);
+    /* O3: returns 1 and *bits (raw IEEE-754) for a CONST_F64 slot. */
+    int (*const_f64_bits_at)(void *ud, uint32_t idx, uint64_t *bits);
     /* Returns 1 when a user function with this name exists (shadows a builtin). */
     int (*has_func)(void *ud, const char *name);
 
@@ -40,6 +42,7 @@ typedef struct {
     int nfreeze_next_lines;
 
     int initial_mode; /* program default math mode (header) for code before the first MATH_MODE */
+    int strict; /* program compiled in strict mode: O3 skips dead-store elimination */
     unsigned char **code; /* in/out: replaced with xmalloc'd optimised code when changed */
     size_t *code_len;
 

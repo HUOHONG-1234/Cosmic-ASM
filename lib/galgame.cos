@@ -1,0 +1,1123 @@
+#% Cosmic ASM v16 GalGame framework (opt-in module).
+#% Include with: #%include = "lib/galgame.cos" (path is relative to the script).
+#% Importing this module switches the VM to lazy GC so native D2D/audio/task
+#% resources are never reclaimed behind the game's back.  All resources loaded
+#% through gal_* are held in a module table until gal_shutdown().
+
+gc_lazy(1)
+
+var gal_state = bytes_alloc(32768)
+var gal_handles = array_fill(256, 0)
+
+#% ------------------------------------------------------------
+#% Internal state helpers (numeric scalars in gal_state, text in fixed slots)
+#% ------------------------------------------------------------
+function gal__now_ms() = floor(d2d_time() * 1000)
+
+function gal__u32_get(off) = bytes_to_u32(gal_state, off * 4)
+
+function gal__u32_set(off, val)
+{
+    bytes_write_u32(gal_state, off * 4, val)
+    return val
+}
+
+function gal__text_set(slot, s)
+{
+    let base = 4096 + slot * 512
+    let src = bytes_from_str(s)
+    let n = bytes_len(src)
+    if (n > 500)
+    {
+        set n = 500
+    }
+    bytes_write_u32(gal_state, base, n)
+    let i = 0
+    while (i < n)
+    {
+        bytes_set(gal_state, base + 4 + i, bytes_get(src, i))
+        set i = i + 1
+    }
+    return n
+}
+
+function gal__text_get(slot)
+{
+    let base = 4096 + slot * 512
+    let n = bytes_to_u32(gal_state, base)
+    if (n > 500)
+    {
+        set n = 500
+    }
+    let out = bytes_alloc(n)
+    let i = 0
+    while (i < n)
+    {
+        bytes_set(out, i, bytes_get(gal_state, base + 4 + i))
+        set i = i + 1
+    }
+    return str_from_bytes(out)
+}
+
+function gal__text_eq(slot, s)
+{
+    let base = 4096 + slot * 512
+    let src = bytes_from_str(s)
+    let n = bytes_len(src)
+    let stored = bytes_to_u32(gal_state, base)
+    let ok = 0
+    if (n == stored)
+    {
+        set ok = 1
+        let i = 0
+        while (i < n)
+        {
+            if (bytes_get(src, i) != bytes_get(gal_state, base + 4 + i))
+            {
+                set ok = 0
+            }
+            set i = i + 1
+        }
+    }
+    return ok
+}
+
+function gal__handle_keep(h)
+{
+    if (h > 0)
+    {
+        let n = gal__u32_get(22)
+        if (n < 256)
+        {
+            bytes_set(gal_handles, n, h)
+            gal__u32_set(22, n + 1)
+        }
+    }
+    return h
+}
+
+function gal__clamp(v, lo, hi)
+{
+    let r = v
+    if (r < lo)
+    {
+        set r = lo
+    }
+    if (r > hi)
+    {
+        set r = hi
+    }
+    return r
+}
+
+#% ------------------------------------------------------------
+#% Drawing helpers
+#% ------------------------------------------------------------
+function gal__overlay_color()
+{
+    let c = gal__u32_get(7)
+    let r = floor(c / 65536)
+    set r = r - floor(r / 256) * 256
+    let g = floor(c / 256)
+    set g = g - floor(g / 256) * 256
+    let b = c - floor(c / 256) * 256
+    let a = gal__u32_get(8)
+    return d2d_rgba(r, g, b, a)
+}
+
+function gal__draw_overlay()
+{
+    if (d2d_is_open())
+    {
+        let a = gal__u32_get(8)
+        if (a > 0)
+        {
+            let sw = gal__u32_get(9)
+            let sh = gal__u32_get(10)
+            d2d_fill_rect(0, 0, sw, sh, gal__overlay_color())
+        }
+    }
+    return 1
+}
+
+function gal__sprite_find(name)
+{
+    let found = -1
+    let i = 0
+    while (i < 16)
+    {
+        let base = 100 + i * 20
+        if (gal__u32_get(base) == 1)
+        {
+            if (gal__text_eq(i, name) == 1)
+            {
+                set found = i
+            }
+        }
+        set i = i + 1
+    }
+    return found
+}
+
+function gal__draw_sprites()
+{
+    if (d2d_is_open() == 0)
+    {
+        return 0
+    }
+    let now = gal__now_ms()
+    let i = 0
+    while (i < 16)
+    {
+        let base = 100 + i * 20
+        if (gal__u32_get(base) == 1)
+        {
+            if (gal__u32_get(base + 13) == 1)
+            {
+                let h = gal__u32_get(base + 1)
+                let x = gal__u32_get(base + 2)
+                let y = gal__u32_get(base + 3)
+                let mw = gal__u32_get(base + 4)
+                let mh = gal__u32_get(base + 5)
+                let alpha = gal__u32_get(base + 6)
+                let ms = gal__u32_get(base + 12)
+                if (ms > 0)
+                {
+                    let elapsed = now - gal__u32_get(base + 11)
+                    let fx = gal__u32_get(base + 7)
+                    let fy = gal__u32_get(base + 8)
+                    let tx = gal__u32_get(base + 9)
+                    let ty = gal__u32_get(base + 10)
+                    if (elapsed >= ms)
+                    {
+                        set x = tx
+                        set y = ty
+                        gal__u32_set(base + 2, x)
+                        gal__u32_set(base + 3, y)
+                        gal__u32_set(base + 12, 0)
+                    }
+                    else
+                    {
+                        if (elapsed < 0)
+                        {
+                            set elapsed = 0
+                        }
+                        set x = floor(fx + (tx - fx) * elapsed / ms)
+                        set y = floor(fy + (ty - fy) * elapsed / ms)
+                    }
+                }
+                d2d_draw_image(h, x, y, mw, mh, alpha)
+            }
+        }
+        set i = i + 1
+    }
+    return 1
+}
+
+function gal__draw_scene()
+{
+    if (d2d_is_open())
+    {
+        let bg = gal__u32_get(5)
+        if (bg > 0)
+        {
+            d2d_clear(0xFF000000)
+            d2d_draw_image(bg, 0, 0, gal__u32_get(9), gal__u32_get(10), 255)
+        }
+        else
+        {
+            d2d_clear(gal__u32_get(6))
+        }
+        gal__draw_sprites()
+    }
+    return 1
+}
+
+function gal__draw_textbox(speaker, body)
+{
+    if (d2d_is_open() == 0)
+    {
+        return 0
+    }
+    let tx = gal__u32_get(11)
+    let ty = gal__u32_get(12)
+    let tw = gal__u32_get(13)
+    let th = gal__u32_get(14)
+    let pad = gal__u32_get(20)
+    let fs = gal__u32_get(19)
+    d2d_fill_round_rect(tx, ty, tw, th, 14, gal__u32_get(15))
+    d2d_draw_rect(tx, ty, tw, th, gal__u32_get(16), 2)
+    if (strlen(speaker) > 0)
+    {
+        d2d_text(speaker, tx + pad, ty + 12, fs, gal__u32_get(18))
+    }
+    d2d_text_wrapped(body, tx + pad, ty + fs + 24, tw - pad * 2, fs + 12, fs, gal__u32_get(17))
+    return 1
+}
+
+function gal__frame()
+{
+    if (d2d_is_open())
+    {
+        gal__draw_scene()
+        if (gal__u32_get(8) > 0)
+        {
+            gal__draw_overlay()
+        }
+        d2d_present()
+        await(16)
+    }
+    else
+    {
+        await(16)
+    }
+    return 1
+}
+
+#% ------------------------------------------------------------
+#% Lifecycle
+#% ------------------------------------------------------------
+function gal__apply_defaults(w, h)
+{
+    gal__u32_set(0, 1)
+    gal__u32_set(1, 0)
+    gal__u32_set(2, 0)
+    gal__u32_set(3, 0)
+    gal__u32_set(4, 40)
+    gal__u32_set(5, 0)
+    gal__u32_set(6, 0xFF101820)
+    gal__u32_set(7, 0xFF000000)
+    gal__u32_set(8, 0)
+    gal__u32_set(9, w)
+    gal__u32_set(10, h)
+    let tx = floor(w / 10)
+    let tw = floor(w * 8 / 10)
+    let th = floor(h / 4)
+    let ty = h - th - floor(h / 16)
+    gal__u32_set(11, tx)
+    gal__u32_set(12, ty)
+    gal__u32_set(13, tw)
+    gal__u32_set(14, th)
+    gal__u32_set(15, 0xCC0C1220)
+    gal__u32_set(16, 0xFF98A8C0)
+    gal__u32_set(17, 0xFFFFFFFF)
+    gal__u32_set(18, 0xFFFFD166)
+    gal__u32_set(19, 24)
+    gal__u32_set(20, 18)
+    gal__u32_set(21, 0)
+    gal__u32_set(22, 0)
+    gal__u32_set(23, 0)
+    gal__u32_set(24, 0)
+    gal__u32_set(25, 0)
+    gal__u32_set(26, 0)
+    gal__u32_set(27, 0)
+    gal__u32_set(28, 100)
+    gal__u32_set(30, 100)
+    gal__u32_set(31, 0)
+    return 1
+}
+
+function gal_init(title, w, h)
+{
+    gc_lazy(1)
+    if (gal__u32_get(0) == 1)
+    {
+        return 1
+    }
+    gal__apply_defaults(w, h)
+    if (os_name() == "windows")
+    {
+        d2d_open(title, w, h)
+    }
+    return 1
+}
+
+function gal_init_offscreen(w, h)
+{
+    gc_lazy(1)
+    if (gal__u32_get(0) == 1)
+    {
+        return 1
+    }
+    gal__apply_defaults(w, h)
+    if (os_name() == "windows")
+    {
+        d2d_open_offscreen(w, h)
+    }
+    return 1
+}
+
+function gal_run_begin()
+{
+    gal__u32_set(1, 1)
+    return 1
+}
+
+function gal_update()
+{
+    if (d2d_is_open())
+    {
+        gal__draw_scene()
+        if (gal__u32_get(8) > 0)
+        {
+            gal__draw_overlay()
+        }
+        d2d_present()
+        await(16)
+    }
+    else
+    {
+        await(16)
+    }
+    return 1
+}
+
+function gal_should_quit()
+{
+    let q = 0
+    if (d2d_is_window())
+    {
+        if (d2d_should_close())
+        {
+            set q = 1
+        }
+    }
+    return q
+}
+
+function gal_shutdown()
+{
+    audio_stop_all()
+    let n = gal__u32_get(22)
+    let i = 0
+    while (i < n)
+    {
+        let h = bytes_get(gal_handles, i)
+        if (h > 0)
+        {
+            d2d_image_free(h)
+        }
+        bytes_set(gal_handles, i, 0)
+        set i = i + 1
+    }
+    gal__u32_set(22, 0)
+    if (d2d_is_open())
+    {
+        d2d_close()
+    }
+    gal__u32_set(0, 0)
+    gal__u32_set(1, 0)
+    return 1
+}
+
+#% ------------------------------------------------------------
+#% Background / sprites
+#% ------------------------------------------------------------
+function gal_bg(path)
+{
+    if (path == "")
+    {
+        gal__u32_set(5, 0)
+        gal__u32_set(6, 0xFF101820)
+        return 0
+    }
+    let h = d2d_image_load(path)
+    if (h > 0)
+    {
+        gal__handle_keep(h)
+        gal__u32_set(5, h)
+    }
+    return h > 0
+}
+
+function gal_bg_color(color)
+{
+    gal__u32_set(5, 0)
+    gal__u32_set(6, color)
+    return 1
+}
+
+function gal_bg_transition(path, ms)
+{
+    if (ms <= 0)
+    {
+        return gal_bg(path)
+    }
+    let half = floor(ms / 2)
+    gal_fade_out(half)
+    let ok = gal_bg(path)
+    gal_fade_in(ms - half)
+    return ok
+}
+
+function gal_sprite_add(name, path, x, y, w, h)
+{
+    let slot = gal__sprite_find(name)
+    if (slot < 0)
+    {
+        let i = 0
+        while (i < 16)
+        {
+            if (slot < 0)
+            {
+                let base = 100 + i * 20
+                if (gal__u32_get(base) == 0)
+                {
+                    set slot = i
+                }
+            }
+            set i = i + 1
+        }
+    }
+    if (slot < 0)
+    {
+        return 0
+    }
+    let handle = d2d_image_load(path)
+    if (handle <= 0)
+    {
+        return 0
+    }
+    gal__handle_keep(handle)
+    let iw = d2d_image_width(handle)
+    let ih = d2d_image_height(handle)
+    if (w <= 0)
+    {
+        set w = iw
+    }
+    if (h <= 0)
+    {
+        set h = ih
+    }
+    gal__text_set(slot, name)
+    let base = 100 + slot * 20
+    gal__u32_set(base, 1)
+    gal__u32_set(base + 1, handle)
+    gal__u32_set(base + 2, floor(x))
+    gal__u32_set(base + 3, floor(y))
+    gal__u32_set(base + 4, floor(w))
+    gal__u32_set(base + 5, floor(h))
+    gal__u32_set(base + 6, 255)
+    gal__u32_set(base + 7, floor(x))
+    gal__u32_set(base + 8, floor(y))
+    gal__u32_set(base + 9, floor(x))
+    gal__u32_set(base + 10, floor(y))
+    gal__u32_set(base + 11, 0)
+    gal__u32_set(base + 12, 0)
+    gal__u32_set(base + 13, 1)
+    return 1
+}
+
+function gal_sprite_show(name, alpha)
+{
+    let slot = gal__sprite_find(name)
+    if (slot < 0)
+    {
+        return 0
+    }
+    let base = 100 + slot * 20
+    gal__u32_set(base + 13, 1)
+    if (is_none(alpha) == 0)
+    {
+        gal__u32_set(base + 6, gal__clamp(floor(alpha), 0, 255))
+    }
+    return 1
+}
+
+function gal_sprite_hide(name)
+{
+    let slot = gal__sprite_find(name)
+    if (slot < 0)
+    {
+        return 0
+    }
+    gal__u32_set(100 + slot * 20 + 13, 0)
+    return 1
+}
+
+function gal_sprite_move(name, x, y, ms)
+{
+    let slot = gal__sprite_find(name)
+    if (slot < 0)
+    {
+        return 0
+    }
+    let base = 100 + slot * 20
+    let cx = gal__u32_get(base + 2)
+    let cy = gal__u32_get(base + 3)
+    if (ms <= 0)
+    {
+        gal__u32_set(base + 2, floor(x))
+        gal__u32_set(base + 3, floor(y))
+        gal__u32_set(base + 9, floor(x))
+        gal__u32_set(base + 10, floor(y))
+        gal__u32_set(base + 12, 0)
+    }
+    else
+    {
+        gal__u32_set(base + 7, cx)
+        gal__u32_set(base + 8, cy)
+        gal__u32_set(base + 9, floor(x))
+        gal__u32_set(base + 10, floor(y))
+        gal__u32_set(base + 11, gal__now_ms())
+        gal__u32_set(base + 12, floor(ms))
+    }
+    return 1
+}
+
+function gal_sprite_clear()
+{
+    let i = 0
+    while (i < 16)
+    {
+        let base = 100 + i * 20
+        gal__u32_set(base, 0)
+        gal__u32_set(base + 13, 0)
+        set i = i + 1
+    }
+    return 1
+}
+
+#% ------------------------------------------------------------
+#% Text engine
+#% ------------------------------------------------------------
+function gal_textbox_style(x, y, w, h, bg, border, text_color, speaker_color, font_size)
+{
+    gal__u32_set(11, floor(x))
+    gal__u32_set(12, floor(y))
+    gal__u32_set(13, floor(w))
+    gal__u32_set(14, floor(h))
+    gal__u32_set(15, bg)
+    gal__u32_set(16, border)
+    gal__u32_set(17, text_color)
+    gal__u32_set(18, speaker_color)
+    gal__u32_set(19, floor(font_size))
+    return 1
+}
+
+function gal_text_speed(cps)
+{
+    gal__u32_set(4, gal__clamp(floor(cps), 0, 1000))
+    return gal__u32_get(4)
+}
+
+function gal_history_add(speaker, text)
+{
+    let count = gal__u32_get(21)
+    let line = text_concat(speaker, text_concat(": ", text))
+    if (count < 16)
+    {
+        gal__text_set(24 + count, line)
+        gal__u32_set(21, count + 1)
+    }
+    else
+    {
+        let i = 0
+        while (i < 15)
+        {
+            gal__text_set(24 + i, gal__text_get(24 + i + 1))
+            set i = i + 1
+        }
+        gal__text_set(39, line)
+    }
+    return 1
+}
+
+function gal_say(speaker, text, options)
+{
+    gal__text_set(17, speaker)
+    gal__text_set(18, text)
+    gal_history_add(speaker, text)
+    if (d2d_is_window() == 0)
+    {
+        return 1
+    }
+    let total = strlen(text)
+    let fast = gal__u32_get(3)
+    if (fast == 1)
+    {
+        gal__draw_scene()
+        gal__draw_textbox(speaker, text)
+        d2d_present()
+        return 1
+    }
+    let speed = gal__u32_get(4)
+    if (speed < 1)
+    {
+        set speed = 1
+    }
+    let shown = 0
+    let elapsed = 0
+    let done = 0
+    while (done == 0)
+    {
+        set shown = floor(elapsed * speed / 1000)
+        if (shown >= total)
+        {
+            set shown = total
+        }
+        let prefix = ""
+        let i = 0
+        while (i < shown)
+        {
+            set prefix = text_concat(prefix, char_at(text, i))
+            set i = i + 1
+        }
+        gal__draw_scene()
+        gal__draw_textbox(speaker, prefix)
+        d2d_present()
+        await(30)
+        set elapsed = elapsed + 30
+        if (d2d_should_close())
+        {
+            set done = 1
+        }
+        if (d2d_mouse_clicked(0) == 1)
+        {
+            if (shown >= total)
+            {
+                set done = 1
+            }
+            else
+            {
+                set elapsed = 1000000
+            }
+        }
+        if (d2d_key_pressed(13) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_key_pressed(32) == 1)
+        {
+            set done = 1
+        }
+        if (gal__u32_get(2) == 1)
+        {
+            set elapsed = 1000000
+            if (shown >= total)
+            {
+                let tick = 0
+                while (tick < 20)
+                {
+                    gal__frame()
+                    set tick = tick + 1
+                }
+                set done = 1
+            }
+        }
+    }
+    return 1
+}
+
+function gal_choose(options_text)
+{
+    let n = line_count(options_text)
+    if (n <= 0)
+    {
+        return -1
+    }
+    if (d2d_is_window() == 0)
+    {
+        return 0
+    }
+    let sw = gal__u32_get(9)
+    let sh = gal__u32_get(10)
+    let bh = 52
+    let maxw = 0
+    let k = 0
+    while (k < n)
+    {
+        let w = d2d_text_width(line_at(options_text, k + 1), 22)
+        if (w > maxw)
+        {
+            set maxw = w
+        }
+        set k = k + 1
+    }
+    let bw = floor(maxw) + 56
+    if (bw < 420)
+    {
+        set bw = 420
+    }
+    if (bw > sw - 80)
+    {
+        set bw = sw - 80
+    }
+    let total = n * bh + (n - 1) * 12
+    let bx = floor((sw - bw) / 2)
+    let by = floor((sh - total) / 2)
+    let chosen = -1
+    while (chosen < 0)
+    {
+        gal__draw_scene()
+        let mx = d2d_mouse_x()
+        let my = d2d_mouse_y()
+        let i = 0
+        while (i < n)
+        {
+            let y = by + i * (bh + 12)
+            let hover = 0
+            if (mx >= bx)
+            {
+                if (mx <= bx + bw)
+                {
+                    if (my >= y)
+                    {
+                        if (my <= y + bh)
+                        {
+                            set hover = 1
+                        }
+                    }
+                }
+            }
+            if (hover == 1)
+            {
+                d2d_fill_round_rect(bx, y, bw, bh, 10, 0xFF3A5A8C)
+            }
+            else
+            {
+                d2d_fill_round_rect(bx, y, bw, bh, 10, 0xDD101820)
+            }
+            d2d_draw_rect(bx, y, bw, bh, 0xFF98A8C0, 2)
+            d2d_text(line_at(options_text, i + 1), bx + 20, y + 12, 22, 0xFFFFFFFF)
+            if (hover == 1)
+            {
+                if (d2d_mouse_clicked(0) == 1)
+                {
+                    set chosen = i
+                }
+            }
+            if (d2d_key_pressed(49 + i) == 1)
+            {
+                set chosen = i
+            }
+            set i = i + 1
+        }
+        d2d_present()
+        await(16)
+        if (d2d_should_close())
+        {
+            set chosen = 0
+        }
+    }
+    gal__u32_set(31, chosen)
+    return chosen
+}
+
+#% ------------------------------------------------------------
+#% Audio / transitions / waits
+#% ------------------------------------------------------------
+function gal_bgm(path, vol)
+{
+    if (is_none(vol))
+    {
+        set vol = gal__u32_get(30)
+    }
+    let r = audio_bgm(path, vol)
+    if (r == 1)
+    {
+        gal__u32_set(23, 1)
+        gal__u32_set(30, gal__clamp(floor(vol), 0, 100))
+    }
+    return r
+}
+
+function gal_bgm_stop()
+{
+    audio_bgm_stop()
+    gal__u32_set(23, 0)
+    return 1
+}
+
+function gal_se(path, vol)
+{
+    if (is_none(vol))
+    {
+        set vol = 100
+    }
+    return audio_se(path, vol)
+}
+
+function gal_volume(master)
+{
+    return audio_master_volume(floor(master))
+}
+
+function gal_fade_out(ms)
+{
+    if (d2d_is_open() == 0)
+    {
+        return 1
+    }
+    gal__u32_set(7, 0xFF000000)
+    if (ms <= 0)
+    {
+        gal__u32_set(8, 255)
+        gal__draw_scene()
+        gal__draw_overlay()
+        d2d_present()
+        return 1
+    }
+    let elapsed = 0
+    while (elapsed < ms)
+    {
+        set elapsed = elapsed + 16
+        let a = floor(255 * elapsed / ms)
+        if (a > 255)
+        {
+            set a = 255
+        }
+        gal__u32_set(8, a)
+        gal__frame()
+    }
+    gal__u32_set(8, 255)
+    return 1
+}
+
+function gal_fade_in(ms)
+{
+    if (d2d_is_open() == 0)
+    {
+        return 1
+    }
+    let from = gal__u32_get(8)
+    if (ms <= 0)
+    {
+        gal__u32_set(8, 0)
+        gal__draw_scene()
+        d2d_present()
+        return 1
+    }
+    let elapsed = 0
+    while (elapsed < ms)
+    {
+        set elapsed = elapsed + 16
+        let a = floor(from * (ms - elapsed) / ms)
+        if (a < 0)
+        {
+            set a = 0
+        }
+        gal__u32_set(8, a)
+        gal__frame()
+    }
+    gal__u32_set(8, 0)
+    return 1
+}
+
+function gal_fade_to(color, ms)
+{
+    if (d2d_is_open() == 0)
+    {
+        return 1
+    }
+    gal__u32_set(7, color)
+    let from = gal__u32_get(8)
+    if (ms <= 0)
+    {
+        gal__u32_set(8, 255)
+        gal__draw_scene()
+        gal__draw_overlay()
+        d2d_present()
+        return 1
+    }
+    let elapsed = 0
+    while (elapsed < ms)
+    {
+        set elapsed = elapsed + 16
+        let a = floor(from + (255 - from) * elapsed / ms)
+        if (a > 255)
+        {
+            set a = 255
+        }
+        gal__u32_set(8, a)
+        gal__frame()
+    }
+    gal__u32_set(8, 255)
+    return 1
+}
+
+function gal_wait(ms)
+{
+    if (ms > 0)
+    {
+        await(ms)
+    }
+    return 1
+}
+
+function gal_wait_click()
+{
+    if (d2d_is_window() == 0)
+    {
+        return 1
+    }
+    let done = 0
+    while (done == 0)
+    {
+        gal__frame()
+        if (d2d_mouse_clicked(0) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_key_pressed(13) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_key_pressed(32) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_should_close())
+        {
+            set done = 1
+        }
+        if (gal__u32_get(3) == 1)
+        {
+            set done = 1
+        }
+    }
+    return 1
+}
+
+#% ------------------------------------------------------------
+#% History / auto / skip
+#% ------------------------------------------------------------
+function gal_auto_mode(on)
+{
+    let v = 0
+    if (on)
+    {
+        set v = 1
+    }
+    gal__u32_set(2, v)
+    return v
+}
+
+function gal_skip_mode(on)
+{
+    let v = 0
+    if (on)
+    {
+        set v = 1
+    }
+    gal__u32_set(3, v)
+    return v
+}
+
+function gal_history_show()
+{
+    let count = gal__u32_get(21)
+    if (d2d_is_window() == 0)
+    {
+        return count
+    }
+    let sw = gal__u32_get(9)
+    let sh = gal__u32_get(10)
+    let done = 0
+    while (done == 0)
+    {
+        gal__draw_scene()
+        d2d_fill_rect(0, 0, sw, sh, 0xDD000000)
+        d2d_text("History", 60, 40, 32, 0xFFFFFFFF)
+        let i = 0
+        while (i < count)
+        {
+            d2d_text_wrapped(gal__text_get(24 + i), 60, 100 + i * 48, sw - 120, 26, 20, 0xFFE0E8F0)
+            set i = i + 1
+        }
+        d2d_present()
+        await(16)
+        if (d2d_mouse_clicked(0) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_key_pressed(27) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_key_pressed(13) == 1)
+        {
+            set done = 1
+        }
+        if (d2d_should_close())
+        {
+            set done = 1
+        }
+    }
+    return count
+}
+
+#% ------------------------------------------------------------
+#% Save / load (saves/slotN.sav)
+#% ------------------------------------------------------------
+function gal__save_path(slot)
+{
+    return text_concat("saves/slot", text_concat(to_text(slot), ".sav"))
+}
+
+function gal_save(slot, state_text)
+{
+    if (file_exists("saves") == 0)
+    {
+        mkdir("saves")
+    }
+    let path = gal__save_path(slot)
+    write_text(path, state_text)
+    return file_exists(path)
+}
+
+function gal_load(slot)
+{
+    let path = gal__save_path(slot)
+    if (file_exists(path) == 0)
+    {
+        return ""
+    }
+    return read_text(path)
+}
+
+function gal_save_exists(slot)
+{
+    let path = gal__save_path(slot)
+    return file_exists(path)
+}
+
+function gal_delete_save(slot)
+{
+    let path = gal__save_path(slot)
+    let ok = 0
+    if (file_exists(path))
+    {
+        file_delete(path)
+        set ok = 1
+    }
+    return ok
+}
+
+function gal_screenshot(path)
+{
+    return d2d_screenshot(path)
+}
+
+#% Render the current scene plus the most recent gal_say line to the open target.
+#% In window mode gal_say already draws every frame; this helper is meant for
+#% offscreen/headless previews where gal_say returns immediately.
+function gal_render()
+{
+    if (d2d_is_open())
+    {
+        gal__draw_scene()
+        let body = gal__text_get(18)
+        if (strlen(body) > 0)
+        {
+            gal__draw_textbox(gal__text_get(17), body)
+        }
+        if (gal__u32_get(8) > 0)
+        {
+            gal__draw_overlay()
+        }
+        d2d_present()
+        await(16)
+    }
+    return 1
+}

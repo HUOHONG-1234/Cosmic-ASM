@@ -10,12 +10,12 @@ static int v14_path_is_abs_str(const char *p) {
 }
 
 static Value bi_path_join(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "path_join expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "path_join expects 2 arguments");
     const char *a = arg_str(vm, args, argc, 0, "path_join");
     const char *b = arg_str(vm, args, argc, 1, "path_join");
-    if (!*a) return v_text(b);
-    if (!*b) return v_text(a);
-    if (v14_path_is_abs_str(b)) return v_text(b);
+    if (!*a) return vm_text(vm, b);
+    if (!*b) return vm_text(vm, a);
+    if (v14_path_is_abs_str(b)) return vm_text(vm, b);
     size_t la = strlen(a);
     char sep = '/';
 #ifdef _WIN32
@@ -25,39 +25,39 @@ static Value bi_path_join(Vm *vm, Value *args, int argc) {
     sb_adds(&sb, a);
     if (!v14_path_sep(a[la - 1])) sb_addc(&sb, sep);
     sb_adds(&sb, b);
-    Value v = v_text(sb.data ? sb.data : "");
+    Value v = vm_text(vm, sb.data ? sb.data : "");
     sb_free(&sb);
     return v;
 }
 
 static Value bi_path_basename(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "path_basename expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "path_basename expects 1 argument");
     const char *p = arg_str(vm, args, argc, 0, "path_basename");
     size_t n = strlen(p);
     while (n > 1 && v14_path_sep(p[n - 1])) n--;
     size_t i = n;
     while (i > 0 && !v14_path_sep(p[i - 1])) i--;
-    return v_text(xstrndup(p + i, n - i));
+    return vm_text(vm, xstrndup(p + i, n - i));
 }
 
 static Value bi_path_dirname(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "path_dirname expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "path_dirname expects 1 argument");
     const char *p = arg_str(vm, args, argc, 0, "path_dirname");
     size_t n = strlen(p);
-    if (n == 0) return v_text(".");
+    if (n == 0) return vm_text(vm, ".");
     while (n > 1 && v14_path_sep(p[n - 1])) n--;
     size_t i = n;
     while (i > 0 && !v14_path_sep(p[i - 1])) i--;
-    if (i == 0) return v_text(".");
+    if (i == 0) return vm_text(vm, ".");
     size_t e = i;
     while (e > 1 && v14_path_sep(p[e - 1])) e--;
-    if (e == 1) return v_text(p[0] == '\\' ? "\\" : "/");
-    if (e == 2 && p[1] == ':') return v_text(xstrndup(p, 3));
-    return v_text(xstrndup(p, e));
+    if (e == 1) return vm_text(vm, p[0] == '\\' ? "\\" : "/");
+    if (e == 2 && p[1] == ':') return vm_text(vm, xstrndup(p, 3));
+    return vm_text(vm, xstrndup(p, e));
 }
 
 static Value bi_path_extension(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "path_extension expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "path_extension expects 1 argument");
     const char *p = arg_str(vm, args, argc, 0, "path_extension");
     size_t n = strlen(p);
     while (n > 1 && v14_path_sep(p[n - 1])) n--;
@@ -65,12 +65,12 @@ static Value bi_path_extension(Vm *vm, Value *args, int argc) {
     while (start > 0 && !v14_path_sep(p[start - 1])) start--;
     size_t dot = n;
     for (size_t i = n; i > start; i--) if (p[i - 1] == '.') { dot = i - 1; break; }
-    if (dot == n || dot == start) return v_text("");
-    return v_text(p + dot);
+    if (dot == n || dot == start) return vm_text(vm, "");
+    return vm_text(vm, p + dot);
 }
 
 static Value bi_path_stem(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "path_stem expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "path_stem expects 1 argument");
     const char *p = arg_str(vm, args, argc, 0, "path_stem");
     size_t n = strlen(p);
     while (n > 1 && v14_path_sep(p[n - 1])) n--;
@@ -78,30 +78,30 @@ static Value bi_path_stem(Vm *vm, Value *args, int argc) {
     while (start > 0 && !v14_path_sep(p[start - 1])) start--;
     size_t dot = n;
     for (size_t i = n; i > start; i--) if (p[i - 1] == '.') { dot = i - 1; break; }
-    if (dot == n || dot == start) return v_text(xstrndup(p + start, n - start));
-    return v_text(xstrndup(p + start, dot - start));
+    if (dot == n || dot == start) return vm_text(vm, xstrndup(p + start, n - start));
+    return vm_text(vm, xstrndup(p + start, dot - start));
 }
 
 static Value bi_path_is_absolute(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "path_is_absolute expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "path_is_absolute expects 1 argument");
     return v_int(v14_path_is_abs_str(arg_str(vm, args, argc, 0, "path_is_absolute")));
 }
 
 static Value bi_read_lines(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "read_lines expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "read_lines expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "read_lines");
     char *text = read_file_text(path, NULL);
     if (!text) vm_fail(vm, "read_lines: cannot read '%s'", path);
     size_t n = strlen(text), o = 0;
     for (size_t i = 0; i < n; i++) if (text[i] != '\r') text[o++] = text[i];
     text[o] = 0;
-    Value v = v_text(text);
+    Value v = vm_text(vm, text);
     free(text);
     return v;
 }
 
 static Value bi_append_text(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "append_text expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "append_text expects 2 arguments");
     const char *path = arg_str(vm, args, argc, 0, "append_text");
     const char *text = arg_str(vm, args, argc, 1, "append_text");
     FILE *f = fopen(path, "ab");
@@ -113,7 +113,7 @@ static Value bi_append_text(Vm *vm, Value *args, int argc) {
 }
 
 static Value bi_append_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "append_bytes expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "append_bytes expects 2 arguments");
     const char *path = arg_str(vm, args, argc, 0, "append_bytes");
     BinArg b = bin_arg(vm, args, argc, 1, "append_bytes", 1);
     FILE *f = fopen(path, "ab");
@@ -126,7 +126,7 @@ static Value bi_append_bytes(Vm *vm, Value *args, int argc) {
 }
 
 static Value bi_copy_file(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "copy_file expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "copy_file expects 2 arguments");
     const char *src = arg_str(vm, args, argc, 0, "copy_file");
     const char *dst = arg_str(vm, args, argc, 1, "copy_file");
     FILE *in = fopen(src, "rb");
@@ -152,7 +152,7 @@ static Value bi_copy_file(Vm *vm, Value *args, int argc) {
 }
 
 static Value bi_file_mtime(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "file_mtime expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "file_mtime expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "file_mtime");
     struct stat st;
     if (stat(path, &st) != 0) return v_int(-1);
@@ -160,13 +160,13 @@ static Value bi_file_mtime(Vm *vm, Value *args, int argc) {
 }
 
 static Value bi_file_is_dir(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "file_is_dir expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "file_is_dir expects 1 argument");
     struct stat st;
     if (stat(arg_str(vm, args, argc, 0, "file_is_dir"), &st) != 0) return v_int(0);
     return v_int((st.st_mode & S_IFMT) == S_IFDIR ? 1 : 0);
 }
 static Value bi_file_is_file(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "file_is_file expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "file_is_file expects 1 argument");
     struct stat st;
     if (stat(arg_str(vm, args, argc, 0, "file_is_file"), &st) != 0) return v_int(0);
     return v_int((st.st_mode & S_IFMT) == S_IFREG ? 1 : 0);
@@ -174,36 +174,36 @@ static Value bi_file_is_file(Vm *vm, Value *args, int argc) {
 
 static Value bi_temp_dir(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "temp_dir expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "temp_dir expects no arguments");
     const char *t = getenv("TMPDIR");
     if (!t || !*t) t = getenv("TEMP");
     if (!t || !*t) t = getenv("TMP");
     if (!t || !*t) t = "/tmp";
-    return v_text(t);
+    return vm_text(vm, t);
 }
 static Value bi_os_name(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "os_name expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "os_name expects no arguments");
 #ifdef _WIN32
-    return v_text("windows");
+    return vm_text(vm, "windows");
 #elif defined(__APPLE__)
-    return v_text("macos");
+    return vm_text(vm, "macos");
 #elif defined(__linux__)
-    return v_text("linux");
+    return vm_text(vm, "linux");
 #else
-    return v_text("other");
+    return vm_text(vm, "other");
 #endif
 }
 static Value bi_arch_name(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "arch_name expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "arch_name expects no arguments");
 #if defined(__x86_64__) || defined(_M_X64)
-    return v_text("x86_64");
+    return vm_text(vm, "x86_64");
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    return v_text("aarch64");
+    return vm_text(vm, "aarch64");
 #elif defined(__i386__) || defined(_M_IX86)
-    return v_text("x86");
+    return vm_text(vm, "x86");
 #else
-    return v_text("unknown");
+    return vm_text(vm, "unknown");
 #endif
 }

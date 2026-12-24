@@ -90,12 +90,15 @@ typedef int (*CosmicReadLineFn)(void *userdata, char *buf, size_t cap);
 /* exec: `bash`-style external command. Write stdout to `out` (NUL-terminated when
  * possible), set *out_len, return 0 on success. NULL disables external commands. */
 typedef int (*CosmicExecFn)(void *userdata, const char *cmd, char *out, size_t cap, size_t *out_len);
+/* v21: tolerant-mode runtime warning callback (line + NUL-terminated message). */
+typedef void (*CosmicWarningFn)(void *userdata, int line, const char *message);
 
 typedef struct CosmicHooks {
     void *userdata;
     CosmicWriteFn write;
     CosmicReadLineFn read_line;
     CosmicExecFn exec;
+    CosmicWarningFn warning;
 } CosmicHooks;
 
 /* Host function called from `.cos`. Return 0 and set *result (owned by the VM
@@ -114,7 +117,9 @@ typedef enum CosmicOption {
     COSMIC_OPT_JIT = 4,                  /* default 0: interpreter only */
     COSMIC_OPT_JIT_THRESHOLD = 5,        /* default 200 */
     COSMIC_OPT_PRECISION = 6,            /* default: from the bytecode header */
-    COSMIC_OPT_STRICT = 7                /* -1 = bytecode header flag, 0/1 = override */
+    COSMIC_OPT_STRICT = 7,               /* -1 = bytecode header flag, 0/1 = override */
+    COSMIC_OPT_TOLERANT = 8,             /* -1 = bytecode header flag, 0/1 = override */
+    COSMIC_OPT_NO_WARNINGS = 9           /* 1 = suppress warning output (still recorded) */
 } CosmicOption;
 
 /* ---------- version / misc ---------- */
@@ -126,7 +131,7 @@ COSMIC_VM_API void cosmic_free(void *ptr);
 /* ---------- lifetime ---------- */
 COSMIC_VM_API CosmicVm *cosmic_vm_new(void);
 COSMIC_VM_API void cosmic_vm_free(CosmicVm *vm);
-/* Load (or reload) CBС1 bytecode. The bytes are copied. */
+/* Load (or reload) CBC2 bytecode (CBC1 ESU legacy also accepted). The bytes are copied. */
 COSMIC_VM_API int cosmic_vm_load(CosmicVm *vm, const void *bytecode, size_t len);
 COSMIC_VM_API int cosmic_vm_load_file(CosmicVm *vm, const char *path);
 /* Re-run the loaded bytecode from scratch (state is reset, host functions stay). */

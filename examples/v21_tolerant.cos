@@ -1,0 +1,19 @@
+#% v21: opt-in PHP-style tolerant mode (warnings + fallback values)
+#%tolerant = on
+
+function main()
+{
+    let a = 1 / 0
+    print(a)
+    let arr = [10, 20, 30]
+    print(is_none(arr[5]))
+    let q = missing_global + 2
+    print(q)
+    print(is_none(abs("not-a-number")))
+    print(warnings_count())
+    print(warnings_last())
+    warnings_clear()
+    print(warnings_count())
+    return 0
+}
+main()

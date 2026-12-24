@@ -1,0 +1,26 @@
+#%math = float64
+#%fma = on
+#%precision = 17
+
+#% v18.1 CosmicCPU tier demo
+#%   cosmic run examples/v18_cpu_tiers.cos --cpu v1|v1b|v2|v2a
+#%   cosmic build examples/v18_cpu_tiers.cos --x64 --cpu v2a -o tiers.exe
+#% FMA fusion only happens at v2a when #%fma = on is present (above);
+#% v1/v2 keep separate multiply + add and match the interpreter bit-for-bit.
+
+function spin(n)
+{
+    let x = 1.0
+    let i = 0
+    while (i < n)
+    {
+        set x = x * 1.0000001 + 0.0000001
+        set i = i + 1
+    }
+    return x
+}
+
+print(cpu_tier())
+print(cpu_tier_level())
+print(cpu_caps() > 0)
+print(spin(1000))

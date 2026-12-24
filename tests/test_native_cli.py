@@ -129,9 +129,11 @@ def test_build_quiet_default_and_levels(tmp_path):
     assert out2.read_bytes() == out_s.read_bytes()  # default is -O2
     assert len(out2.read_bytes()) < len(out0.read_bytes())
 
-    for bad in ("-O3", "--opt=3", "--opt=x", "-Ox"):
+    for bad in ("-O4", "-O9", "--opt=4", "--opt=x", "-Ox"):
         r = run_cmd([str(COSMIC), "build", bad, str(src)])
         assert r.returncode == 2 and "optimisation level" in r.stderr
+    assert run_cmd([str(COSMIC), "build", "-O3", str(src), "-q"]).returncode == 0
+    assert run_cmd([str(COSMIC), "build", "--opt=3", str(src), "-q"]).returncode == 0
 
 
 def test_run_defaults_flags_and_program_args(tmp_path):
@@ -156,7 +158,9 @@ def test_run_defaults_flags_and_program_args(tmp_path):
     for lvl in ("-O0", "-O1", "-O2", "-O", "--opt=2"):
         r = run_cmd([str(COSMIC), "run", lvl, "--no-cache", str(src)])
         assert r.returncode == 0, (lvl, r.stderr)
-    assert run_cmd([str(COSMIC), "run", "-O3", str(src)]).returncode == 2
+    r = run_cmd([str(COSMIC), "run", "-O3", "--no-cache", str(src)])
+    assert r.returncode == 0, r.stderr
+    assert run_cmd([str(COSMIC), "run", "-O4", str(src)]).returncode == 2
     cbc = tmp_path / "args.cbc"
     assert run_cmd([str(COSMIC), "build", str(src), "-o", str(cbc)]).returncode == 0
     r = run_cmd([str(COSMIC), "vm", str(cbc), "--", "p", "q"])
@@ -203,8 +207,8 @@ def test_cosmicc_and_cosmicvm_cli(tmp_path):
     assert r.returncode == 0 and r.stdout == run_cmd([str(COSMICC), "--help"]).stdout
     assert run_cmd([str(COSMICC)]).returncode == 2
     assert run_cmd([str(COSMICC), "--bogus"]).returncode == 2
-    assert run_cmd([str(COSMICC), "-O3"]).returncode == 2
-    assert run_cmd([str(COSMICC), "--opt=3"]).returncode == 2
+    assert run_cmd([str(COSMICC), "-O4"]).returncode == 2
+    assert run_cmd([str(COSMICC), "--opt=4"]).returncode == 2
 
     src = _write(tmp_path, "c.cos", "print(1 + 2)\n")
     outs = {}

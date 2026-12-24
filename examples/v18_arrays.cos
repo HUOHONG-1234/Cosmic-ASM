@@ -1,0 +1,95 @@
+#% v18: array index access (a[i]), numeric loop extensions and #%reassoc
+#%math = float64
+
+#% --- array indexing (same semantics as array_at / array_set) ---
+function sum_to(n)
+{
+    let a = [1.0, 2.0, 3.0, 4.0]
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {
+        set s = s + a[i]
+        set i = i + 1
+    }
+    return s
+}
+print(sum_to(4))
+print(sum_to(1))
+
+#% --- in-place store, matrix linear index, literal index ---
+function scale(n)
+{
+    let a = [1.0, 2.0, 3.0, 4.0]
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {
+        set a[i] = a[i] * 2.0
+        set s = s + a[i]
+        set i = i + 1
+    }
+    return s
+}
+print(scale(4))
+function matrix_sum(n)
+{
+    let m = [[1.0, 2.0], [3.0, 4.0]]
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {
+        set s = s + m[i]
+        set i = i + 1
+    }
+    return s
+}
+print(matrix_sum(4))
+print([10, 20, 30][2])
+
+#% --- more than 8 numeric locals (spill slots) ---
+function many(n)
+{
+    let a0 = 0.0
+    let a1 = 0.0
+    let a2 = 0.0
+    let a3 = 0.0
+    let a4 = 0.0
+    let a5 = 0.0
+    let a6 = 0.0
+    let a7 = 0.0
+    let a8 = 0.0
+    let a9 = 0.0
+    let i = 0
+    while (i < n)
+    {
+        set a0 = a0 + 1.0
+        set a1 = a1 + 2.0
+        set a2 = a2 + 3.0
+        set a3 = a3 + 4.0
+        set a4 = a4 + 5.0
+        set a5 = a5 + 6.0
+        set a6 = a6 + 7.0
+        set a7 = a7 + 8.0
+        set a8 = a8 + a0 * 0.5
+        set a9 = a9 + a1 * 0.25
+        set i = i + 1
+    }
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9
+}
+print(many(100))
+
+#% --- #%reassoc = on enables multi-accumulator reductions (float order may change) ---
+#%reassoc = on
+function reduce_loose(n)
+{
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {
+        set s = s + 0.1
+        set i = i + 1
+    }
+    return s
+}
+print(reduce_loose(1000))

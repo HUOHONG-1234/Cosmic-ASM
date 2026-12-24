@@ -1,12 +1,21 @@
 #include "vm.h"
+#include "cpu.h"
+#include "task.h"
+#include "d2d.h"
+#include "audio.h"
 #include "gui.h"
 #include "crypto.h"
+#include "cbc.h"
+#include "typeinfo.h"
 #include <errno.h>
 #include <ctype.h>
 #include <complex.h>
 #include <math.h>
 #include <time.h>
 #include <sys/stat.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,7 +30,7 @@
  * Argument helpers
  * ============================================================ */
 static double arg_num(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
     Value v = args[i];
     if (v.tag == V_INT) return (double)v.u.i;
     if (v.tag == V_FLOAT) return v.u.f;
@@ -29,35 +38,45 @@ static double arg_num(Vm *vm, Value *args, int argc, int i, const char *who) {
     if (v.tag == V_TEXT) {
         char *end = NULL;
         double d = strtod(v.u.s, &end);
-        if (end == v.u.s || *end) vm_fail(vm, "%s expects numeric arguments", who);
+        if (end == v.u.s || *end) vm_fail_or_warn(vm, "%s expects numeric arguments", who);
         return d;
     }
-    vm_fail(vm, "%s expects numeric arguments", who);
+    vm_fail_or_warn(vm, "%s expects numeric arguments", who);
     return 0;
 }
 static int64_t arg_int(Vm *vm, Value *args, int argc, int i, const char *who) {
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
+    if (args[i].tag == V_INT) return args[i].u.i; /* exact: no double round-trip */
+    if (args[i].tag == V_BIGINT) {
+        int64_t iv = 0;
+        if (!bi_fits_i64(args[i].u.big, &iv)) {
+            vm_fail_or_warn(vm, "%s expects integer arguments", who);
+            return 0;
+        }
+        return iv;
+    }
     double d = arg_num(vm, args, argc, i, who);
-    if (d != floor(d)) vm_fail(vm, "%s expects integer arguments", who);
+    if (d != floor(d)) vm_fail_or_warn(vm, "%s expects integer arguments", who);
     return (int64_t)d;
 }
 static const char *arg_str(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
     Value v = args[i];
     if (v.tag == V_TEXT) return v.u.s;
     if (v.tag == V_INT) { char buf[32]; snprintf(buf, sizeof(buf), "%lld", (long long)v.u.i); return xstrdup(buf); }
     if (v.tag == V_FLOAT) return v_format(&v, vm->precision);
     if (v.tag == V_BIGINT) return bi_to_text(v.u.big);
-    vm_fail(vm, "%s expects text arguments", who);
+    vm_fail_or_warn(vm, "%s expects text arguments", who);
     return "";
 }
 static ArrayVal *arg_arr(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
-    if (args[i].tag != V_ARRAY) vm_fail(vm, "%s expects an array argument", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
+    if (args[i].tag != V_ARRAY) vm_fail_or_warn(vm, "%s expects an array argument", who);
     return args[i].u.arr;
 }
 static BytesVal *arg_bytes(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
-    if (args[i].tag != V_BYTES) vm_fail(vm, "%s expects a bytes argument", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
+    if (args[i].tag != V_BYTES) vm_fail_or_warn(vm, "%s expects a bytes argument", who);
     return args[i].u.bytes;
 }
 /* Raw byte view for v13 binary APIs: bytes as-is, legacy `bytes X = [...]`
@@ -65,7 +84,7 @@ static BytesVal *arg_bytes(Vm *vm, Value *args, int argc, int i, const char *who
 typedef struct { const unsigned char *data; size_t len; unsigned char *owned; } BinArg;
 static BinArg bin_arg(Vm *vm, Value *args, int argc, int i, const char *who, int allow_text) {
     BinArg out = {NULL, 0, NULL};
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
     Value v = args[i];
     if (v.tag == V_BYTES) { out.data = v.u.bytes->data; out.len = v.u.bytes->len; return out; }
     if (allow_text && v.tag == V_TEXT) { out.data = (const unsigned char *)v.u.s; out.len = strlen(v.u.s); return out; }
@@ -76,15 +95,15 @@ static BinArg bin_arg(Vm *vm, Value *args, int argc, int i, const char *who, int
             double d = a->data[k];
             if (!(d >= 0 && d <= 255) || d != floor(d)) {
                 free(buf);
-                vm_fail(vm, "%s expects byte values in 0..255", who);
+                vm_fail_or_warn(vm, "%s expects byte values in 0..255", who);
             }
             buf[k] = (unsigned char)d;
         }
         out.data = buf; out.len = a->len; out.owned = buf;
         return out;
     }
-    if (allow_text) vm_fail(vm, "%s expects bytes or text arguments", who);
-    vm_fail(vm, "%s expects bytes arguments", who);
+    if (allow_text) vm_fail_or_warn(vm, "%s expects bytes or text arguments", who);
+    vm_fail_or_warn(vm, "%s expects bytes arguments", who);
     return out;
 }
 static void bin_release(BinArg *b) {
@@ -99,7 +118,7 @@ static Value bytes_new(const unsigned char *data, size_t len) {
     if (len) memcpy(b->data, data, len);
     return v_bytes(b);
 }
-static Value bytes_hex_text(const unsigned char *data, size_t len) {
+static Value bytes_hex_text(Vm *vm, const unsigned char *data, size_t len) {
     static const char hx[] = "0123456789abcdef";
     char *out = xcalloc(1, len * 2 + 1);
     for (size_t i = 0; i < len; i++) {
@@ -107,7 +126,7 @@ static Value bytes_hex_text(const unsigned char *data, size_t len) {
         out[2 * i + 1] = hx[data[i] & 15];
     }
     out[len * 2] = 0;
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     return v;
 }
@@ -116,13 +135,13 @@ static Value bytes_hex_text(const unsigned char *data, size_t len) {
  * Math builtins
  * ============================================================ */
 static int arg_is_complex(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
     if (args[i].tag == V_COMPLEX) return 1;
     if (vm->math_mode == MATH_COMPLEX) return 1;
     return 0;
 }
 static double complex arg_cplx(Vm *vm, Value *args, int argc, int i, const char *who) {
-    if (i >= argc) vm_fail(vm, "%s expects more arguments", who);
+    if (i >= argc) vm_fail_or_warn(vm, "%s expects more arguments", who);
     Value v = args[i];
     if (v.tag == V_COMPLEX) return v.u.c.re + v.u.c.im * I;
     return arg_num(vm, args, argc, i, who);
@@ -134,13 +153,13 @@ static Value cplx_result(double complex z) {
 }
 #define UNARY_MATH(name, expr) \
     static Value bi_##name(Vm *vm, Value *args, int argc) { \
-        if (argc != 1) vm_fail(vm, #name " expects 1 argument"); \
+        if (argc != 1) vm_fail_or_warn(vm, #name " expects 1 argument"); \
         double x = arg_num(vm, args, argc, 0, #name); \
         return v_float(expr); \
     }
 #define UNARY_MATH_C(name) \
     static Value bi_##name(Vm *vm, Value *args, int argc) { \
-        if (argc != 1) vm_fail(vm, #name " expects 1 argument"); \
+        if (argc != 1) vm_fail_or_warn(vm, #name " expects 1 argument"); \
         if (arg_is_complex(vm, args, argc, 0, #name)) { \
             double complex z = arg_cplx(vm, args, argc, 0, #name); \
             return cplx_result(c##name(z)); \
@@ -160,8 +179,69 @@ UNARY_MATH_C(cosh)
 UNARY_MATH_C(tanh)
 UNARY_MATH_C(exp)
 UNARY_MATH_C(log)
+static Value bi_exp2(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "exp2 expects 1 argument");
+    return v_float(exp2(arg_num(vm, args, argc, 0, "exp2")));
+}
+static Value bi_fract(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "fract expects 1 argument");
+    double x = arg_num(vm, args, argc, 0, "fract");
+    return v_float(x - floor(x));
+}
+static Value bi_fma(Vm *vm, Value *args, int argc) {
+    if (argc != 3) vm_fail_or_warn(vm, "fma expects 3 arguments");
+    double a = arg_num(vm, args, argc, 0, "fma"), b = arg_num(vm, args, argc, 1, "fma");
+    double c = arg_num(vm, args, argc, 2, "fma");
+    return v_float(fma(a, b, c));
+}
+/* v18.1 CosmicCPU: report the detected tier (v1/v1b/v2/v2a) and capability mask. */
+static Value bi_cpu_tier(Vm *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vm_fail_or_warn(vm, "cpu_tier expects no arguments");
+    return vm_text(vm, cosmic_cpu_tier_name(cosmic_cpu_host_tier()));
+}
+static Value bi_cpu_tier_level(Vm *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vm_fail_or_warn(vm, "cpu_tier_level expects no arguments");
+    return v_int((int64_t)cosmic_cpu_host_tier());
+}
+static Value bi_cpu_caps_mask(Vm *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vm_fail_or_warn(vm, "cpu_caps expects no arguments");
+    return v_int((int64_t)cosmic_cpu_detect()->caps);
+}
+static Value bi_f32_round(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "f32_round expects 1 argument");
+    return v_float((double)(float)arg_num(vm, args, argc, 0, "f32_round"));
+}
+static Value bi_f32_bits(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "f32_bits expects 1 argument");
+    float f = (float)arg_num(vm, args, argc, 0, "f32_bits");
+    uint32_t bits = 0;
+    memcpy(&bits, &f, 4);
+    return v_int((int64_t)bits);
+}
+static Value bi_bits_f32(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "bits_f32 expects 1 argument");
+    uint32_t bits = (uint32_t)arg_int(vm, args, argc, 0, "bits_f32");
+    float f = 0;
+    memcpy(&f, &bits, 4);
+    return v_float((double)f);
+}
+static Value bi_step(Vm *vm, Value *args, int argc) {
+    if (argc != 2) vm_fail_or_warn(vm, "step expects 2 arguments");
+    double edge = arg_num(vm, args, argc, 0, "step"), x = arg_num(vm, args, argc, 1, "step");
+    return v_float(x < edge ? 0.0 : 1.0);
+}
+static Value bi_smoothstep(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "smoothstep expects 1 argument");
+    double t = arg_num(vm, args, argc, 0, "smoothstep");
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return v_float(t * t * (3.0 - 2.0 * t));
+}
 static Value bi_log10(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "log10 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "log10 expects 1 argument");
     if (arg_is_complex(vm, args, argc, 0, "log10")) {
         double complex z = arg_cplx(vm, args, argc, 0, "log10");
         return cplx_result(clog(z) / log(10.0));
@@ -169,7 +249,7 @@ static Value bi_log10(Vm *vm, Value *args, int argc) {
     return v_float(log10(arg_num(vm, args, argc, 0, "log10")));
 }
 static Value bi_log2(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "log2 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "log2 expects 1 argument");
     if (arg_is_complex(vm, args, argc, 0, "log2")) {
         double complex z = arg_cplx(vm, args, argc, 0, "log2");
         return cplx_result(clog(z) / log(2.0));
@@ -184,42 +264,79 @@ UNARY_MATH(gamma, tgamma(x))
 UNARY_MATH(lgamma, lgamma(x))
 
 static Value bi_abs(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "abs expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "abs expects 1 argument");
     if (args[0].tag == V_COMPLEX) return v_float(cabs(args[0].u.c.re + args[0].u.c.im * I));
-    if (args[0].tag == V_INT) return v_int(args[0].u.i < 0 ? -args[0].u.i : args[0].u.i);
+    if (args[0].tag == V_INT) {
+        if (args[0].u.i == INT64_MIN) return v_bigint(bi_from_text("9223372036854775808"));
+        return v_int(args[0].u.i < 0 ? -args[0].u.i : args[0].u.i);
+    }
     if (args[0].tag == V_BIGINT) return v_bigint(args[0].u.big->sign < 0 ? bi_sub(bi_from_i64(0), args[0].u.big) : args[0].u.big);
     double x = arg_num(vm, args, argc, 0, "abs");
     return v_float(fabs(x));
 }
 static Value bi_atan2(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "atan2 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "atan2 expects 2 arguments");
     return v_float(atan2(arg_num(vm, args, argc, 0, "atan2"), arg_num(vm, args, argc, 1, "atan2")));
 }
 static Value builtin_pow(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "pow expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "pow expects 2 arguments");
     if (args[0].tag == V_COMPLEX || args[1].tag == V_COMPLEX) {
         double complex b = arg_cplx(vm, args, argc, 0, "pow"), e = arg_cplx(vm, args, argc, 1, "pow");
         return cplx_result(cpow(b, e));
     }
+    int int_args = (args[0].tag == V_INT || args[0].tag == V_BIGINT) &&
+                   (args[1].tag == V_INT || args[1].tag == V_BIGINT);
+    if (int_args && (vm->math_mode == MATH_PYINT || vm->math_mode == MATH_BIGINT)) {
+        BigInt *base = args[0].tag == V_BIGINT ? args[0].u.big : bi_from_i64(args[0].u.i);
+        BigInt *expb = args[1].tag == V_BIGINT ? args[1].u.big : bi_from_i64(args[1].u.i);
+        if (expb->sign < 0) {
+            if (vm->math_mode == MATH_PYINT) {
+                if (bi_is_zero(base)) {
+                    if (vm_fail_or_warn(vm, "invalid math expression: division by zero"))
+                        return v_float(INFINITY);
+                }
+                double bd = bi_to_double(base), ed = bi_to_double(expb);
+                return v_float(pow(bd, ed));
+            }
+            vm_fail_or_warn(vm, "bigint mode requires integer-only expressions");
+            return v_bigint(bi_from_i64(0));
+        }
+        int64_t e = 0;
+        if (!bi_fits_i64(expb, &e) || e > 100000) {
+            vm_fail_or_warn(vm, "pow: integer result is too large");
+            return v_int(0);
+        }
+        int ok = 0;
+        BigInt *r = bi_pow(base, e, &ok);
+        if (!ok) {
+            vm_fail_or_warn(vm, "pow: integer result is too large");
+            return v_int(0);
+        }
+        if (vm->math_mode == MATH_PYINT) {
+            int64_t iv = 0;
+            if (bi_fits_i64(r, &iv)) return v_int(iv);
+        }
+        return v_bigint(r);
+    }
     return v_float(pow(arg_num(vm, args, argc, 0, "pow"), arg_num(vm, args, argc, 1, "pow")));
 }
 static Value bi_fmod(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "fmod expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "fmod expects 2 arguments");
     return v_float(fmod(arg_num(vm, args, argc, 0, "fmod"), arg_num(vm, args, argc, 1, "fmod")));
 }
 static Value bi_hypot(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "hypot expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "hypot expects 2 arguments");
     return v_float(hypot(arg_num(vm, args, argc, 0, "hypot"), arg_num(vm, args, argc, 1, "hypot")));
 }
 static Value bi_beta(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "beta expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "beta expects 2 arguments");
     double a = arg_num(vm, args, argc, 0, "beta"), b = arg_num(vm, args, argc, 1, "beta");
     return v_float(exp(lgamma(a) + lgamma(b) - lgamma(a + b)));
 }
 static Value bi_zeta(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "zeta expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "zeta expects 1 argument");
     double s = arg_num(vm, args, argc, 0, "zeta");
-    if (!(s > 1.0)) vm_fail(vm, "zeta requires s > 1");
+    if (!(s > 1.0)) vm_fail_or_warn(vm, "zeta requires s > 1");
     /* direct sum + Euler-Maclaurin tail */
     double sum = 0, n = 64;
     for (int k = 1; k < (int)n; k++) sum += pow(k, -s);
@@ -231,26 +348,26 @@ static Value bi_zeta(Vm *vm, Value *args, int argc) {
     return v_float(sum);
 }
 static Value bi_complex(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "complex expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "complex expects 2 arguments");
     return v_complex(arg_num(vm, args, argc, 0, "complex"), arg_num(vm, args, argc, 1, "complex"));
 }
 static Value bi_real(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "real expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "real expects 1 argument");
     if (args[0].tag == V_COMPLEX) return v_float(args[0].u.c.re);
     return v_float(arg_num(vm, args, argc, 0, "real"));
 }
 static Value bi_imag(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "imag expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "imag expects 1 argument");
     if (args[0].tag == V_COMPLEX) return v_float(args[0].u.c.im);
     return v_float(0);
 }
 static Value bi_conj(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "conj expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "conj expects 1 argument");
     if (args[0].tag == V_COMPLEX) return v_complex(args[0].u.c.re, -args[0].u.c.im);
     return v_complex(arg_num(vm, args, argc, 0, "conj"), 0);
 }
 static Value bi_cabs(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "cabs expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "cabs expects 1 argument");
     if (args[0].tag == V_COMPLEX) return v_float(hypot(args[0].u.c.re, args[0].u.c.im));
     return v_float(fabs(arg_num(vm, args, argc, 0, "cabs")));
 }
@@ -341,20 +458,20 @@ static char *fixed_str(BigInt *v, int n) {
     return sb_detach(&sb);
 }
 static int digits_arg(Vm *vm, Value *args, int argc, const char *who) {
-    if (argc != 1) vm_fail(vm, "%s expects 1 argument", who);
+    if (argc != 1) vm_fail_or_warn(vm, "%s expects 1 argument", who);
     int64_t n = arg_int(vm, args, argc, 0, who);
-    if (n < 0 || n > 1000) vm_fail(vm, "%s requires n in 0..1000", who);
+    if (n < 0 || n > 1000) vm_fail_or_warn(vm, "%s requires n in 0..1000", who);
     return (int)n;
 }
 static Value bi_pi_digits(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "pi_digits"); return v_bigint(pi_scaled(n)); }
-static Value bi_pi_str(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "pi_str"); BigInt *v = pi_scaled(n); char *s = fixed_str(v, n); return v_text(s); }
+static Value bi_pi_str(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "pi_str"); BigInt *v = pi_scaled(n); char *s = fixed_str(v, n); return vm_text(vm, s); }
 static Value bi_e_digits(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "e_digits"); return v_bigint(e_scaled(n)); }
-static Value bi_e_str(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "e_str"); BigInt *v = e_scaled(n); char *s = fixed_str(v, n); return v_text(s); }
+static Value bi_e_str(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "e_str"); BigInt *v = e_scaled(n); char *s = fixed_str(v, n); return vm_text(vm, s); }
 static Value bi_sqrt2_digits(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "sqrt2_digits"); return v_bigint(sqrt2_scaled(n)); }
-static Value bi_sqrt2_str(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "sqrt2_str"); BigInt *v = sqrt2_scaled(n); char *s = fixed_str(v, n); return v_text(s); }
+static Value bi_sqrt2_str(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "sqrt2_str"); BigInt *v = sqrt2_scaled(n); char *s = fixed_str(v, n); return vm_text(vm, s); }
 
 static Value bi_hex(Vm *vm, Value *args, int argc) {
-    if (argc < 1 || argc > 2) vm_fail(vm, "hex expects 1 or 2 arguments");
+    if (argc < 1 || argc > 2) vm_fail_or_warn(vm, "hex expects 1 or 2 arguments");
     BigInt *b;
     if (args[0].tag == V_BIGINT) b = args[0].u.big;
     else if (args[0].tag == V_INT) b = bi_from_i64(args[0].u.i);
@@ -370,14 +487,14 @@ static Value bi_hex(Vm *vm, Value *args, int argc) {
     for (int i = 0; i < pad; i++) sb_addc(&sb, '0');
     sb_adds(&sb, digits);
     free(h);
-    return v_text(sb.data ? sb.data : "");
+    return vm_text(vm, sb.data ? sb.data : "");
 }
 static Value bi_unhex(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "unhex expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "unhex expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "unhex");
     int ok = 0;
     BigInt *b = bi_from_hex(s, &ok);
-    if (!ok) vm_fail(vm, "unhex expects a hexadecimal string");
+    if (!ok) vm_fail_or_warn(vm, "unhex expects a hexadecimal string");
     return v_bigint(b);
 }
 static Value bi_err_count(Vm *vm, Value *args, int argc) {
@@ -385,20 +502,20 @@ static Value bi_err_count(Vm *vm, Value *args, int argc) {
     return v_int(vm->err_count);
 }
 static Value bi_rag_range(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "rag expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "rag expects 2 arguments");
     int64_t max = arg_int(vm, args, argc, 0, "rag"), min = arg_int(vm, args, argc, 1, "rag");
-    if (min > max) vm_fail(vm, "rag min must not exceed max");
+    if (min > max) vm_fail_or_warn(vm, "rag min must not exceed max");
     if (max == min) return v_int(min);
     int64_t span = max - min + 1;
     return v_int(min + (rand() % span));
 }
 static Value bi_random_secure(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "random_secure expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "random_secure expects 2 arguments");
     int64_t min = arg_int(vm, args, argc, 0, "random_secure"), max = arg_int(vm, args, argc, 1, "random_secure");
-    if (min > max) vm_fail(vm, "random_secure min must not exceed max");
+    if (min > max) vm_fail_or_warn(vm, "random_secure min must not exceed max");
     const int64_t limit = (int64_t)1 << 53;
     if (min <= -limit || min >= limit || max <= -limit || max >= limit)
-        vm_fail(vm, "random_secure bounds must be below 2^53 in magnitude");
+        vm_fail_or_warn(vm, "random_secure bounds must be below 2^53 in magnitude");
     if (min == max) return v_int(min);
     uint64_t span = (uint64_t)(max - min) + 1u;
     uint64_t r = 0;
@@ -406,9 +523,9 @@ static Value bi_random_secure(Vm *vm, Value *args, int argc) {
     return v_int(min + (int64_t)r);
 }
 static Value bi_random_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "random_bytes expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "random_bytes expects 1 argument");
     int64_t n = arg_int(vm, args, argc, 0, "random_bytes");
-    if (n < 0 || n > 1024 * 1024) vm_fail(vm, "random_bytes size out of range");
+    if (n < 0 || n > 1024 * 1024) vm_fail_or_warn(vm, "random_bytes size out of range");
     BytesVal *b = xcalloc(1, sizeof(BytesVal));
     b->len = (size_t)n;
     b->data = xcalloc((size_t)(n ? n : 1), 1);
@@ -421,7 +538,7 @@ static Value bi_random_bytes(Vm *vm, Value *args, int argc) {
     return v_bytes(b);
 }
 static Value bi_ct_equal_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "ct_equal_bytes expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "ct_equal_bytes expects 2 arguments");
     BinArg a = bin_arg(vm, args, argc, 0, "ct_equal_bytes", 0);
     BinArg b = bin_arg(vm, args, argc, 1, "ct_equal_bytes", 0);
     int eq = cosmic_ct_equal_bytes(a.data, a.len, b.data, b.len);
@@ -430,14 +547,14 @@ static Value bi_ct_equal_bytes(Vm *vm, Value *args, int argc) {
     return v_int(eq);
 }
 static Value bi_ct_equal_text(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "ct_equal_text expects 2 arguments");
-    if (args[0].tag != V_TEXT || args[1].tag != V_TEXT) vm_fail(vm, "ct_equal_text expects text arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "ct_equal_text expects 2 arguments");
+    if (args[0].tag != V_TEXT || args[1].tag != V_TEXT) vm_fail_or_warn(vm, "ct_equal_text expects text arguments");
     size_t alen = strlen(args[0].u.s), blen = strlen(args[1].u.s);
     return v_int(cosmic_ct_equal_bytes((const unsigned char *)args[0].u.s, alen,
                                        (const unsigned char *)args[1].u.s, blen));
 }
 static Value bi_ct_compare_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "ct_compare_bytes expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "ct_compare_bytes expects 2 arguments");
     BinArg a = bin_arg(vm, args, argc, 0, "ct_compare_bytes", 0);
     BinArg b = bin_arg(vm, args, argc, 1, "ct_compare_bytes", 0);
     size_t n = a.len < b.len ? a.len : b.len;
@@ -448,14 +565,14 @@ static Value bi_ct_compare_bytes(Vm *vm, Value *args, int argc) {
     return v_int(c);
 }
 static Value bi_ct_select(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "ct_select expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "ct_select expects 3 arguments");
     int64_t cond = arg_int(vm, args, argc, 0, "ct_select");
     int64_t a = arg_int(vm, args, argc, 1, "ct_select");
     int64_t b = arg_int(vm, args, argc, 2, "ct_select");
     return v_int(cosmic_ct_select(cond, a, b));
 }
 static Value bi_secure_zero(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "secure_zero expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "secure_zero expects 1 argument");
     if (args[0].tag == V_BYTES) {
         BytesVal *b = args[0].u.bytes;
         size_t n = b->cap > b->len ? b->cap : b->len;
@@ -467,7 +584,7 @@ static Value bi_secure_zero(Vm *vm, Value *args, int argc) {
         for (size_t k = 0; k < a->len; k++) a->data[k] = 0.0;
         return v_int((int64_t)a->len);
     }
-    vm_fail(vm, "secure_zero expects a bytes argument");
+    vm_fail_or_warn(vm, "secure_zero expects a bytes argument");
     return v_int(0);
 }
 static Value bi_now_ms(Vm *vm, Value *args, int argc) {
@@ -475,7 +592,7 @@ static Value bi_now_ms(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)time(NULL) * 1000);
 }
 static Value bi_tape(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "tape expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "tape expects 1 argument");
     const char *name = arg_str(vm, args, argc, 0, "tape");
     TapeDef *t = vm_find_tape(vm->ctx, name);
     if (!t) vm_fail(vm, "tape '%s' is not declared", name);
@@ -489,7 +606,7 @@ static GuiForm *g_gui_form;
 static int g_gui_open;
 
 static Value bi_gui_load(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "gui_load expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "gui_load expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "gui_load");
     char *text = read_file_text(path, NULL);
     if (!text) vm_fail(vm, "cannot read GUI form '%s'", path);
@@ -553,20 +670,20 @@ static Value bi_gui_close(Vm *vm, Value *args, int argc) {
     return v_int(1);
 }
 static Value bi_gui_get(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "gui_get expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "gui_get expects 1 argument");
     if (!g_gui_form) vm_fail(vm, "gui_get requires gui_load first");
     const char *id = arg_str(vm, args, argc, 0, "gui_get");
     GuiControl *c = gui_form_find(g_gui_form, id);
     if (!c) vm_fail(vm, "unknown GUI control '%s'", id);
     if (g_gui_open) {
         const char *cur = gui_platform_get(id);
-        if (cur && *cur) return v_text(cur);
+        if (cur && *cur) return vm_text(vm, cur);
     }
-    return v_text(c->text ? c->text : "");
+    return vm_text(vm, c->text ? c->text : "");
 }
 static Value bi_gui_set(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "gui_set expects 2 arguments");
-    if (!g_gui_form) vm_fail(vm, "gui_set requires gui_load first");
+    if (argc != 2) vm_fail_or_warn(vm, "gui_set expects 2 arguments");
+    if (!g_gui_form) vm_fail_or_warn(vm, "gui_set requires gui_load first");
     const char *id = arg_str(vm, args, argc, 0, "gui_set");
     const char *val = arg_str(vm, args, argc, 1, "gui_set");
     GuiControl *c = gui_form_find(g_gui_form, id);
@@ -574,46 +691,46 @@ static Value bi_gui_set(Vm *vm, Value *args, int argc) {
     free(c->text);
     c->text = xstrdup(val ? val : "");
     if (g_gui_open) gui_platform_set(id, c->text);
-    return v_text(c->text);
+    return vm_text(vm, c->text);
 }
 
 /* ============================================================
  * Text builtins
  * ============================================================ */
 static Value bi_strlen(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "strlen expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "strlen expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "strlen");
     return v_int((int64_t)utf8_length(s));
 }
 static Value bi_char_at(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "char_at expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "char_at expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "char_at");
     int64_t idx = arg_int(vm, args, argc, 1, "char_at");
     size_t count = utf8_length(s);
-    if (idx < 0 || (size_t)idx >= count) vm_fail(vm, "char_at index out of range");
+    if (idx < 0 || (size_t)idx >= count) vm_fail_or_warn(vm, "char_at index out of range");
     /* 0-based codepoint index, return 1-char text */
     const char *p = s;
     for (int64_t i = 0; i < idx; i++) { unsigned char c = (unsigned char)*p; if (c < 0x80) p += 1; else if ((c & 0xE0) == 0xC0) p += 2; else if ((c & 0xF0) == 0xE0) p += 3; else p += 4; }
     unsigned char c = (unsigned char)*p;
     size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
-    return v_text(xstrndup(p, len));
+    return vm_text(vm, xstrndup(p, len));
 }
 static Value bi_chr(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "chr expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "chr expects 1 argument");
     int64_t cp = arg_int(vm, args, argc, 0, "chr");
-    if (cp < 0 || cp > 0x10FFFF) vm_fail(vm, "chr codepoint out of range");
+    if (cp < 0 || cp > 0x10FFFF) vm_fail_or_warn(vm, "chr codepoint out of range");
     char buf[8]; int n = 0;
     if (cp < 0x80) buf[n++] = (char)cp;
     else if (cp < 0x800) { buf[n++] = (char)(0xC0 | (cp >> 6)); buf[n++] = (char)(0x80 | (cp & 0x3F)); }
     else if (cp < 0x10000) { buf[n++] = (char)(0xE0 | (cp >> 12)); buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (cp & 0x3F)); }
     else { buf[n++] = (char)(0xF0 | (cp >> 18)); buf[n++] = (char)(0x80 | ((cp >> 12) & 0x3F)); buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); buf[n++] = (char)(0x80 | (cp & 0x3F)); }
     buf[n] = 0;
-    return v_text(buf);
+    return vm_text(vm, buf);
 }
 static Value bi_ord(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "ord expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "ord expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "ord");
-    if (!*s) vm_fail(vm, "ord expects a single character");
+    if (!*s) vm_fail_or_warn(vm, "ord expects a single character");
     unsigned char c = (unsigned char)s[0];
     unsigned cp;
     if (c < 0x80) cp = c;
@@ -623,30 +740,30 @@ static Value bi_ord(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)cp);
 }
 static Value bi_upper(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "upper expects 1 argument");
-    return v_text(utf8_upper(arg_str(vm, args, argc, 0, "upper")));
+    if (argc != 1) vm_fail_or_warn(vm, "upper expects 1 argument");
+    return vm_text(vm, utf8_upper(arg_str(vm, args, argc, 0, "upper")));
 }
 static Value bi_lower(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "lower expects 1 argument");
-    return v_text(utf8_lower(arg_str(vm, args, argc, 0, "lower")));
+    if (argc != 1) vm_fail_or_warn(vm, "lower expects 1 argument");
+    return vm_text(vm, utf8_lower(arg_str(vm, args, argc, 0, "lower")));
 }
 static Value bi_trim(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "trim expects 1 argument");
-    return v_text(str_trim(arg_str(vm, args, argc, 0, "trim")));
+    if (argc != 1) vm_fail_or_warn(vm, "trim expects 1 argument");
+    return vm_text(vm, str_trim(arg_str(vm, args, argc, 0, "trim")));
 }
 static Value bi_find(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "find expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "find expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "find");
     const char *sub = arg_str(vm, args, argc, 1, "find");
     const char *pos = strstr(s, sub);
     return v_int(pos ? (int64_t)(pos - s) : -1);
 }
 static Value bi_replace(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "replace expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "replace expects 3 arguments");
     const char *s = arg_str(vm, args, argc, 0, "replace");
     const char *old = arg_str(vm, args, argc, 1, "replace");
     const char *nw = arg_str(vm, args, argc, 2, "replace");
-    if (!*old) return v_text(s);
+    if (!*old) return vm_text(vm, s);
     StrBuf sb; sb_init(&sb);
     size_t ol = strlen(old);
     const char *p = s;
@@ -657,14 +774,14 @@ static Value bi_replace(Vm *vm, Value *args, int argc) {
         sb_adds(&sb, nw);
         p = hit + ol;
     }
-    return v_text(sb.data ? sb.data : "");
+    return vm_text(vm, sb.data ? sb.data : "");
 }
 static Value bi_substr_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "substr_bytes expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "substr_bytes expects 3 arguments");
     const char *s = arg_str(vm, args, argc, 0, "substr_bytes");
     int64_t start = arg_int(vm, args, argc, 1, "substr_bytes");
     int64_t len = arg_int(vm, args, argc, 2, "substr_bytes");
-    return v_text(utf8_slice_bytes(s, (long)start, (long)len));
+    return vm_text(vm, utf8_slice_bytes(s, (long)start, (long)len));
 }
 static int count_lines_of(const char *s) {
     int lines = 0;
@@ -677,25 +794,25 @@ static int count_lines_of(const char *s) {
     return lines;
 }
 static Value bi_line_count(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "line_count expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "line_count expects 1 argument");
     return v_int(count_lines_of(arg_str(vm, args, argc, 0, "line_count")));
 }
 static Value bi_line_at(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "line_at expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "line_at expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "line_at");
     int64_t idx = arg_int(vm, args, argc, 1, "line_at");
-    if (idx < 1) vm_fail(vm, "line_at index is 1-based");
+    if (idx < 1) vm_fail_or_warn(vm, "line_at index is 1-based");
     int cur = 1;
     const char *start = s;
     for (const char *p = s; ; p++) {
         if (*p == '\n' || *p == 0) {
-            if (cur == idx) return v_text(xstrndup(start, (size_t)(p - start)));
+            if (cur == idx) return vm_text(vm, xstrndup(start, (size_t)(p - start)));
             if (*p == 0) break;
             cur++;
             start = p + 1;
         }
     }
-    vm_fail(vm, "line_at index out of range");
+    vm_fail_or_warn(vm, "line_at index out of range");
     return v_none();
 }
 static int split_into(const char *s, const char *sep, char ***out) {
@@ -715,7 +832,7 @@ static int split_into(const char *s, const char *sep, char ***out) {
     return n;
 }
 static Value bi_split_count(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "split_count expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "split_count expects 2 arguments");
     char **parts = NULL;
     int n = split_into(arg_str(vm, args, argc, 0, "split_count"), arg_str(vm, args, argc, 1, "split_count"), &parts);
     for (int i = 0; i < n; i++) free(parts[i]);
@@ -723,33 +840,38 @@ static Value bi_split_count(Vm *vm, Value *args, int argc) {
     return v_int(n);
 }
 static Value bi_field(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "field expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "field expects 3 arguments");
     char **parts = NULL;
     int n = split_into(arg_str(vm, args, argc, 0, "field"), arg_str(vm, args, argc, 1, "field"), &parts);
     int64_t idx = arg_int(vm, args, argc, 2, "field");
-    Value result = v_text("");
-    if (idx < 1 || idx > n) { for (int i = 0; i < n; i++) free(parts[i]); free(parts); vm_fail(vm, "field index out of range"); }
-    result = v_text(parts[idx - 1]);
+    Value result = vm_text(vm, "");
+    if (idx < 1 || idx > n) { for (int i = 0; i < n; i++) free(parts[i]); free(parts); vm_fail_or_warn(vm, "field index out of range"); }
+    result = vm_text(vm, parts[idx - 1]);
     for (int i = 0; i < n; i++) free(parts[i]);
     free(parts);
     return result;
 }
 static Value bi_to_number(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "to_number expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "to_number expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "to_number");
     char *t = str_trim(s);
     char *end = NULL;
     errno = 0;
     long long iv = strtoll(t, &end, 10);
     if (end && *end == 0 && end != t && errno != ERANGE) { free(t); return v_int((int64_t)iv); }
+    if (end && *end == 0 && end != t && errno == ERANGE) {
+        BigInt *b = bi_from_text(t);
+        free(t);
+        return v_bigint(b);
+    }
     double dv = strtod(t, &end);
     if (end && *end == 0 && end != t) { free(t); return v_float(dv); }
     free(t);
-    vm_fail(vm, "to_number cannot parse '%s'", s);
+    vm_fail_or_warn(vm, "to_number cannot parse '%s'", s);
     return v_none();
 }
 static Value bi_count_text(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "count_text expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "count_text expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "count_text");
     const char *sub = arg_str(vm, args, argc, 1, "count_text");
     size_t sl = strlen(sub);
@@ -760,36 +882,36 @@ static Value bi_count_text(Vm *vm, Value *args, int argc) {
     return v_int(count);
 }
 static Value bi_contains_text(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "contains_text expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "contains_text expects 2 arguments");
     return v_int(strstr(arg_str(vm, args, argc, 0, "contains_text"), arg_str(vm, args, argc, 1, "contains_text")) != NULL);
 }
 static Value bi_starts_with(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "starts_with expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "starts_with expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "starts_with"), *pre = arg_str(vm, args, argc, 1, "starts_with");
     return v_int(strncmp(s, pre, strlen(pre)) == 0);
 }
 static Value bi_ends_with(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "ends_with expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "ends_with expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "ends_with"), *suf = arg_str(vm, args, argc, 1, "ends_with");
     size_t ls = strlen(s), lf = strlen(suf);
     return v_int(lf <= ls && strcmp(s + ls - lf, suf) == 0);
 }
 static Value bi_repeat_text(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "repeat_text expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "repeat_text expects 2 arguments");
     const char *s = arg_str(vm, args, argc, 0, "repeat_text");
     int64_t n = arg_int(vm, args, argc, 1, "repeat_text");
-    if (n < 0) vm_fail(vm, "repeat_text count must be non-negative");
+    if (n < 0) vm_fail_or_warn(vm, "repeat_text count must be non-negative");
     StrBuf sb; sb_init(&sb);
     for (int64_t i = 0; i < n; i++) sb_adds(&sb, s);
-    return v_text(sb.data ? sb.data : "");
+    return vm_text(vm, sb.data ? sb.data : "");
 }
 static Value bi_pad_left(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "pad_left expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "pad_left expects 3 arguments");
     const char *s = arg_str(vm, args, argc, 0, "pad_left");
     int64_t width = arg_int(vm, args, argc, 1, "pad_left");
     const char *fill = arg_str(vm, args, argc, 2, "pad_left");
     size_t len = utf8_length(s), flen = utf8_length(fill);
-    if (flen == 0 || (int64_t)len >= width) return v_text(s);
+    if (flen == 0 || (int64_t)len >= width) return vm_text(vm, s);
     StrBuf sb; sb_init(&sb);
     int64_t need = width - (int64_t)len;
     while (need > 0) { sb_adds(&sb, fill); need -= (int64_t)flen; }
@@ -813,15 +935,15 @@ static Value bi_pad_left(Vm *vm, Value *args, int argc) {
     (void)pc;
     strcat(result, s);
     free(padded);
-    return v_text(result);
+    return vm_text(vm, result);
 }
 static Value bi_pad_right(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "pad_right expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "pad_right expects 3 arguments");
     const char *s = arg_str(vm, args, argc, 0, "pad_right");
     int64_t width = arg_int(vm, args, argc, 1, "pad_right");
     const char *fill = arg_str(vm, args, argc, 2, "pad_right");
     size_t len = utf8_length(s), flen = utf8_length(fill);
-    if (flen == 0 || (int64_t)len >= width) return v_text(s);
+    if (flen == 0 || (int64_t)len >= width) return vm_text(vm, s);
     StrBuf sb; sb_init(&sb);
     sb_adds(&sb, s);
     int64_t need = width - (int64_t)len;
@@ -836,23 +958,23 @@ static Value bi_pad_right(Vm *vm, Value *args, int argc) {
         size_t bl = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
         p += bl; count++;
     }
-    return v_text(xstrndup(tmp, (size_t)(p - tmp)));
+    return vm_text(vm, xstrndup(tmp, (size_t)(p - tmp)));
 }
 static Value bi_text_concat(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "text_concat expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "text_concat expects 2 arguments");
     char *a = v_to_string(&args[0], vm->precision);
     char *b = v_to_string(&args[1], vm->precision);
     StrBuf sb; sb_init(&sb);
     sb_adds(&sb, a); sb_adds(&sb, b);
     free(a); free(b);
-    return v_text(sb.data ? sb.data : "");
+    return vm_text(vm, sb.data ? sb.data : "");
 }
 static Value builtin_to_text(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "to_text expects 1 argument");
-    return v_text(v_to_string(&args[0], vm->precision));
+    if (argc != 1) vm_fail_or_warn(vm, "to_text expects 1 argument");
+    return vm_text(vm, v_to_string(&args[0], vm->precision));
 }
 static Value bi_text_join(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "text_join expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "text_join expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "text_join");
     const char *sep = arg_str(vm, args, argc, 1, "text_join");
     StrBuf sb; sb_init(&sb);
@@ -862,17 +984,17 @@ static Value bi_text_join(Vm *vm, Value *args, int argc) {
         sb_adds(&sb, s);
         free(s);
     }
-    return v_text(sb.data ? sb.data : "");
+    return vm_text(vm, sb.data ? sb.data : "");
 }
 static Value bi_read_text(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "read_text expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "read_text expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "read_text");
     char *text = read_file_text(path, NULL);
     if (!text) vm_fail(vm, "cannot read '%s'", path);
-    return v_text(text);
+    return vm_text(vm, text);
 }
 static Value bi_write_text(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "write_text expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "write_text expects 2 arguments");
     const char *path = arg_str(vm, args, argc, 0, "write_text");
     const char *text = arg_str(vm, args, argc, 1, "write_text");
     if (write_file_text(path, text, strlen(text)) != 0) vm_fail(vm, "cannot write '%s'", path);
@@ -894,10 +1016,10 @@ static Value bi_array_len(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)a->len);
 }
 static Value bi_array_at(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "array_at expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "array_at expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "array_at");
     int64_t i = arg_int(vm, args, argc, 1, "array_at");
-    if (i < 0 || (size_t)i >= a->len) vm_fail(vm, "array_at index out of range");
+    if (i < 0 || (size_t)i >= a->len) vm_fail_or_warn(vm, "array_at index out of range");
     return v_float(a->data[i]);
 }
 static Value bi_array_sum(Vm *vm, Value *args, int argc) {
@@ -907,7 +1029,7 @@ static Value bi_array_sum(Vm *vm, Value *args, int argc) {
     return v_float(s);
 }
 static Value bi_array_push(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "array_push expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "array_push expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "array_push");
     double v = arg_num(vm, args, argc, 1, "array_push");
     a->data = xrealloc(a->data, (a->len + 1) * sizeof(double));
@@ -916,19 +1038,19 @@ static Value bi_array_push(Vm *vm, Value *args, int argc) {
     return args[0];
 }
 static Value bi_array_set(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "array_set expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "array_set expects 3 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "array_set");
     int64_t i = arg_int(vm, args, argc, 1, "array_set");
     double v = arg_num(vm, args, argc, 2, "array_set");
-    if (i < 0 || (size_t)i >= a->len) vm_fail(vm, "array_set index out of range");
+    if (i < 0 || (size_t)i >= a->len) vm_fail_or_warn(vm, "array_set index out of range");
     a->data[i] = v;
     return args[0];
 }
 static Value bi_array_fill(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "array_fill expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "array_fill expects 2 arguments");
     int64_t n = arg_int(vm, args, argc, 0, "array_fill");
     double v = arg_num(vm, args, argc, 1, "array_fill");
-    if (n < 0 || n > 10000000) vm_fail(vm, "array_fill size out of range");
+    if (n < 0 || n > 10000000) vm_fail_or_warn(vm, "array_fill size out of range");
     ArrayVal *a = array_new((size_t)n);
     for (int64_t i = 0; i < n; i++) a->data[i] = v;
     return v_array(a);
@@ -958,30 +1080,30 @@ static Value bi_reverse_array(Vm *vm, Value *args, int argc) {
     return v_array(c);
 }
 static Value bi_array_index_of(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "array_index_of expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "array_index_of expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "array_index_of");
     double v = arg_num(vm, args, argc, 1, "array_index_of");
     for (size_t i = 0; i < a->len; i++) if (a->data[i] == v) return v_int((int64_t)i);
     return v_int(-1);
 }
 static Value bi_dot(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "dot expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "dot expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "dot"), *b = arg_arr(vm, args, argc, 1, "dot");
-    if (a->len != b->len) vm_fail(vm, "dot requires arrays of equal length");
+    if (a->len != b->len) vm_fail_or_warn(vm, "dot requires arrays of equal length");
     double s = 0;
     for (size_t i = 0; i < a->len; i++) s += a->data[i] * b->data[i];
     return v_float(s);
 }
 static Value bi_mean(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "mean");
-    if (a->len == 0) vm_fail(vm, "mean requires a non-empty array");
+    if (a->len == 0) vm_fail_or_warn(vm, "mean requires a non-empty array");
     double s = 0;
     for (size_t i = 0; i < a->len; i++) s += a->data[i];
     return v_float(s / (double)a->len);
 }
 static Value bi_std(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "std");
-    if (a->len == 0) vm_fail(vm, "std requires a non-empty array");
+    if (a->len == 0) vm_fail_or_warn(vm, "std requires a non-empty array");
     double s = 0;
     for (size_t i = 0; i < a->len; i++) s += a->data[i];
     double m = s / (double)a->len;
@@ -991,21 +1113,21 @@ static Value bi_std(Vm *vm, Value *args, int argc) {
 }
 static Value bi_min(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "min");
-    if (a->len == 0) vm_fail(vm, "min requires a non-empty array");
+    if (a->len == 0) vm_fail_or_warn(vm, "min requires a non-empty array");
     double m = a->data[0];
     for (size_t i = 1; i < a->len; i++) if (a->data[i] < m) m = a->data[i];
     return v_float(m);
 }
 static Value bi_max(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "max");
-    if (a->len == 0) vm_fail(vm, "max requires a non-empty array");
+    if (a->len == 0) vm_fail_or_warn(vm, "max requires a non-empty array");
     double m = a->data[0];
     for (size_t i = 1; i < a->len; i++) if (a->data[i] > m) m = a->data[i];
     return v_float(m);
 }
 static Value bi_median(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "median");
-    if (a->len == 0) vm_fail(vm, "median requires a non-empty array");
+    if (a->len == 0) vm_fail_or_warn(vm, "median requires a non-empty array");
     double *tmp = xmalloc(a->len * sizeof(double));
     memcpy(tmp, a->data, a->len * sizeof(double));
     qsort(tmp, a->len, sizeof(double), cmp_double);
@@ -1017,7 +1139,7 @@ static Value bi_median(Vm *vm, Value *args, int argc) {
 }
 static Value bi_variance(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "variance");
-    if (a->len == 0) vm_fail(vm, "variance requires a non-empty array");
+    if (a->len == 0) vm_fail_or_warn(vm, "variance requires a non-empty array");
     double s = 0;
     for (size_t i = 0; i < a->len; i++) s += a->data[i];
     double m = s / (double)a->len;
@@ -1026,9 +1148,9 @@ static Value bi_variance(Vm *vm, Value *args, int argc) {
     return v_float(v / (double)a->len);
 }
 static Value bi_correlation(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "correlation expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "correlation expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "correlation"), *b = arg_arr(vm, args, argc, 1, "correlation");
-    if (a->len != b->len || a->len == 0) vm_fail(vm, "correlation requires equal non-empty arrays");
+    if (a->len != b->len || a->len == 0) vm_fail_or_warn(vm, "correlation requires equal non-empty arrays");
     double ma = 0, mb = 0;
     for (size_t i = 0; i < a->len; i++) { ma += a->data[i]; mb += b->data[i]; }
     ma /= (double)a->len; mb /= (double)a->len;
@@ -1037,15 +1159,15 @@ static Value bi_correlation(Vm *vm, Value *args, int argc) {
         double x = a->data[i] - ma, y = b->data[i] - mb;
         num += x * y; da += x * x; db += y * y;
     }
-    if (da == 0 || db == 0) vm_fail(vm, "correlation requires non-constant arrays");
+    if (da == 0 || db == 0) vm_fail_or_warn(vm, "correlation requires non-constant arrays");
     return v_float(num / sqrt(da * db));
 }
 static Value bi_percentile(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "percentile expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "percentile expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "percentile");
     double p = arg_num(vm, args, argc, 1, "percentile");
-    if (a->len == 0) vm_fail(vm, "percentile requires a non-empty array");
-    if (p < 0 || p > 100) vm_fail(vm, "percentile requires p in 0..100");
+    if (a->len == 0) vm_fail_or_warn(vm, "percentile requires a non-empty array");
+    if (p < 0 || p > 100) vm_fail_or_warn(vm, "percentile requires p in 0..100");
     double *tmp = xmalloc(a->len * sizeof(double));
     memcpy(tmp, a->data, a->len * sizeof(double));
     qsort(tmp, a->len, sizeof(double), cmp_double);
@@ -1057,21 +1179,21 @@ static Value bi_percentile(Vm *vm, Value *args, int argc) {
     return v_float(r);
 }
 static Value bi_trapz(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "trapz expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "trapz expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "trapz");
     double h = arg_num(vm, args, argc, 1, "trapz");
-    if (h <= 0) vm_fail(vm, "trapz requires h > 0");
-    if (a->len < 2) vm_fail(vm, "trapz requires at least 2 samples");
+    if (h <= 0) vm_fail_or_warn(vm, "trapz requires h > 0");
+    if (a->len < 2) vm_fail_or_warn(vm, "trapz requires at least 2 samples");
     double s = 0;
     for (size_t i = 0; i + 1 < a->len; i++) s += (a->data[i] + a->data[i + 1]) / 2.0;
     return v_float(s * h);
 }
 static Value bi_simpson(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "simpson expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "simpson expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "simpson");
     double h = arg_num(vm, args, argc, 1, "simpson");
-    if (h <= 0) vm_fail(vm, "simpson requires h > 0");
-    if (a->len < 3 || a->len % 2 == 0) vm_fail(vm, "simpson requires an odd number of samples (at least 3)");
+    if (h <= 0) vm_fail_or_warn(vm, "simpson requires h > 0");
+    if (a->len < 3 || a->len % 2 == 0) vm_fail_or_warn(vm, "simpson requires an odd number of samples (at least 3)");
     double s = a->data[0] + a->data[a->len - 1];
     for (size_t i = 1; i + 1 < a->len; i++) s += (i % 2 ? 4.0 : 2.0) * a->data[i];
     return v_float(s * h / 3.0);
@@ -1082,7 +1204,7 @@ static Value bi_simpson(Vm *vm, Value *args, int argc) {
  * ============================================================ */
 static ArrayVal *need_matrix(Vm *vm, Value *args, int argc, int i, const char *who) {
     ArrayVal *a = arg_arr(vm, args, argc, i, who);
-    if (!a->is_matrix) vm_fail(vm, "%s expects a matrix argument", who);
+    if (!a->is_matrix) vm_fail_or_warn(vm, "%s expects a matrix argument", who);
     return a;
 }
 static Value bi_matrix_rows(Vm *vm, Value *args, int argc) {
@@ -1094,24 +1216,90 @@ static Value bi_matrix_cols(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)a->cols);
 }
 static Value bi_matrix_at(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "matrix_at expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "matrix_at expects 3 arguments");
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix_at");
     int64_t r = arg_int(vm, args, argc, 1, "matrix_at"), c = arg_int(vm, args, argc, 2, "matrix_at");
-    if (r < 0 || (size_t)r >= a->rows || c < 0 || (size_t)c >= a->cols) vm_fail(vm, "matrix_at index out of range");
+    if (r < 0 || (size_t)r >= a->rows || c < 0 || (size_t)c >= a->cols) vm_fail_or_warn(vm, "matrix_at index out of range");
     return v_float(a->data[(size_t)r * a->cols + (size_t)c]);
 }
+/* v22: matrix multiply kernel.  All variants accumulate each C[i][j] over k
+ * in ascending order (exactly like the naive i-j-k loop), so default results
+ * remain bit-identical; FMA is only used when #%fma = on. */
+static void matmul_scalar(double *__restrict c, const double *__restrict a,
+                          const double *__restrict b, size_t rows, size_t inner, size_t cols) {
+    for (size_t i = 0; i < rows; i++) {
+        double *ci = c + i * cols;
+        for (size_t j = 0; j < cols; j++) ci[j] = 0.0;
+        for (size_t k = 0; k < inner; k++) {
+            double aik = a[i * inner + k];
+            const double *bk = b + k * cols;
+            for (size_t j = 0; j < cols; j++) ci[j] += aik * bk[j];
+        }
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static void matmul_avx2(double *__restrict c, const double *__restrict a,
+                        const double *__restrict b, size_t rows, size_t inner, size_t cols) {
+    for (size_t i = 0; i < rows; i++) {
+        double *ci = c + i * cols;
+        for (size_t j = 0; j < cols; j++) ci[j] = 0.0;
+        for (size_t k = 0; k < inner; k++) {
+            __m256d va = _mm256_set1_pd(a[i * inner + k]);
+            const double *bk = b + k * cols;
+            size_t j = 0;
+            for (; j + 4 <= cols; j += 4) {
+                __m256d vb = _mm256_loadu_pd(bk + j);
+                __m256d vc = _mm256_loadu_pd(ci + j);
+                vc = _mm256_add_pd(vc, _mm256_mul_pd(va, vb));
+                _mm256_storeu_pd(ci + j, vc);
+            }
+            for (; j < cols; j++) ci[j] += a[i * inner + k] * bk[j];
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void matmul_avx2_fma(double *__restrict c, const double *__restrict a,
+                            const double *__restrict b, size_t rows, size_t inner, size_t cols) {
+    for (size_t i = 0; i < rows; i++) {
+        double *ci = c + i * cols;
+        for (size_t j = 0; j < cols; j++) ci[j] = 0.0;
+        for (size_t k = 0; k < inner; k++) {
+            __m256d va = _mm256_set1_pd(a[i * inner + k]);
+            const double *bk = b + k * cols;
+            size_t j = 0;
+            for (; j + 4 <= cols; j += 4) {
+                __m256d vb = _mm256_loadu_pd(bk + j);
+                __m256d vc = _mm256_loadu_pd(ci + j);
+                vc = _mm256_fmadd_pd(va, vb, vc);
+                _mm256_storeu_pd(ci + j, vc);
+            }
+            for (; j < cols; j++) ci[j] += a[i * inner + k] * bk[j];
+        }
+    }
+}
+#endif
+
 static Value bi_matrix_mul(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "matrix_mul expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "matrix_mul expects 2 arguments");
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix_mul"), *b = need_matrix(vm, args, argc, 1, "matrix_mul");
-    if (a->cols != b->rows) vm_fail(vm, "matrix_mul dimensions do not match");
+    if (a->cols != b->rows) vm_fail_or_warn(vm, "matrix_mul dimensions do not match");
     ArrayVal *r = array_new(a->rows * b->cols);
     r->rows = a->rows; r->cols = b->cols; r->is_matrix = 1;
-    for (size_t i = 0; i < a->rows; i++)
-        for (size_t j = 0; j < b->cols; j++) {
-            double s = 0;
-            for (size_t k = 0; k < a->cols; k++) s += a->data[i * a->cols + k] * b->data[k * b->cols + j];
-            r->data[i * b->cols + j] = s;
-        }
+#if defined(__x86_64__) || defined(_M_X64)
+    int tier = cosmic_cpu_host_tier();
+    if (tier >= COSMIC_CPU_V2 && a->cols >= 8 && a->rows * a->cols * b->cols >= 4096) {
+        if (vm->fma_allowed && tier >= COSMIC_CPU_V2A)
+            matmul_avx2_fma(r->data, a->data, b->data, a->rows, a->cols, b->cols);
+        else
+            matmul_avx2(r->data, a->data, b->data, a->rows, a->cols, b->cols);
+    } else
+#endif
+    {
+        matmul_scalar(r->data, a->data, b->data, a->rows, a->cols, b->cols);
+    }
     return v_array(r);
 }
 static Value bi_matrix_transpose(Vm *vm, Value *args, int argc) {
@@ -1152,35 +1340,35 @@ static ArrayVal *matrix_inverse(ArrayVal *m, int order) {
 static Value bi_matrix2_inverse(Vm *vm, Value *args, int argc) {
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix2_inverse");
     ArrayVal *inv = matrix_inverse(a, 2);
-    if (!inv) vm_fail(vm, "matrix2_inverse requires an invertible 2x2 matrix");
+    if (!inv) vm_fail_or_warn(vm, "matrix2_inverse requires an invertible 2x2 matrix");
     return v_array(inv);
 }
 static Value bi_matrix3_inverse(Vm *vm, Value *args, int argc) {
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix3_inverse");
     ArrayVal *inv = matrix_inverse(a, 3);
-    if (!inv) vm_fail(vm, "matrix3_inverse requires an invertible 3x3 matrix");
+    if (!inv) vm_fail_or_warn(vm, "matrix3_inverse requires an invertible 3x3 matrix");
     return v_array(inv);
 }
 static Value bi_matrix2_det(Vm *vm, Value *args, int argc) {
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix2_det");
-    if (a->rows != 2 || a->cols != 2) vm_fail(vm, "matrix2_det requires a 2x2 matrix");
+    if (a->rows != 2 || a->cols != 2) vm_fail_or_warn(vm, "matrix2_det requires a 2x2 matrix");
     return v_float(a->data[0] * a->data[3] - a->data[1] * a->data[2]);
 }
 static Value bi_matrix2_mul_entry(Vm *vm, Value *args, int argc) {
-    if (argc != 4) vm_fail(vm, "matrix2_mul_entry expects 4 arguments");
+    if (argc != 4) vm_fail_or_warn(vm, "matrix2_mul_entry expects 4 arguments");
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix2_mul_entry"), *b = need_matrix(vm, args, argc, 1, "matrix2_mul_entry");
     int64_t r = arg_int(vm, args, argc, 2, "matrix2_mul_entry"), c = arg_int(vm, args, argc, 3, "matrix2_mul_entry");
-    if (a->rows != 2 || a->cols != 2 || b->rows != 2 || b->cols != 2) vm_fail(vm, "matrix2_mul_entry requires 2x2 matrices");
-    if (r < 0 || r > 1 || c < 0 || c > 1) vm_fail(vm, "matrix2_mul_entry index must be 0 or 1");
+    if (a->rows != 2 || a->cols != 2 || b->rows != 2 || b->cols != 2) vm_fail_or_warn(vm, "matrix2_mul_entry requires 2x2 matrices");
+    if (r < 0 || r > 1 || c < 0 || c > 1) vm_fail_or_warn(vm, "matrix2_mul_entry index must be 0 or 1");
     double s = 0;
     for (int k = 0; k < 2; k++) s += a->data[(size_t)r * 2 + k] * b->data[k * 2 + (size_t)c];
     return v_float(s);
 }
 static Value bi_solve_linear(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "solve_linear expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "solve_linear expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "solve_linear"), *b = arg_arr(vm, args, argc, 1, "solve_linear");
     size_t n = b->len;
-    if (n == 0 || a->rows != n || a->cols != n) vm_fail(vm, "solve_linear requires a square matrix and matching vector");
+    if (n == 0 || a->rows != n || a->cols != n) vm_fail_or_warn(vm, "solve_linear requires a square matrix and matching vector");
     double mat[64][65];
     if (n > 64) vm_fail(vm, "solve_linear matrix too large");
     for (size_t i = 0; i < n; i++) {
@@ -1190,7 +1378,7 @@ static Value bi_solve_linear(Vm *vm, Value *args, int argc) {
     for (size_t col = 0; col < n; col++) {
         size_t pivot = col;
         for (size_t r = col + 1; r < n; r++) if (fabs(mat[r][col]) > fabs(mat[pivot][col])) pivot = r;
-        if (fabs(mat[pivot][col]) < 1e-12) vm_fail(vm, "solve_linear: singular matrix");
+        if (fabs(mat[pivot][col]) < 1e-12) vm_fail_or_warn(vm, "solve_linear: singular matrix");
         if (pivot != col) for (size_t j = 0; j <= n; j++) { double t = mat[col][j]; mat[col][j] = mat[pivot][j]; mat[pivot][j] = t; }
         double d = mat[col][col];
         for (size_t j = col; j <= n; j++) mat[col][j] /= d;
@@ -1225,34 +1413,34 @@ static Value bi_bytes_len(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)b->len);
 }
 static Value bi_bytes_get(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_get expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_get expects 2 arguments");
     if (args[0].tag == V_ARRAY) {
         int64_t i = arg_int(vm, args, argc, 1, "bytes_get");
-        if (i < 0 || (size_t)i >= args[0].u.arr->len) vm_fail(vm, "bytes_get index out of range");
+        if (i < 0 || (size_t)i >= args[0].u.arr->len) vm_fail_or_warn(vm, "bytes_get index out of range");
         return v_int((int64_t)args[0].u.arr->data[i]);
     }
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_get");
     int64_t i = arg_int(vm, args, argc, 1, "bytes_get");
-    if (i < 0 || (size_t)i >= b->len) vm_fail(vm, "bytes_get index out of range");
+    if (i < 0 || (size_t)i >= b->len) vm_fail_or_warn(vm, "bytes_get index out of range");
     return v_int(b->data[i]);
 }
 static Value bi_bytes_set(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "bytes_set expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "bytes_set expects 3 arguments");
     if (args[0].tag == V_ARRAY) {
         int64_t i = arg_int(vm, args, argc, 1, "bytes_set");
         int64_t v = arg_int(vm, args, argc, 2, "bytes_set");
-        if (i < 0 || (size_t)i >= args[0].u.arr->len) vm_fail(vm, "bytes_set index out of range");
+        if (i < 0 || (size_t)i >= args[0].u.arr->len) vm_fail_or_warn(vm, "bytes_set index out of range");
         args[0].u.arr->data[i] = (double)v;
         return v_int(v);
     }
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_set");
     int64_t i = arg_int(vm, args, argc, 1, "bytes_set"), v = arg_int(vm, args, argc, 2, "bytes_set");
-    if (i < 0 || (size_t)i >= b->len) vm_fail(vm, "bytes_set index out of range");
+    if (i < 0 || (size_t)i >= b->len) vm_fail_or_warn(vm, "bytes_set index out of range");
     b->data[i] = (unsigned char)(v & 0xFF);
     return args[0];
 }
 static Value bi_bytes_from_str(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "bytes_from_str expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "bytes_from_str expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "bytes_from_str");
     BytesVal *b = xcalloc(1, sizeof(BytesVal));
     b->len = strlen(s);
@@ -1261,19 +1449,19 @@ static Value bi_bytes_from_str(Vm *vm, Value *args, int argc) {
     return v_bytes(b);
 }
 static Value bi_str_from_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "str_from_bytes expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "str_from_bytes expects 1 argument");
     if (args[0].tag == V_BYTES) {
         BytesVal *b = args[0].u.bytes;
-        return v_text(xstrndup((const char *)b->data, b->len));
+        return vm_text(vm, xstrndup((const char *)b->data, b->len));
     }
     if (args[0].tag == V_ARRAY) {
         ArrayVal *a = args[0].u.arr;
         char *buf = xmalloc(a->len + 1);
         for (size_t i = 0; i < a->len; i++) buf[i] = (char)((int)a->data[i] & 0xFF);
         buf[a->len] = 0;
-        return v_text(buf);
+        return vm_text(vm, buf);
     }
-    vm_fail(vm, "str_from_bytes expects bytes");
+    vm_fail_or_warn(vm, "str_from_bytes expects bytes");
     return v_none();
 }
 
@@ -1282,17 +1470,42 @@ static Value bi_str_from_bytes(Vm *vm, Value *args, int argc) {
  * ============================================================ */
 static Value bi_args_count(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "args_count expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "args_count expects no arguments");
     return v_int((int64_t)vm->prog_argc);
 }
 static Value bi_args_at(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "args_at expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "args_at expects 1 argument");
     int64_t i = arg_int(vm, args, argc, 0, "args_at");
-    if (i < 0 || i >= (int64_t)vm->prog_argc) vm_fail(vm, "args_at index out of range");
-    return v_text(vm->prog_argv[i]);
+    if (i < 0 || i >= (int64_t)vm->prog_argc) vm_fail_or_warn(vm, "args_at index out of range");
+    return vm_text(vm, vm->prog_argv[i]);
+}
+static Value bi_warnings_count(Vm *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vm_fail_or_warn(vm, "warnings_count expects no arguments");
+    return v_int((int64_t)vm->nwarnings);
+}
+static Value bi_warnings_get(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "warnings_get expects 1 argument");
+    int64_t i = arg_int(vm, args, argc, 0, "warnings_get");
+    if (i < 0 || i >= (int64_t)vm->nwarnings) return v_none();
+    return vm_text(vm, vm->warnings[i].message);
+}
+static Value bi_warnings_last(Vm *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vm_fail_or_warn(vm, "warnings_last expects no arguments");
+    if (vm->nwarnings <= 0) return v_none();
+    return vm_text(vm, vm->warnings[vm->nwarnings - 1].message);
+}
+static Value bi_warnings_clear(Vm *vm, Value *args, int argc) {
+    (void)args;
+    if (argc != 0) vm_fail_or_warn(vm, "warnings_clear expects no arguments");
+    for (int i = 0; i < vm->nwarnings; i++) free(vm->warnings[i].message);
+    vm->nwarnings = 0;
+    vm->warnings_dropped = 0;
+    return v_none();
 }
 static Value bi_read_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "read_bytes expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "read_bytes expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "read_bytes");
     FILE *f = fopen(path, "rb");
     if (!f) vm_fail(vm, "cannot read '%s'", path);
@@ -1314,7 +1527,7 @@ static Value bi_read_bytes(Vm *vm, Value *args, int argc) {
     return v_bytes(b);
 }
 static Value bi_write_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "write_bytes expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "write_bytes expects 2 arguments");
     const char *path = arg_str(vm, args, argc, 0, "write_bytes");
     BytesVal *b = arg_bytes(vm, args, argc, 1, "write_bytes");
     FILE *f = fopen(path, "wb");
@@ -1323,10 +1536,36 @@ static Value bi_write_bytes(Vm *vm, Value *args, int argc) {
     if (fclose(f) != 0) vm_fail(vm, "cannot write '%s'", path);
     return v_int((int64_t)b->len);
 }
+/* v22: internal helper used by the self-hosted compiler to append the same
+ * TYP1 analysis blob the C front-end emits. */
+static Value bi_cbc2_types(Vm *vm, Value *args, int argc) {
+    if (argc != 1) {
+        vm_fail_or_warn(vm, "__cbc2_types expects 1 argument");
+        return v_none();
+    }
+    BytesVal *b = arg_bytes(vm, args, argc, 0, "__cbc2_types");
+    if (!b) return v_none();
+    unsigned char *out = NULL;
+    size_t out_len = 0;
+    char *err = NULL;
+    if (typeinfo_attach_cbc2(b->data, b->len, &out, &out_len, &err) != 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%s", err ? err : "type analysis failed");
+        free(err);
+        vm_fail(vm, "__cbc2_types: %s", msg);
+        return v_none();
+    }
+    BytesVal *nb = (BytesVal *)xcalloc(1, sizeof(BytesVal));
+    nb->data = out;
+    nb->len = out_len;
+    nb->cap = out_len;
+    return v_bytes(nb);
+}
+
 static Value bi_bytes_alloc(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "bytes_alloc expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "bytes_alloc expects 1 argument");
     int64_t n = arg_int(vm, args, argc, 0, "bytes_alloc");
-    if (n < 0) vm_fail(vm, "bytes_alloc expects a non-negative size");
+    if (n < 0) vm_fail_or_warn(vm, "bytes_alloc expects a non-negative size");
     if (n > (int64_t)(256u * 1024u * 1024u)) vm_fail(vm, "bytes_alloc size is too large");
     BytesVal *b = xcalloc(1, sizeof(BytesVal));
     b->len = (size_t)n;
@@ -1335,10 +1574,10 @@ static Value bi_bytes_alloc(Vm *vm, Value *args, int argc) {
     return v_bytes(b);
 }
 static Value bi_bytes_resize(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_resize expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_resize expects 2 arguments");
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_resize");
     int64_t n = arg_int(vm, args, argc, 1, "bytes_resize");
-    if (n < 0) vm_fail(vm, "bytes_resize expects a non-negative size");
+    if (n < 0) vm_fail_or_warn(vm, "bytes_resize expects a non-negative size");
     if (n > (int64_t)(256u * 1024u * 1024u)) vm_fail(vm, "bytes_resize size is too large");
     bytes_reserve(b, (size_t)n);
     if ((size_t)n > b->len) memset(b->data + b->len, 0, (size_t)n - b->len);
@@ -1346,17 +1585,17 @@ static Value bi_bytes_resize(Vm *vm, Value *args, int argc) {
     return args[0];
 }
 static Value bi_bytes_append(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_append expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_append expects 2 arguments");
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_append");
     int64_t v = arg_int(vm, args, argc, 1, "bytes_append");
-    if (v < 0 || v > 255) vm_fail(vm, "bytes values must be integers in 0..255");
+    if (v < 0 || v > 255) vm_fail_or_warn(vm, "bytes values must be integers in 0..255");
     if (b->len > (size_t)(256u * 1024u * 1024u)) vm_fail(vm, "bytes buffer is too large");
     bytes_reserve(b, b->len + 1);
     b->data[b->len++] = (unsigned char)v;
     return args[0];
 }
 static Value bi_file_exists(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "file_exists expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "file_exists expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "file_exists");
     FILE *f = fopen(path, "rb");
     if (!f) return v_int(0);
@@ -1364,15 +1603,15 @@ static Value bi_file_exists(Vm *vm, Value *args, int argc) {
     return v_int(1);
 }
 static Value bi_sha256_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha256_hex expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha256_hex expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha256_hex", 1);
     unsigned char digest[32];
     cosmic_sha256(d.data, d.len, digest);
     bin_release(&d);
-    return bytes_hex_text(digest, 32);
+    return bytes_hex_text(vm, digest, 32);
 }
 static Value bi_sha256(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha256 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha256 expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha256", 1);
     unsigned char digest[32];
     cosmic_sha256(d.data, d.len, digest);
@@ -1380,7 +1619,7 @@ static Value bi_sha256(Vm *vm, Value *args, int argc) {
     return bytes_new(digest, 32);
 }
 static Value bi_sha512(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha512 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha512 expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha512", 1);
     unsigned char digest[64];
     cosmic_sha512(d.data, d.len, digest);
@@ -1388,15 +1627,15 @@ static Value bi_sha512(Vm *vm, Value *args, int argc) {
     return bytes_new(digest, 64);
 }
 static Value bi_sha512_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha512_hex expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha512_hex expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha512_hex", 1);
     unsigned char digest[64];
     cosmic_sha512(d.data, d.len, digest);
     bin_release(&d);
-    return bytes_hex_text(digest, 64);
+    return bytes_hex_text(vm, digest, 64);
 }
 static Value bi_sha3_256(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha3_256 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha3_256 expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha3_256", 1);
     unsigned char digest[32];
     cosmic_sha3_256(d.data, d.len, digest);
@@ -1404,15 +1643,15 @@ static Value bi_sha3_256(Vm *vm, Value *args, int argc) {
     return bytes_new(digest, 32);
 }
 static Value bi_sha3_256_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "sha3_256_hex expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "sha3_256_hex expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "sha3_256_hex", 1);
     unsigned char digest[32];
     cosmic_sha3_256(d.data, d.len, digest);
     bin_release(&d);
-    return bytes_hex_text(digest, 32);
+    return bytes_hex_text(vm, digest, 32);
 }
 static Value bi_hmac_sha256(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "hmac_sha256 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "hmac_sha256 expects 2 arguments");
     BinArg key = bin_arg(vm, args, argc, 0, "hmac_sha256", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "hmac_sha256", 1);
     unsigned char mac[32];
@@ -1424,19 +1663,19 @@ static Value bi_hmac_sha256(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_hmac_sha256_hex(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "hmac_sha256_hex expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "hmac_sha256_hex expects 2 arguments");
     BinArg key = bin_arg(vm, args, argc, 0, "hmac_sha256_hex", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "hmac_sha256_hex", 1);
     unsigned char mac[32];
     cosmic_hmac_sha256(key.data, key.len, msg.data, msg.len, mac);
     bin_release(&key);
     bin_release(&msg);
-    Value v = bytes_hex_text(mac, 32);
+    Value v = bytes_hex_text(vm, mac, 32);
     cosmic_secure_zero(mac, sizeof mac);
     return v;
 }
 static Value bi_hmac_sha256_verify(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "hmac_sha256_verify expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "hmac_sha256_verify expects 3 arguments");
     BinArg key = bin_arg(vm, args, argc, 0, "hmac_sha256_verify", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "hmac_sha256_verify", 1);
     BinArg tag = bin_arg(vm, args, argc, 2, "hmac_sha256_verify", 0);
@@ -1451,12 +1690,12 @@ static Value bi_hmac_sha256_verify(Vm *vm, Value *args, int argc) {
     return v_int(ok);
 }
 static Value bi_hkdf_sha256(Vm *vm, Value *args, int argc) {
-    if (argc != 4) vm_fail(vm, "hkdf_sha256 expects 4 arguments");
+    if (argc != 4) vm_fail_or_warn(vm, "hkdf_sha256 expects 4 arguments");
     BinArg ikm = bin_arg(vm, args, argc, 0, "hkdf_sha256", 1);
     BinArg salt = bin_arg(vm, args, argc, 1, "hkdf_sha256", 1);
     BinArg info = bin_arg(vm, args, argc, 2, "hkdf_sha256", 1);
     int64_t outlen = arg_int(vm, args, argc, 3, "hkdf_sha256");
-    if (outlen < 0 || outlen > 255 * 32) vm_fail(vm, "hkdf_sha256 length out of range");
+    if (outlen < 0 || outlen > 255 * 32) vm_fail_or_warn(vm, "hkdf_sha256 length out of range");
     unsigned char *out = (unsigned char *)xcalloc((size_t)(outlen ? outlen : 1), 1);
     if (outlen > 0 && cosmic_hkdf_sha256(ikm.data, ikm.len, salt.data, salt.len, info.data, info.len, out, (size_t)outlen) != 0) {
         free(out);
@@ -1471,13 +1710,13 @@ static Value bi_hkdf_sha256(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_pbkdf2_sha256(Vm *vm, Value *args, int argc) {
-    if (argc != 4) vm_fail(vm, "pbkdf2_sha256 expects 4 arguments");
+    if (argc != 4) vm_fail_or_warn(vm, "pbkdf2_sha256 expects 4 arguments");
     BinArg pw = bin_arg(vm, args, argc, 0, "pbkdf2_sha256", 1);
     BinArg salt = bin_arg(vm, args, argc, 1, "pbkdf2_sha256", 1);
     int64_t iterations = arg_int(vm, args, argc, 2, "pbkdf2_sha256");
     int64_t dklen = arg_int(vm, args, argc, 3, "pbkdf2_sha256");
-    if (iterations < 1 || iterations > 10000000) vm_fail(vm, "pbkdf2_sha256 iterations out of range");
-    if (dklen < 1 || dklen > 4096) vm_fail(vm, "pbkdf2_sha256 dklen out of range");
+    if (iterations < 1 || iterations > 10000000) vm_fail_or_warn(vm, "pbkdf2_sha256 iterations out of range");
+    if (dklen < 1 || dklen > 4096) vm_fail_or_warn(vm, "pbkdf2_sha256 dklen out of range");
     unsigned char out[4096];
     cosmic_pbkdf2_sha256(pw.data, pw.len, salt.data, salt.len, (uint32_t)iterations, out, (size_t)dklen);
     Value v = bytes_new(out, (size_t)dklen);
@@ -1490,7 +1729,7 @@ static Value bi_pbkdf2_sha256(Vm *vm, Value *args, int argc) {
 enum { AEAD_CHACHA = 0, AEAD_XCHACHA = 1, AEAD_AES128 = 2, AEAD_AES256 = 3 };
 
 static Value aead_encrypt_impl(Vm *vm, Value *args, int argc, const char *who, int kind) {
-    if (argc != 4) vm_fail(vm, "%s expects 4 arguments", who);
+    if (argc != 4) vm_fail_or_warn(vm, "%s expects 4 arguments", who);
     BinArg key = bin_arg(vm, args, argc, 0, who, 0);
     BinArg nonce = bin_arg(vm, args, argc, 1, who, 0);
     BinArg aad = bin_arg(vm, args, argc, 2, who, 1);
@@ -1498,9 +1737,9 @@ static Value aead_encrypt_impl(Vm *vm, Value *args, int argc, const char *who, i
     size_t keylen = kind == AEAD_AES128 ? 16 : 32;
     size_t nlen = kind == AEAD_XCHACHA ? 24 : 12;
     if (key.len != keylen) { bin_release(&key); bin_release(&nonce); bin_release(&aad); bin_release(&pt);
-        vm_fail(vm, "%s expects a %d-byte key", who, (int)keylen); }
+        vm_fail_or_warn(vm, "%s expects a %d-byte key", who, (int)keylen); }
     if (nonce.len != nlen) { bin_release(&key); bin_release(&nonce); bin_release(&aad); bin_release(&pt);
-        vm_fail(vm, "%s expects a %d-byte nonce", who, (int)nlen); }
+        vm_fail_or_warn(vm, "%s expects a %d-byte nonce", who, (int)nlen); }
     size_t outlen = pt.len + 16;
     unsigned char *out = (unsigned char *)xcalloc(outlen, 1);
     int rc = 0;
@@ -1517,7 +1756,7 @@ static Value aead_encrypt_impl(Vm *vm, Value *args, int argc, const char *who, i
 }
 
 static Value aead_decrypt_impl(Vm *vm, Value *args, int argc, const char *who, int kind) {
-    if (argc != 4) vm_fail(vm, "%s expects 4 arguments", who);
+    if (argc != 4) vm_fail_or_warn(vm, "%s expects 4 arguments", who);
     BinArg key = bin_arg(vm, args, argc, 0, who, 0);
     BinArg nonce = bin_arg(vm, args, argc, 1, who, 0);
     BinArg aad = bin_arg(vm, args, argc, 2, who, 1);
@@ -1525,11 +1764,11 @@ static Value aead_decrypt_impl(Vm *vm, Value *args, int argc, const char *who, i
     size_t keylen = kind == AEAD_AES128 ? 16 : 32;
     size_t nlen = kind == AEAD_XCHACHA ? 24 : 12;
     if (key.len != keylen) { bin_release(&key); bin_release(&nonce); bin_release(&aad); bin_release(&ct);
-        vm_fail(vm, "%s expects a %d-byte key", who, (int)keylen); }
+        vm_fail_or_warn(vm, "%s expects a %d-byte key", who, (int)keylen); }
     if (nonce.len != nlen) { bin_release(&key); bin_release(&nonce); bin_release(&aad); bin_release(&ct);
-        vm_fail(vm, "%s expects a %d-byte nonce", who, (int)nlen); }
+        vm_fail_or_warn(vm, "%s expects a %d-byte nonce", who, (int)nlen); }
     if (ct.len < 16) { bin_release(&key); bin_release(&nonce); bin_release(&aad); bin_release(&ct);
-        vm_fail(vm, "%s ciphertext is truncated", who); }
+        vm_fail_or_warn(vm, "%s ciphertext is truncated", who); }
     size_t ptlen = ct.len - 16;
     unsigned char *out = (unsigned char *)xcalloc(ptlen ? ptlen : 1, 1);
     int rc = 0;
@@ -1575,11 +1814,11 @@ static Value bi_aes256_gcm_decrypt(Vm *vm, Value *args, int argc) {
 }
 /* ---------- curve25519 / scrypt builtins (v13) ---------- */
 static Value bi_x25519(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "x25519 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "x25519 expects 2 arguments");
     BinArg scalar = bin_arg(vm, args, argc, 0, "x25519", 0);
     BinArg point = bin_arg(vm, args, argc, 1, "x25519", 0);
-    if (scalar.len != 32) { bin_release(&scalar); bin_release(&point); vm_fail(vm, "x25519 expects a 32-byte scalar"); }
-    if (point.len != 32) { bin_release(&scalar); bin_release(&point); vm_fail(vm, "x25519 expects a 32-byte u-coordinate"); }
+    if (scalar.len != 32) { bin_release(&scalar); bin_release(&point); vm_fail_or_warn(vm, "x25519 expects a 32-byte scalar"); }
+    if (point.len != 32) { bin_release(&scalar); bin_release(&point); vm_fail_or_warn(vm, "x25519 expects a 32-byte u-coordinate"); }
     unsigned char out[32];
     cosmic_x25519(scalar.data, point.data, out);
     bin_release(&scalar);
@@ -1587,28 +1826,28 @@ static Value bi_x25519(Vm *vm, Value *args, int argc) {
     return bytes_new(out, 32);
 }
 static Value bi_x25519_base(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "x25519_base expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "x25519_base expects 1 argument");
     BinArg scalar = bin_arg(vm, args, argc, 0, "x25519_base", 0);
-    if (scalar.len != 32) { bin_release(&scalar); vm_fail(vm, "x25519_base expects a 32-byte scalar"); }
+    if (scalar.len != 32) { bin_release(&scalar); vm_fail_or_warn(vm, "x25519_base expects a 32-byte scalar"); }
     unsigned char out[32];
     cosmic_x25519_base(scalar.data, out);
     bin_release(&scalar);
     return bytes_new(out, 32);
 }
 static Value bi_ed25519_public(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "ed25519_public expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "ed25519_public expects 1 argument");
     BinArg seed = bin_arg(vm, args, argc, 0, "ed25519_public", 1);
-    if (seed.len != 32) { bin_release(&seed); vm_fail(vm, "ed25519_public expects a 32-byte seed"); }
+    if (seed.len != 32) { bin_release(&seed); vm_fail_or_warn(vm, "ed25519_public expects a 32-byte seed"); }
     unsigned char out[32];
     cosmic_ed25519_public(seed.data, out);
     bin_release(&seed);
     return bytes_new(out, 32);
 }
 static Value bi_ed25519_sign(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "ed25519_sign expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "ed25519_sign expects 2 arguments");
     BinArg seed = bin_arg(vm, args, argc, 0, "ed25519_sign", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "ed25519_sign", 1);
-    if (seed.len != 32) { bin_release(&seed); bin_release(&msg); vm_fail(vm, "ed25519_sign expects a 32-byte seed"); }
+    if (seed.len != 32) { bin_release(&seed); bin_release(&msg); vm_fail_or_warn(vm, "ed25519_sign expects a 32-byte seed"); }
     unsigned char sig[64];
     cosmic_ed25519_sign(seed.data, msg.data, msg.len, sig);
     bin_release(&seed);
@@ -1616,13 +1855,13 @@ static Value bi_ed25519_sign(Vm *vm, Value *args, int argc) {
     return bytes_new(sig, 64);
 }
 static Value bi_ed25519_verify(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "ed25519_verify expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "ed25519_verify expects 3 arguments");
     BinArg pub = bin_arg(vm, args, argc, 0, "ed25519_verify", 1);
     BinArg msg = bin_arg(vm, args, argc, 1, "ed25519_verify", 1);
     BinArg sig = bin_arg(vm, args, argc, 2, "ed25519_verify", 0);
     if (pub.len != 32 || sig.len != 64) {
         bin_release(&pub); bin_release(&msg); bin_release(&sig);
-        vm_fail(vm, "ed25519_verify expects a 32-byte public key and a 64-byte signature");
+        vm_fail_or_warn(vm, "ed25519_verify expects a 32-byte public key and a 64-byte signature");
     }
     int ok = cosmic_ed25519_verify(pub.data, msg.data, msg.len, sig.data);
     bin_release(&pub);
@@ -1631,7 +1870,7 @@ static Value bi_ed25519_verify(Vm *vm, Value *args, int argc) {
     return v_int(ok);
 }
 static Value bi_scrypt(Vm *vm, Value *args, int argc) {
-    if (argc != 6) vm_fail(vm, "scrypt expects 6 arguments");
+    if (argc != 6) vm_fail_or_warn(vm, "scrypt expects 6 arguments");
     BinArg pw = bin_arg(vm, args, argc, 0, "scrypt", 1);
     BinArg salt = bin_arg(vm, args, argc, 1, "scrypt", 1);
     int64_t N = arg_int(vm, args, argc, 2, "scrypt");
@@ -1641,7 +1880,7 @@ static Value bi_scrypt(Vm *vm, Value *args, int argc) {
     if (N < 2 || N > (1 << 20) || (N & (N - 1)) != 0 || r < 1 || r > (1 << 20) || p < 1 || p > (1 << 20) ||
         (uint64_t)r * (uint64_t)p >= (1ull << 30) || dklen < 1 || dklen > 4096) {
         bin_release(&pw); bin_release(&salt);
-        vm_fail(vm, "scrypt parameters out of range");
+        vm_fail_or_warn(vm, "scrypt parameters out of range");
     }
     unsigned char *out = (unsigned char *)xcalloc((size_t)dklen, 1);
     int rc = cosmic_scrypt(pw.data, pw.len, salt.data, salt.len, (uint64_t)N, (uint32_t)r, (uint32_t)p, out, (size_t)dklen);
@@ -1654,14 +1893,14 @@ static Value bi_scrypt(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_f64_bits(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "f64_bits expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "f64_bits expects 1 argument");
     double d = arg_num(vm, args, argc, 0, "f64_bits");
     int64_t bits = 0;
     memcpy(&bits, &d, 8);
     return v_int(bits);
 }
 static Value bi_bits_f64(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "bits_f64 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "bits_f64 expects 1 argument");
     int64_t bits = arg_int(vm, args, argc, 0, "bits_f64");
     double d = 0;
     memcpy(&d, &bits, 8);
@@ -1672,107 +1911,107 @@ static Value bi_bits_f64(Vm *vm, Value *args, int argc) {
  * v13 generic APIs: encodings, bytes/text, fs, env/time, misc
  * ============================================================ */
 static Value bi_base64_encode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base64_encode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base64_encode expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "base64_encode", 1);
     char *out = (char *)xcalloc(4 * ((d.len + 2) / 3) + 1, 1);
     cosmic_base64_encode(d.data, d.len, 0, 1, out);
     bin_release(&d);
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     return v;
 }
 static Value bi_base64_decode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base64_decode expects 1 argument");
-    if (args[0].tag != V_TEXT) vm_fail(vm, "base64_decode expects a text argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base64_decode expects 1 argument");
+    if (args[0].tag != V_TEXT) vm_fail_or_warn(vm, "base64_decode expects a text argument");
     const char *s = args[0].u.s;
     size_t len = strlen(s);
     unsigned char *out = (unsigned char *)xcalloc(len / 4 * 3 + 3, 1);
     size_t outlen = 0;
     if (cosmic_base64_decode(s, len, 0, 1, out, &outlen) != 0) {
         free(out);
-        vm_fail(vm, "base64_decode: invalid base64 input");
+        vm_fail_or_warn(vm, "base64_decode: invalid base64 input");
     }
     Value v = bytes_new(out, outlen);
     free(out);
     return v;
 }
 static Value bi_base64url_encode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base64url_encode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base64url_encode expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "base64url_encode", 1);
     char *out = (char *)xcalloc(4 * ((d.len + 2) / 3) + 1, 1);
     cosmic_base64_encode(d.data, d.len, 1, 0, out);
     bin_release(&d);
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     return v;
 }
 static Value bi_base64url_decode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base64url_decode expects 1 argument");
-    if (args[0].tag != V_TEXT) vm_fail(vm, "base64url_decode expects a text argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base64url_decode expects 1 argument");
+    if (args[0].tag != V_TEXT) vm_fail_or_warn(vm, "base64url_decode expects a text argument");
     const char *s = args[0].u.s;
     size_t len = strlen(s);
     unsigned char *out = (unsigned char *)xcalloc(len / 4 * 3 + 3, 1);
     size_t outlen = 0;
     if (cosmic_base64_decode(s, len, 1, 0, out, &outlen) != 0) {
         free(out);
-        vm_fail(vm, "base64url_decode: invalid base64url input");
+        vm_fail_or_warn(vm, "base64url_decode: invalid base64url input");
     }
     Value v = bytes_new(out, outlen);
     free(out);
     return v;
 }
 static Value bi_base32_encode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base32_encode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base32_encode expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "base32_encode", 1);
     char *out = (char *)xcalloc(8 * ((d.len + 4) / 5) + 1, 1);
     cosmic_base32_encode(d.data, d.len, out);
     bin_release(&d);
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     return v;
 }
 static Value bi_base32_decode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "base32_decode expects 1 argument");
-    if (args[0].tag != V_TEXT) vm_fail(vm, "base32_decode expects a text argument");
+    if (argc != 1) vm_fail_or_warn(vm, "base32_decode expects 1 argument");
+    if (args[0].tag != V_TEXT) vm_fail_or_warn(vm, "base32_decode expects a text argument");
     const char *s = args[0].u.s;
     size_t len = strlen(s);
     unsigned char *out = (unsigned char *)xcalloc(len / 8 * 5 + 5, 1);
     size_t outlen = 0;
     if (cosmic_base32_decode(s, len, out, &outlen) != 0) {
         free(out);
-        vm_fail(vm, "base32_decode: invalid base32 input");
+        vm_fail_or_warn(vm, "base32_decode: invalid base32 input");
     }
     Value v = bytes_new(out, outlen);
     free(out);
     return v;
 }
 static Value bi_hex_encode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "hex_encode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "hex_encode expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "hex_encode", 1);
     char *out = (char *)xcalloc(2 * d.len + 1, 1);
     cosmic_hex_encode(d.data, d.len, out);
     bin_release(&d);
-    Value v = v_text(out);
+    Value v = vm_text(vm, out);
     free(out);
     return v;
 }
 static Value bi_hex_decode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "hex_decode expects 1 argument");
-    if (args[0].tag != V_TEXT) vm_fail(vm, "hex_decode expects a text argument");
+    if (argc != 1) vm_fail_or_warn(vm, "hex_decode expects 1 argument");
+    if (args[0].tag != V_TEXT) vm_fail_or_warn(vm, "hex_decode expects a text argument");
     const char *s = args[0].u.s;
     size_t len = strlen(s);
     unsigned char *out = (unsigned char *)xcalloc(len / 2 + 1, 1);
     size_t outlen = 0;
     if (cosmic_hex_decode(s, len, out, &outlen) != 0) {
         free(out);
-        vm_fail(vm, "hex_decode: invalid hexadecimal input");
+        vm_fail_or_warn(vm, "hex_decode: invalid hexadecimal input");
     }
     Value v = bytes_new(out, outlen);
     free(out);
     return v;
 }
 static Value bi_bytes_concat(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_concat expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_concat expects 2 arguments");
     BinArg a = bin_arg(vm, args, argc, 0, "bytes_concat", 1);
     BinArg b = bin_arg(vm, args, argc, 1, "bytes_concat", 1);
     size_t n = a.len + b.len;
@@ -1787,7 +2026,7 @@ static Value bi_bytes_concat(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_bytes_slice(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "bytes_slice expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "bytes_slice expects 3 arguments");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_slice", 1);
     int64_t start = arg_int(vm, args, argc, 1, "bytes_slice");
     int64_t count = arg_int(vm, args, argc, 2, "bytes_slice");
@@ -1801,7 +2040,7 @@ static Value bi_bytes_slice(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_bytes_compare(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_compare expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_compare expects 2 arguments");
     BinArg a = bin_arg(vm, args, argc, 0, "bytes_compare", 1);
     BinArg b = bin_arg(vm, args, argc, 1, "bytes_compare", 1);
     size_t n = a.len < b.len ? a.len : b.len;
@@ -1812,17 +2051,17 @@ static Value bi_bytes_compare(Vm *vm, Value *args, int argc) {
     return v_int(c);
 }
 static Value bi_bytes_copy(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "bytes_copy expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "bytes_copy expects 1 argument");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_copy", 1);
     Value v = bytes_new(b.data, b.len);
     bin_release(&b);
     return v;
 }
 static Value bi_bytes_repeat(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_repeat expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_repeat expects 2 arguments");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_repeat", 1);
     int64_t n = arg_int(vm, args, argc, 1, "bytes_repeat");
-    if (n < 0) { bin_release(&b); vm_fail(vm, "bytes_repeat expects a non-negative repeat count"); }
+    if (n < 0) { bin_release(&b); vm_fail_or_warn(vm, "bytes_repeat expects a non-negative repeat count"); }
     if ((uint64_t)n && b.len > (256u * 1024u * 1024u) / (uint64_t)n) {
         bin_release(&b);
         vm_fail(vm, "bytes_repeat result is too large");
@@ -1836,7 +2075,7 @@ static Value bi_bytes_repeat(Vm *vm, Value *args, int argc) {
     return v;
 }
 static Value bi_mkdir(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "mkdir expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "mkdir expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "mkdir");
     return v_int(mkdir_p(path) == 0 ? 1 : 0);
 }
@@ -1866,41 +2105,41 @@ static Value bi_list_dir(Vm *vm, Value *args, int argc) {
         pos += l;
     }
     free_dir_entries(entries, count);
-    Value v = v_text(buf);
+    Value v = vm_text(vm, buf);
     free(buf);
     return v;
 }
 static Value bi_file_delete(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "file_delete expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "file_delete expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "file_delete");
     if (!path_is_file(path)) return v_int(0);
     return v_int(remove(path) == 0 ? 1 : 0);
 }
 static Value bi_file_rename(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "file_rename expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "file_rename expects 2 arguments");
     const char *oldp = arg_str(vm, args, argc, 0, "file_rename");
     const char *newp = arg_str(vm, args, argc, 1, "file_rename");
     return v_int(rename(oldp, newp) == 0 ? 1 : 0);
 }
 static Value bi_file_size(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "file_size expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "file_size expects 1 argument");
     const char *path = arg_str(vm, args, argc, 0, "file_size");
     struct stat st;
     if (stat(path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) return v_int(-1);
     return v_int((int64_t)st.st_size);
 }
 static Value bi_getenv(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "getenv expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "getenv expects 1 argument");
     const char *name = arg_str(vm, args, argc, 0, "getenv");
     char *val = env_get(name);
-    Value v = v_text(val ? val : "");
+    Value v = vm_text(vm, val ? val : "");
     free(val);
     return v;
 }
 static Value bi_cwd(Vm *vm, Value *args, int argc) {
     (void)args; (void)argc; (void)vm;
     char *c = get_cwd();
-    Value v = v_text(c ? c : ".");
+    Value v = vm_text(vm, c ? c : ".");
     free(c);
     return v;
 }
@@ -1921,11 +2160,31 @@ static Value bi_monotonic_ms(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)time(NULL) * 1000);
 #endif
 }
+static Value bi_cpu_cycles(Vm *vm, Value *args, int argc) {
+    (void)vm; (void)args; (void)argc;
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef _WIN32
+    return v_int((int64_t)__rdtsc());
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return v_int((int64_t)(((uint64_t)hi << 32) | lo));
+#endif
+#else
+#ifdef _WIN32
+    return v_int((int64_t)GetTickCount64() * 1000000LL);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return v_int((int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec);
+#endif
+#endif
+}
 static Value bi_clamp(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "clamp expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "clamp expects 3 arguments");
     if (args[0].tag == V_INT && args[1].tag == V_INT && args[2].tag == V_INT) {
         int64_t x = args[0].u.i, lo = args[1].u.i, hi = args[2].u.i;
-        if (lo > hi) vm_fail(vm, "clamp requires lo <= hi");
+        if (lo > hi) vm_fail_or_warn(vm, "clamp requires lo <= hi");
         if (x < lo) x = lo;
         if (x > hi) x = hi;
         return v_int(x);
@@ -1933,13 +2192,13 @@ static Value bi_clamp(Vm *vm, Value *args, int argc) {
     double x = arg_num(vm, args, argc, 0, "clamp");
     double lo = arg_num(vm, args, argc, 1, "clamp");
     double hi = arg_num(vm, args, argc, 2, "clamp");
-    if (lo > hi) vm_fail(vm, "clamp requires lo <= hi");
+    if (lo > hi) vm_fail_or_warn(vm, "clamp requires lo <= hi");
     if (x < lo) x = lo;
     if (x > hi) x = hi;
     return v_float(x);
 }
 static Value bi_gcd(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "gcd expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "gcd expects 2 arguments");
     int64_t a = arg_int(vm, args, argc, 0, "gcd");
     int64_t b = arg_int(vm, args, argc, 1, "gcd");
     uint64_t ua = a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a;
@@ -1952,7 +2211,7 @@ static Value bi_gcd(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)ua);
 }
 static Value bi_crc32(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "crc32 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "crc32 expects 1 argument");
     BinArg d = bin_arg(vm, args, argc, 0, "crc32", 1);
     uint32_t c = crc32_compute(d.data, d.len);
     bin_release(&d);
@@ -1960,7 +2219,7 @@ static Value bi_crc32(Vm *vm, Value *args, int argc) {
 }
 /* v14 M2: append src[off..off+len) to dst without a temporary copy (used by the arena). */
 static Value bi_bytes_append_slice(Vm *vm, Value *args, int argc) {
-    if (argc != 4) vm_fail(vm, "bytes_append_slice expects 4 arguments");
+    if (argc != 4) vm_fail_or_warn(vm, "bytes_append_slice expects 4 arguments");
     BytesVal *d = arg_bytes(vm, args, argc, 0, "bytes_append_slice");
     BinArg s = bin_arg(vm, args, argc, 1, "bytes_append_slice", 1);
     int64_t off = arg_int(vm, args, argc, 2, "bytes_append_slice");
@@ -1987,7 +2246,7 @@ static Value bi_bytes_append_slice(Vm *vm, Value *args, int argc) {
 
 /* v14: append a bytes buffer to another bytes buffer in place (same limit as bytes_append). */
 static Value bi_bytes_append_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_append_bytes expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_append_bytes expects 2 arguments");
     BytesVal *d = arg_bytes(vm, args, argc, 0, "bytes_append_bytes");
     BinArg s = bin_arg(vm, args, argc, 1, "bytes_append_bytes", 0);
     if (d->len + s.len > 256u * 1024u * 1024u) { bin_release(&s); vm_fail(vm, "bytes buffer is too large"); }
@@ -2006,11 +2265,11 @@ static Value bi_bytes_append_bytes(Vm *vm, Value *args, int argc) {
     return args[0];
 }
 static Value bi_bytes_write_u32(Vm *vm, Value *args, int argc) {
-    if (argc != 3) vm_fail(vm, "bytes_write_u32 expects 3 arguments");
+    if (argc != 3) vm_fail_or_warn(vm, "bytes_write_u32 expects 3 arguments");
     BytesVal *b = arg_bytes(vm, args, argc, 0, "bytes_write_u32");
     int64_t off = arg_int(vm, args, argc, 1, "bytes_write_u32");
     int64_t v = arg_int(vm, args, argc, 2, "bytes_write_u32");
-    if (off < 0 || (uint64_t)off + 4 > b->len) vm_fail(vm, "bytes_write_u32 offset out of range");
+    if (off < 0 || (uint64_t)off + 4 > b->len) vm_fail_or_warn(vm, "bytes_write_u32 offset out of range");
     uint32_t u = (uint32_t)((uint64_t)v & 0xFFFFFFFFULL);
     b->data[off] = (unsigned char)(u & 0xFF);
     b->data[off + 1] = (unsigned char)((u >> 8) & 0xFF);
@@ -2020,7 +2279,7 @@ static Value bi_bytes_write_u32(Vm *vm, Value *args, int argc) {
 }
 /* v14: diagnostics/stats output for the self-hosted compiler (stderr, one line). */
 static Value bi_eprint(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "eprint expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "eprint expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "eprint");
     FILE *out = vm->errout ? vm->errout : stderr;
     fputs(s, out);
@@ -2029,12 +2288,12 @@ static Value bi_eprint(Vm *vm, Value *args, int argc) {
     return v_none();
 }
 static Value bi_bytes_to_u32(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_to_u32 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_to_u32 expects 2 arguments");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_to_u32", 1);
     int64_t off = arg_int(vm, args, argc, 1, "bytes_to_u32");
     if (off < 0 || (uint64_t)off + 4 > b.len) {
         bin_release(&b);
-        vm_fail(vm, "bytes_to_u32 offset out of range");
+        vm_fail_or_warn(vm, "bytes_to_u32 offset out of range");
     }
     uint32_t u = (uint32_t)b.data[off] | ((uint32_t)b.data[off + 1] << 8) |
                  ((uint32_t)b.data[off + 2] << 16) | ((uint32_t)b.data[off + 3] << 24);
@@ -2042,7 +2301,7 @@ static Value bi_bytes_to_u32(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)(uint64_t)u);
 }
 static Value bi_u32_to_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "u32_to_bytes expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "u32_to_bytes expects 1 argument");
     int64_t v = arg_int(vm, args, argc, 0, "u32_to_bytes");
     uint32_t u = (uint32_t)((uint64_t)v & 0xffffffffu);
     unsigned char b[4];
@@ -2053,12 +2312,12 @@ static Value bi_u32_to_bytes(Vm *vm, Value *args, int argc) {
     return bytes_new(b, 4);
 }
 static Value bi_bytes_to_u64(Vm *vm, Value *args, int argc) {
-    if (argc != 2) vm_fail(vm, "bytes_to_u64 expects 2 arguments");
+    if (argc != 2) vm_fail_or_warn(vm, "bytes_to_u64 expects 2 arguments");
     BinArg b = bin_arg(vm, args, argc, 0, "bytes_to_u64", 1);
     int64_t off = arg_int(vm, args, argc, 1, "bytes_to_u64");
     if (off < 0 || (uint64_t)off + 8 > b.len) {
         bin_release(&b);
-        vm_fail(vm, "bytes_to_u64 offset out of range");
+        vm_fail_or_warn(vm, "bytes_to_u64 offset out of range");
     }
     uint64_t u = 0;
     for (int i = 0; i < 8; i++) u |= (uint64_t)b.data[off + i] << (8 * i);
@@ -2066,7 +2325,7 @@ static Value bi_bytes_to_u64(Vm *vm, Value *args, int argc) {
     return v_int((int64_t)u);
 }
 static Value bi_u64_to_bytes(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "u64_to_bytes expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "u64_to_bytes expects 1 argument");
     int64_t v = arg_int(vm, args, argc, 0, "u64_to_bytes");
     uint64_t u = (uint64_t)v;
     unsigned char b[8];
@@ -2080,12 +2339,461 @@ static Value bi_u64_to_bytes(Vm *vm, Value *args, int argc) {
 #include "v14_apis_fs.inc"
 #include "v14_apis_meta.inc"
 #include "v14_apis_crypto.inc"
+#include "v17_apis.inc"
+
+/* ============================================================
+ * v16: lazy GC policy, tasks, channels, mutexes, atomics, await
+ * ============================================================ */
+static void v16_sleep_ms(int ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static Value bi_gc_lazy(Vm *vm, Value *args, int argc) {
+    int on = argc > 0 ? (v_truthy(&args[0]) ? 1 : 0) : 1;
+    vm->gc_lazy = on;
+    return v_int(on);
+}
+static Value bi_gc_is_lazy(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(vm->gc_lazy ? 1 : 0); }
+static Value bi_gc_collect(Vm *vm, Value *args, int argc) { (void)vm; (void)args; (void)argc; return v_none(); }
+static Value bi_gc_pinned_count(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(vm_gc_pinned_total(vm)); }
+
+static Value bi_await(Vm *vm, Value *args, int argc) {
+    int64_t ms = arg_int(vm, args, argc, 0, "await");
+    if (ms < 0) ms = 0;
+    while (ms > 0) {
+        if (vm->stop_requested) { vm->stopped = 1; return v_none(); }
+        int slice = ms > 10 ? 10 : (int)ms;
+        if (!vm->is_task_worker && d2d_is_open()) d2d_await_pump(slice);
+        else v16_sleep_ms(slice);
+        audio_poll();
+        ms -= slice;
+    }
+    if (vm->stop_requested) vm->stopped = 1;
+    return v_none();
+}
+
+static Value bi_task_start(Vm *vm, Value *args, int argc) {
+    const char *fn = arg_str(vm, args, argc, 0, "task_start");
+    int64_t id = task_api_start(vm, fn, argc > 1 ? args + 1 : NULL, argc > 1 ? argc - 1 : 0);
+    return v_int(id);
+}
+static Value bi_task_wait(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "task_wait");
+    int has_timeout = argc >= 2 && args[1].tag != V_NONE;
+    int64_t timeout = has_timeout ? arg_int(vm, args, argc, 1, "task_wait") : 0;
+    Value out = v_none();
+    char err[512];
+    int r = task_api_wait(vm, id, has_timeout, timeout, &out, err, sizeof(err));
+    if (r == TASK_WAIT_TIMEOUT) return v_none();
+    if (r == TASK_WAIT_UNKNOWN) vm_fail(vm, "unknown task handle");
+    if (r == TASK_WAIT_FAILED) vm_fail(vm, "task failed: %s", err);
+    return out;
+}
+static Value bi_task_status(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "task_status");
+    switch (task_api_status(vm, id)) {
+        case TASK_STATUS_RUNNING: return vm_text(vm, "running");
+        case TASK_STATUS_DONE: return vm_text(vm, "done");
+        case TASK_STATUS_ERROR: return vm_text(vm, "error");
+        case TASK_STATUS_STOPPED: return vm_text(vm, "stopped");
+        default: return vm_text(vm, "unknown");
+    }
+}
+static Value bi_task_result(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "task_result");
+    Value out = v_none();
+    return task_api_result(vm, id, &out) ? out : v_none();
+}
+static Value bi_task_error(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "task_error");
+    return vm_text(vm, task_api_error(vm, id));
+}
+static Value bi_task_cancel(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "task_cancel");
+    task_api_cancel(vm, id);
+    return v_none();
+}
+static Value bi_task_release(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "task_release");
+    task_api_release(vm, id);
+    return v_none();
+}
+static Value bi_task_count(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(task_api_count(vm)); }
+
+static Value bi_chan_new(Vm *vm, Value *args, int argc) {
+    int64_t cap = argc > 0 ? arg_int(vm, args, argc, 0, "chan_new") : 0;
+    if (cap < 0 || cap > 4096) vm_fail_or_warn(vm, "chan_new capacity out of range");
+    return v_int(chan_api_new(vm, (int)cap));
+}
+static Value bi_chan_send(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "chan_send");
+    if (argc < 2) vm_fail_or_warn(vm, "chan_send expects more arguments");
+    chan_api_send(vm, id, &args[1]);
+    return v_none();
+}
+static Value bi_chan_recv(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "chan_recv");
+    Value out = v_none();
+    int got = chan_api_recv(vm, id, &out);
+    return got ? out : v_none();
+}
+static Value bi_chan_try_recv(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "chan_try_recv");
+    Value out = v_none();
+    int got = chan_api_try_recv(vm, id, &out);
+    return got ? out : v_none();
+}
+static Value bi_chan_close(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "chan_close");
+    chan_api_close(vm, id);
+    return v_none();
+}
+static Value bi_chan_len(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "chan_len");
+    return v_int(chan_api_len(vm, id));
+}
+static Value bi_chan_free(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "chan_free");
+    chan_api_free(vm, id);
+    return v_none();
+}
+
+static Value bi_mutex_new(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(mutex_api_new(vm)); }
+static Value bi_mutex_lock(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "mutex_lock");
+    mutex_api_lock(vm, id);
+    return v_none();
+}
+static Value bi_mutex_try_lock(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "mutex_try_lock");
+    return v_int(mutex_api_try_lock(vm, id));
+}
+static Value bi_mutex_unlock(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "mutex_unlock");
+    mutex_api_unlock(vm, id);
+    return v_none();
+}
+static Value bi_mutex_free(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "mutex_free");
+    mutex_api_free(vm, id);
+    return v_none();
+}
+
+static Value bi_atomic_new(Vm *vm, Value *args, int argc) {
+    int64_t init = argc > 0 ? arg_int(vm, args, argc, 0, "atomic_new") : 0;
+    return v_int(atomic_api_new(vm, init));
+}
+static Value bi_atomic_get(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_get");
+    return v_int(atomic_api_get(vm, id));
+}
+static Value bi_atomic_set(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_set");
+    int64_t v = arg_int(vm, args, argc, 1, "atomic_set");
+    atomic_api_set(vm, id, v);
+    return v_none();
+}
+static Value bi_atomic_add(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_add");
+    int64_t d = arg_int(vm, args, argc, 1, "atomic_add");
+    return v_int(atomic_api_add(vm, id, d));
+}
+static Value bi_atomic_cas(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_cas");
+    int64_t expected = arg_int(vm, args, argc, 1, "atomic_cas");
+    int64_t desired = arg_int(vm, args, argc, 2, "atomic_cas");
+    return v_int(atomic_api_cas(vm, id, expected, desired));
+}
+static Value bi_atomic_free(Vm *vm, Value *args, int argc) {
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_free");
+    atomic_api_free(vm, id);
+    return v_none();
+}
+static Value bi_atomic_exchange(Vm *vm, Value *args, int argc) {
+    if (argc != 2) vm_fail_or_warn(vm, "atomic_exchange expects 2 arguments");
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_exchange");
+    int64_t v = arg_int(vm, args, argc, 1, "atomic_exchange");
+    int64_t old = atomic_api_get(vm, id);
+    atomic_api_set(vm, id, v);
+    return v_int(old);
+}
+static Value bi_atomic_sub(Vm *vm, Value *args, int argc) {
+    if (argc != 2) vm_fail_or_warn(vm, "atomic_sub expects 2 arguments");
+    int64_t id = arg_int(vm, args, argc, 0, "atomic_sub");
+    int64_t d = arg_int(vm, args, argc, 1, "atomic_sub");
+    return v_int(atomic_api_add(vm, id, -d));
+}
+static Value bi_task_is_done(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "task_is_done expects 1 argument");
+    int64_t id = arg_int(vm, args, argc, 0, "task_is_done");
+    int st = task_api_status(vm, id);
+    return v_int(st == TASK_STATUS_DONE || st == TASK_STATUS_ERROR || st == TASK_STATUS_STOPPED);
+}
+static Value bi_chan_is_closed(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "chan_is_closed expects 1 argument");
+    int64_t id = arg_int(vm, args, argc, 0, "chan_is_closed");
+    /* channel len goes negative/closed tracked in task.c? expose via try_recv semantics not public; approximate via api */
+    return v_int(chan_api_is_closed(vm, id));
+}
+static Value bi_mutex_is_locked(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "mutex_is_locked expects 1 argument");
+    int64_t id = arg_int(vm, args, argc, 0, "mutex_is_locked");
+    return v_int(mutex_api_is_locked(vm, id));
+}
+
+/* ============================================================
+ * v16: Direct2D / DirectWrite / WIC / audio wrappers
+ * ============================================================ */
+static float arg_f(Vm *vm, Value *args, int argc, int i, const char *who) {
+    return (float)arg_num(vm, args, argc, i, who);
+}
+static uint32_t arg_color(Vm *vm, Value *args, int argc, int i, const char *who) {
+    return (uint32_t)(uint64_t)arg_int(vm, args, argc, i, who);
+}
+static void d2d_guard(Vm *vm) {
+    if (vm->is_task_worker) vm_fail(vm, "Direct2D is only available on the main thread");
+}
+static void audio_guard(Vm *vm) {
+    if (vm->is_task_worker) vm_fail(vm, "Audio is only available on the main thread");
+}
+static const char *opt_font(Vm *vm, Value *args, int argc, int i, const char *who) {
+    if (i >= argc || args[i].tag == V_NONE) return NULL;
+    return arg_str(vm, args, argc, i, who);
+}
+
+static Value bi_d2d_rgb(Vm *vm, Value *args, int argc) {
+    int64_t r = arg_int(vm, args, argc, 0, "d2d_rgb"), g = arg_int(vm, args, argc, 1, "d2d_rgb"), b = arg_int(vm, args, argc, 2, "d2d_rgb");
+    r = r < 0 ? 0 : (r > 255 ? 255 : r); g = g < 0 ? 0 : (g > 255 ? 255 : g); b = b < 0 ? 0 : (b > 255 ? 255 : b);
+    return v_int((int64_t)(0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b));
+}
+static Value bi_d2d_rgba(Vm *vm, Value *args, int argc) {
+    int64_t r = arg_int(vm, args, argc, 0, "d2d_rgba"), g = arg_int(vm, args, argc, 1, "d2d_rgba");
+    int64_t b = arg_int(vm, args, argc, 2, "d2d_rgba"), a = arg_int(vm, args, argc, 3, "d2d_rgba");
+    r = r < 0 ? 0 : (r > 255 ? 255 : r); g = g < 0 ? 0 : (g > 255 ? 255 : g);
+    b = b < 0 ? 0 : (b > 255 ? 255 : b); a = a < 0 ? 0 : (a > 255 ? 255 : a);
+    return v_int((int64_t)(((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b));
+}
+static Value bi_d2d_open(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    const char *title = arg_str(vm, args, argc, 0, "d2d_open");
+    int w = (int)arg_int(vm, args, argc, 1, "d2d_open"), h = (int)arg_int(vm, args, argc, 2, "d2d_open");
+    if (!d2d_open(title, w, h)) vm_fail(vm, "d2d_open failed: %s", d2d_last_error());
+    return v_int(1);
+}
+static Value bi_d2d_open_offscreen(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    int w = (int)arg_int(vm, args, argc, 0, "d2d_open_offscreen"), h = (int)arg_int(vm, args, argc, 1, "d2d_open_offscreen");
+    if (!d2d_open_offscreen(w, h)) vm_fail(vm, "d2d_open_offscreen failed: %s", d2d_last_error());
+    return v_int(1);
+}
+static Value bi_d2d_close(Vm *vm, Value *args, int argc) { (void)args; (void)argc; d2d_guard(vm); d2d_close(); audio_close(); return v_none(); }
+static Value bi_d2d_is_open(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(d2d_is_open()); }
+static Value bi_d2d_is_window(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(d2d_is_window()); }
+static Value bi_d2d_should_close(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(d2d_should_close()); }
+static Value bi_d2d_resize(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    int w = (int)arg_int(vm, args, argc, 0, "d2d_resize"), h = (int)arg_int(vm, args, argc, 1, "d2d_resize");
+    return v_int(d2d_resize(w, h));
+}
+static Value bi_d2d_fullscreen(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    return v_int(d2d_fullscreen(v_truthy(&args[0])));
+}
+static Value bi_d2d_set_title(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_set_title(arg_str(vm, args, argc, 0, "d2d_set_title"));
+    return v_none();
+}
+static Value bi_d2d_present(Vm *vm, Value *args, int argc) {
+    (void)args; (void)argc; d2d_guard(vm);
+    int ok = d2d_present();
+    audio_poll();
+    return v_int(ok);
+}
+static Value bi_d2d_clear(Vm *vm, Value *args, int argc) { d2d_guard(vm); d2d_clear(arg_color(vm, args, argc, 0, "d2d_clear")); return v_none(); }
+static Value bi_d2d_fill_rect(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_fill_rect(arg_f(vm, args, argc, 0, "d2d_fill_rect"), arg_f(vm, args, argc, 1, "d2d_fill_rect"),
+                  arg_f(vm, args, argc, 2, "d2d_fill_rect"), arg_f(vm, args, argc, 3, "d2d_fill_rect"),
+                  arg_color(vm, args, argc, 4, "d2d_fill_rect"));
+    return v_none();
+}
+static Value bi_d2d_draw_rect(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_draw_rect(arg_f(vm, args, argc, 0, "d2d_draw_rect"), arg_f(vm, args, argc, 1, "d2d_draw_rect"),
+                  arg_f(vm, args, argc, 2, "d2d_draw_rect"), arg_f(vm, args, argc, 3, "d2d_draw_rect"),
+                  arg_color(vm, args, argc, 4, "d2d_draw_rect"), arg_f(vm, args, argc, 5, "d2d_draw_rect"));
+    return v_none();
+}
+static Value bi_d2d_fill_round_rect(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_fill_round_rect(arg_f(vm, args, argc, 0, "d2d_fill_round_rect"), arg_f(vm, args, argc, 1, "d2d_fill_round_rect"),
+                        arg_f(vm, args, argc, 2, "d2d_fill_round_rect"), arg_f(vm, args, argc, 3, "d2d_fill_round_rect"),
+                        arg_f(vm, args, argc, 4, "d2d_fill_round_rect"), arg_color(vm, args, argc, 5, "d2d_fill_round_rect"));
+    return v_none();
+}
+static Value bi_d2d_fill_rect_gradient(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_fill_rect_gradient(arg_f(vm, args, argc, 0, "d2d_fill_rect_gradient"), arg_f(vm, args, argc, 1, "d2d_fill_rect_gradient"),
+                           arg_f(vm, args, argc, 2, "d2d_fill_rect_gradient"), arg_f(vm, args, argc, 3, "d2d_fill_rect_gradient"),
+                           arg_color(vm, args, argc, 4, "d2d_fill_rect_gradient"), arg_color(vm, args, argc, 5, "d2d_fill_rect_gradient"),
+                           v_truthy(&args[6]));
+    return v_none();
+}
+static Value bi_d2d_line(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_line(arg_f(vm, args, argc, 0, "d2d_line"), arg_f(vm, args, argc, 1, "d2d_line"),
+             arg_f(vm, args, argc, 2, "d2d_line"), arg_f(vm, args, argc, 3, "d2d_line"),
+             arg_color(vm, args, argc, 4, "d2d_line"), arg_f(vm, args, argc, 5, "d2d_line"));
+    return v_none();
+}
+static Value bi_d2d_fill_circle(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_fill_circle(arg_f(vm, args, argc, 0, "d2d_fill_circle"), arg_f(vm, args, argc, 1, "d2d_fill_circle"),
+                    arg_f(vm, args, argc, 2, "d2d_fill_circle"), arg_color(vm, args, argc, 3, "d2d_fill_circle"));
+    return v_none();
+}
+static Value bi_d2d_stroke_circle(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_stroke_circle(arg_f(vm, args, argc, 0, "d2d_stroke_circle"), arg_f(vm, args, argc, 1, "d2d_stroke_circle"),
+                      arg_f(vm, args, argc, 2, "d2d_stroke_circle"), arg_color(vm, args, argc, 3, "d2d_stroke_circle"),
+                      arg_f(vm, args, argc, 4, "d2d_stroke_circle"));
+    return v_none();
+}
+static Value bi_d2d_push_clip(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_push_clip(arg_f(vm, args, argc, 0, "d2d_push_clip"), arg_f(vm, args, argc, 1, "d2d_push_clip"),
+                  arg_f(vm, args, argc, 2, "d2d_push_clip"), arg_f(vm, args, argc, 3, "d2d_push_clip"));
+    return v_none();
+}
+static Value bi_d2d_pop_clip(Vm *vm, Value *args, int argc) { (void)args; (void)argc; d2d_guard(vm); d2d_pop_clip(); return v_none(); }
+static Value bi_d2d_push_transform(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_push_transform(arg_f(vm, args, argc, 0, "d2d_push_transform"), arg_f(vm, args, argc, 1, "d2d_push_transform"),
+                       arg_f(vm, args, argc, 2, "d2d_push_transform"), arg_f(vm, args, argc, 3, "d2d_push_transform"));
+    return v_none();
+}
+static Value bi_d2d_pop_transform(Vm *vm, Value *args, int argc) { (void)args; (void)argc; d2d_guard(vm); d2d_pop_transform(); return v_none(); }
+static Value bi_d2d_image_load(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    return v_int(d2d_image_load(arg_str(vm, args, argc, 0, "d2d_image_load")));
+}
+static Value bi_d2d_image_load_bytes(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    BinArg b = bin_arg(vm, args, argc, 0, "d2d_image_load_bytes", 1);
+    int handle = d2d_image_load_bytes(b.data, b.len);
+    bin_release(&b);
+    return v_int(handle);
+}
+static Value bi_d2d_image_free(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_image_free((int)arg_int(vm, args, argc, 0, "d2d_image_free"));
+    return v_none();
+}
+static Value bi_d2d_image_width(Vm *vm, Value *args, int argc) { return v_int(d2d_image_width((int)arg_int(vm, args, argc, 0, "d2d_image_width"))); }
+static Value bi_d2d_image_height(Vm *vm, Value *args, int argc) { return v_int(d2d_image_height((int)arg_int(vm, args, argc, 0, "d2d_image_height"))); }
+static Value bi_d2d_draw_image(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    int handle = (int)arg_int(vm, args, argc, 0, "d2d_draw_image");
+    float alpha = argc > 5 ? arg_f(vm, args, argc, 5, "d2d_draw_image") : 255.0f;
+    d2d_draw_image(handle, arg_f(vm, args, argc, 1, "d2d_draw_image"), arg_f(vm, args, argc, 2, "d2d_draw_image"),
+                   arg_f(vm, args, argc, 3, "d2d_draw_image"), arg_f(vm, args, argc, 4, "d2d_draw_image"), alpha / 255.0f);
+    return v_none();
+}
+static Value bi_d2d_draw_image_region(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    int handle = (int)arg_int(vm, args, argc, 0, "d2d_draw_image_region");
+    float alpha = argc > 9 ? arg_f(vm, args, argc, 9, "d2d_draw_image_region") : 255.0f;
+    d2d_draw_image_region(handle, arg_f(vm, args, argc, 1, "d2d_draw_image_region"), arg_f(vm, args, argc, 2, "d2d_draw_image_region"),
+                          arg_f(vm, args, argc, 3, "d2d_draw_image_region"), arg_f(vm, args, argc, 4, "d2d_draw_image_region"),
+                          arg_f(vm, args, argc, 5, "d2d_draw_image_region"), arg_f(vm, args, argc, 6, "d2d_draw_image_region"),
+                          arg_f(vm, args, argc, 7, "d2d_draw_image_region"), arg_f(vm, args, argc, 8, "d2d_draw_image_region"),
+                          alpha / 255.0f);
+    return v_none();
+}
+static Value bi_d2d_text(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_text(arg_str(vm, args, argc, 0, "d2d_text"), arg_f(vm, args, argc, 1, "d2d_text"), arg_f(vm, args, argc, 2, "d2d_text"),
+             arg_f(vm, args, argc, 3, "d2d_text"), arg_color(vm, args, argc, 4, "d2d_text"), opt_font(vm, args, argc, 5, "d2d_text"));
+    return v_none();
+}
+static Value bi_d2d_text_wrapped(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_text_wrapped(arg_str(vm, args, argc, 0, "d2d_text_wrapped"), arg_f(vm, args, argc, 1, "d2d_text_wrapped"),
+                     arg_f(vm, args, argc, 2, "d2d_text_wrapped"), arg_f(vm, args, argc, 3, "d2d_text_wrapped"),
+                     arg_f(vm, args, argc, 4, "d2d_text_wrapped"), arg_f(vm, args, argc, 5, "d2d_text_wrapped"),
+                     arg_color(vm, args, argc, 6, "d2d_text_wrapped"), opt_font(vm, args, argc, 7, "d2d_text_wrapped"));
+    return v_none();
+}
+static Value bi_d2d_text_width(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    return v_float(d2d_text_width(arg_str(vm, args, argc, 0, "d2d_text_width"), arg_f(vm, args, argc, 1, "d2d_text_width"),
+                                  opt_font(vm, args, argc, 2, "d2d_text_width")));
+}
+static Value bi_d2d_text_height(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    return v_float(d2d_text_height(arg_str(vm, args, argc, 0, "d2d_text_height"), arg_f(vm, args, argc, 1, "d2d_text_height"),
+                                   arg_f(vm, args, argc, 2, "d2d_text_height"), opt_font(vm, args, argc, 3, "d2d_text_height")));
+}
+static Value bi_d2d_text_align(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    d2d_text_align((int)arg_int(vm, args, argc, 0, "d2d_text_align"));
+    return v_none();
+}
+static Value bi_d2d_mouse_x(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_float(d2d_mouse_x()); }
+static Value bi_d2d_mouse_y(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_float(d2d_mouse_y()); }
+static Value bi_d2d_mouse_wheel(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(d2d_mouse_wheel()); }
+static Value bi_d2d_mouse_down(Vm *vm, Value *args, int argc) { return v_int(d2d_mouse_down((int)arg_int(vm, args, argc, 0, "d2d_mouse_down"))); }
+static Value bi_d2d_mouse_clicked(Vm *vm, Value *args, int argc) { return v_int(d2d_mouse_clicked((int)arg_int(vm, args, argc, 0, "d2d_mouse_clicked"))); }
+static Value bi_d2d_key_down(Vm *vm, Value *args, int argc) { return v_int(d2d_key_down((int)arg_int(vm, args, argc, 0, "d2d_key_down"))); }
+static Value bi_d2d_key_pressed(Vm *vm, Value *args, int argc) { return v_int(d2d_key_pressed((int)arg_int(vm, args, argc, 0, "d2d_key_pressed"))); }
+static Value bi_d2d_time(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_float(d2d_time()); }
+static Value bi_d2d_dt(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_float(d2d_dt()); }
+static Value bi_d2d_fps(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_float(d2d_fps()); }
+static Value bi_d2d_frame_count(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(d2d_frame_count()); }
+static Value bi_d2d_screenshot(Vm *vm, Value *args, int argc) {
+    d2d_guard(vm);
+    return v_int(d2d_screenshot(arg_str(vm, args, argc, 0, "d2d_screenshot")));
+}
+static Value bi_d2d_last_error(Vm *vm, Value *args, int argc) { (void)vm; (void)args; (void)argc; return vm_text(vm, d2d_last_error()); }
+
+static Value bi_audio_bgm(Vm *vm, Value *args, int argc) {
+    audio_guard(vm);
+    const char *p = arg_str(vm, args, argc, 0, "audio_bgm");
+    int vol = argc > 1 ? (int)arg_int(vm, args, argc, 1, "audio_bgm") : 100;
+    return v_int(audio_bgm(p, vol));
+}
+static Value bi_audio_bgm_stop(Vm *vm, Value *args, int argc) { (void)args; (void)argc; audio_guard(vm); audio_bgm_stop(); return v_none(); }
+static Value bi_audio_se(Vm *vm, Value *args, int argc) {
+    audio_guard(vm);
+    const char *p = arg_str(vm, args, argc, 0, "audio_se");
+    int vol = argc > 1 ? (int)arg_int(vm, args, argc, 1, "audio_se") : 100;
+    return v_int(audio_se(p, vol));
+}
+static Value bi_audio_stop_all(Vm *vm, Value *args, int argc) { (void)args; (void)argc; audio_guard(vm); audio_stop_all(); return v_none(); }
+static Value bi_audio_set_volume(Vm *vm, Value *args, int argc) {
+    audio_guard(vm);
+    return v_int(audio_set_volume((int)arg_int(vm, args, argc, 0, "audio_set_volume")));
+}
+static Value bi_audio_master_volume(Vm *vm, Value *args, int argc) {
+    audio_guard(vm);
+    return v_int(audio_master_volume((int)arg_int(vm, args, argc, 0, "audio_master_volume")));
+}
+static Value bi_audio_last_error(Vm *vm, Value *args, int argc) { (void)vm; (void)args; (void)argc; return vm_text(vm, audio_last_error()); }
 
 /* ============================================================
  * Registry
  * ============================================================ */
 static const Builtin BUILTINS[] = {
-    {"abs", bi_abs}, {"acos", bi_acos}, {"acosh", bi_acosh}, {"adler32", bi_adler32},
+    {"__cbc2_types", bi_cbc2_types}, {"abs", bi_abs}, {"acos", bi_acos}, {"acosh", bi_acosh}, {"adler32", bi_adler32},
     {"aes128_gcm_decrypt", bi_aes128_gcm_decrypt}, {"aes128_gcm_encrypt", bi_aes128_gcm_encrypt}, {"aes256_gcm_decrypt", bi_aes256_gcm_decrypt}, {"aes256_gcm_encrypt", bi_aes256_gcm_encrypt},
     {"append_bytes", bi_append_bytes}, {"append_text", bi_append_text}, {"arch_name", bi_arch_name}, {"args_at", bi_args_at},
     {"args_count", bi_args_count}, {"array_at", bi_array_at}, {"array_concat", bi_array_concat}, {"array_contains", bi_array_contains},
@@ -2093,76 +2801,109 @@ static const Builtin BUILTINS[] = {
     {"array_first", bi_array_first}, {"array_flatten", bi_array_flatten}, {"array_index_of", bi_array_index_of}, {"array_insert", bi_array_insert},
     {"array_last", bi_array_last}, {"array_len", bi_array_len}, {"array_max_index", bi_array_max_index}, {"array_min_index", bi_array_min_index},
     {"array_pop", bi_array_pop}, {"array_product", bi_array_product}, {"array_push", bi_array_push}, {"array_range", bi_array_range},
-    {"array_remove", bi_array_remove}, {"array_set", bi_array_set}, {"array_slice", bi_array_slice}, {"array_sum", bi_array_sum},
+    {"array_remove", bi_array_remove}, {"array_rotate", bi_array_rotate}, {"array_rotate_left", bi_array_rotate_left}, {"array_rotate_right", bi_array_rotate_right},
+    {"array_set", bi_array_set}, {"array_shuffle", bi_array_shuffle}, {"array_slice", bi_array_slice}, {"array_sum", bi_array_sum},
     {"array_unique", bi_array_unique}, {"array_zip", bi_array_zip}, {"asin", bi_asin}, {"asinh", bi_asinh},
-    {"atan", bi_atan}, {"atan2", bi_atan2}, {"atanh", bi_atanh}, {"base32_decode", bi_base32_decode},
+    {"atan", bi_atan}, {"atan2", bi_atan2}, {"atanh", bi_atanh}, {"atomic_add", bi_atomic_add},
+    {"atomic_cas", bi_atomic_cas}, {"atomic_exchange", bi_atomic_exchange}, {"atomic_free", bi_atomic_free}, {"atomic_get", bi_atomic_get},
+    {"atomic_new", bi_atomic_new}, {"atomic_set", bi_atomic_set}, {"atomic_sub", bi_atomic_sub}, {"audio_bgm", bi_audio_bgm},
+    {"audio_bgm_stop", bi_audio_bgm_stop}, {"audio_last_error", bi_audio_last_error}, {"audio_master_volume", bi_audio_master_volume}, {"audio_se", bi_audio_se},
+    {"audio_set_volume", bi_audio_set_volume}, {"audio_stop_all", bi_audio_stop_all}, {"await", bi_await}, {"base32_decode", bi_base32_decode},
     {"base32_encode", bi_base32_encode}, {"base64_decode", bi_base64_decode}, {"base64_encode", bi_base64_encode}, {"base64url_decode", bi_base64url_decode},
     {"base64url_encode", bi_base64url_encode}, {"base85_decode", bi_base85_decode}, {"base85_encode", bi_base85_encode}, {"beta", bi_beta},
-    {"bits_f64", bi_bits_f64}, {"blas_dot", bi_dot}, {"bytes_alloc", bi_bytes_alloc}, {"bytes_append", bi_bytes_append},
-    {"bytes_append_bytes", bi_bytes_append_bytes}, {"bytes_append_slice", bi_bytes_append_slice}, {"bytes_append_u32", bi_bytes_append_u32}, {"bytes_append_u64", bi_bytes_append_u64},
-    {"bytes_compare", bi_bytes_compare}, {"bytes_concat", bi_bytes_concat}, {"bytes_contains", bi_bytes_contains}, {"bytes_copy", bi_bytes_copy},
-    {"bytes_ends_with", bi_bytes_ends_with}, {"bytes_fill", bi_bytes_fill}, {"bytes_find", bi_bytes_find}, {"bytes_from_str", bi_bytes_from_str},
-    {"bytes_get", bi_bytes_get}, {"bytes_len", bi_bytes_len}, {"bytes_repeat", bi_bytes_repeat}, {"bytes_resize", bi_bytes_resize},
-    {"bytes_reverse", bi_bytes_reverse}, {"bytes_set", bi_bytes_set}, {"bytes_slice", bi_bytes_slice}, {"bytes_starts_with", bi_bytes_starts_with},
-    {"bytes_to_u32", bi_bytes_to_u32}, {"bytes_to_u64", bi_bytes_to_u64}, {"bytes_write_u32", bi_bytes_write_u32}, {"bytes_write_u64", bi_bytes_write_u64},
-    {"bytes_xor", bi_bytes_xor}, {"cabs", bi_cabs}, {"cbrt", bi_cbrt}, {"ceil", bi_ceil},
-    {"chacha20_poly1305_decrypt", bi_chacha20_poly1305_decrypt}, {"chacha20_poly1305_encrypt", bi_chacha20_poly1305_encrypt}, {"char_at", bi_char_at}, {"chr", bi_chr},
-    {"clamp", bi_clamp}, {"comb", bi_comb}, {"complex", bi_complex}, {"conj", bi_conj},
-    {"contains_text", bi_contains_text}, {"copy_file", bi_copy_file}, {"correlation", bi_correlation}, {"cos", bi_cos},
-    {"cosh", bi_cosh}, {"count_text", bi_count_text}, {"crc32", bi_crc32}, {"ct_compare_bytes", bi_ct_compare_bytes},
-    {"ct_equal_bytes", bi_ct_equal_bytes}, {"ct_equal_text", bi_ct_equal_text}, {"ct_select", bi_ct_select}, {"cwd", bi_cwd},
-    {"degrees", bi_degrees}, {"dot", bi_dot}, {"e_digits", bi_e_digits}, {"e_str", bi_e_str},
-    {"ed25519_public", bi_ed25519_public}, {"ed25519_sign", bi_ed25519_sign}, {"ed25519_verify", bi_ed25519_verify}, {"ends_with", bi_ends_with},
-    {"eprint", bi_eprint}, {"equals_ci", bi_equals_ci}, {"erf", bi_erf}, {"erfc", bi_erfc},
-    {"err_count", bi_err_count}, {"exp", bi_exp}, {"expm1", bi_expm1}, {"f64_bits", bi_f64_bits},
-    {"factorial", bi_factorial}, {"field", bi_field}, {"file_delete", bi_file_delete}, {"file_exists", bi_file_exists},
-    {"file_is_dir", bi_file_is_dir}, {"file_is_file", bi_file_is_file}, {"file_mtime", bi_file_mtime}, {"file_rename", bi_file_rename},
-    {"file_size", bi_file_size}, {"find", bi_find}, {"floor", bi_floor}, {"fmod", bi_fmod},
-    {"fnv1a32", bi_fnv1a32}, {"fnv1a64", bi_fnv1a64}, {"gamma", bi_gamma}, {"gcd", bi_gcd},
-    {"getenv", bi_getenv}, {"gui_close", bi_gui_close}, {"gui_get", bi_gui_get}, {"gui_load", bi_gui_load},
-    {"gui_run", bi_gui_run}, {"gui_set", bi_gui_set}, {"gui_show", bi_gui_show}, {"hex", bi_hex},
-    {"hex_decode", bi_hex_decode}, {"hex_encode", bi_hex_encode}, {"hkdf_sha256", bi_hkdf_sha256}, {"hkdf_sha512", bi_hkdf_sha512},
-    {"hmac_sha256", bi_hmac_sha256}, {"hmac_sha256_hex", bi_hmac_sha256_hex}, {"hmac_sha256_verify", bi_hmac_sha256_verify}, {"hmac_sha512", bi_hmac_sha512},
-    {"hmac_sha512_hex", bi_hmac_sha512_hex}, {"hypot", bi_hypot}, {"imag", bi_imag}, {"index_of", bi_index_of},
-    {"is_alnum", bi_is_alnum}, {"is_alpha", bi_is_alpha}, {"is_array", bi_is_array}, {"is_bigint", bi_is_bigint},
-    {"is_bytes", bi_is_bytes}, {"is_complex", bi_is_complex}, {"is_digit", bi_is_digit}, {"is_finite", bi_is_finite},
-    {"is_float", bi_is_float}, {"is_inf", bi_is_inf}, {"is_int", bi_is_int}, {"is_nan", bi_is_nan},
-    {"is_none", bi_is_none}, {"is_number", bi_is_number}, {"is_prime", bi_is_prime}, {"is_record", bi_is_record},
-    {"is_space", bi_is_space}, {"is_text", bi_is_text}, {"json_decode", bi_json_decode}, {"json_encode", bi_json_encode},
-    {"lapack_determinant2", bi_matrix2_det}, {"last_index_of", bi_last_index_of}, {"lcm", bi_lcm}, {"lerp", bi_lerp},
-    {"lgamma", bi_lgamma}, {"line_at", bi_line_at}, {"line_count", bi_line_count}, {"list_dir", bi_list_dir},
-    {"log", bi_log}, {"log10", bi_log10}, {"log1p", bi_log1p}, {"log2", bi_log2},
-    {"lower", bi_lower}, {"matrix2_det", bi_matrix2_det}, {"matrix2_inverse", bi_matrix2_inverse}, {"matrix2_mul_entry", bi_matrix2_mul_entry},
-    {"matrix3_inverse", bi_matrix3_inverse}, {"matrix_add", bi_matrix_add}, {"matrix_at", bi_matrix_at}, {"matrix_cols", bi_matrix_cols},
-    {"matrix_get", bi_matrix_get}, {"matrix_identity", bi_matrix_identity}, {"matrix_mul", bi_matrix_mul}, {"matrix_rows", bi_matrix_rows},
-    {"matrix_scale", bi_matrix_scale}, {"matrix_set", bi_matrix_set}, {"matrix_sub", bi_matrix_sub}, {"matrix_trace", bi_matrix_trace},
-    {"matrix_transpose", bi_matrix_transpose}, {"max", bi_max}, {"mean", bi_mean}, {"median", bi_median},
-    {"min", bi_min}, {"mkdir", bi_mkdir}, {"mod_inverse", bi_mod_inverse}, {"monotonic_ms", bi_monotonic_ms},
-    {"next_prime", bi_next_prime}, {"now_ms", bi_now_ms}, {"ord", bi_ord}, {"os_name", bi_os_name},
-    {"pad_left", bi_pad_left}, {"pad_right", bi_pad_right}, {"path_basename", bi_path_basename}, {"path_dirname", bi_path_dirname},
-    {"path_extension", bi_path_extension}, {"path_is_absolute", bi_path_is_absolute}, {"path_join", bi_path_join}, {"path_stem", bi_path_stem},
-    {"pbkdf2_sha256", bi_pbkdf2_sha256}, {"pbkdf2_sha512", bi_pbkdf2_sha512}, {"percentile", bi_percentile}, {"perm", bi_perm},
-    {"pi_digits", bi_pi_digits}, {"pi_str", bi_pi_str}, {"pow", builtin_pow}, {"radians", bi_radians},
-    {"rag_range", bi_rag_range}, {"random_bytes", bi_random_bytes}, {"random_float", bi_random_float}, {"random_hex", bi_random_hex},
-    {"random_int", bi_random_int}, {"random_secure", bi_random_secure}, {"random_u64", bi_random_u64}, {"read_bytes", bi_read_bytes},
-    {"read_lines", bi_read_lines}, {"read_text", bi_read_text}, {"real", bi_real}, {"repeat_text", bi_repeat_text},
-    {"replace", bi_replace}, {"reverse_array", bi_reverse_array}, {"reverse_text", bi_reverse_text}, {"round", bi_round},
-    {"scrypt", bi_scrypt}, {"secure_zero", bi_secure_zero}, {"sha256", bi_sha256}, {"sha256_hex", bi_sha256_hex},
-    {"sha3_256", bi_sha3_256}, {"sha3_256_hex", bi_sha3_256_hex}, {"sha3_512", bi_sha3_512}, {"sha3_512_hex", bi_sha3_512_hex},
-    {"sha512", bi_sha512}, {"sha512_hex", bi_sha512_hex}, {"shake128", bi_shake128}, {"shake256", bi_shake256},
-    {"sign", bi_sign}, {"simpson", bi_simpson}, {"sin", bi_sin}, {"sinh", bi_sinh},
-    {"solve_linear", bi_solve_linear}, {"sort_array", bi_sort_array}, {"split_count", bi_split_count}, {"split_text", bi_split_text},
-    {"sqrt", bi_sqrt}, {"sqrt2_digits", bi_sqrt2_digits}, {"sqrt2_str", bi_sqrt2_str}, {"starts_with", bi_starts_with},
-    {"std", bi_std}, {"str_from_bytes", bi_str_from_bytes}, {"strlen", bi_strlen}, {"substr_bytes", bi_substr_bytes},
-    {"tan", bi_tan}, {"tanh", bi_tanh}, {"tape", bi_tape}, {"temp_dir", bi_temp_dir},
-    {"text_concat", bi_text_concat}, {"text_join", bi_text_join}, {"text_lines", bi_text_lines}, {"time_unix", bi_time_unix},
-    {"to_number", bi_to_number}, {"to_text", builtin_to_text}, {"trapz", bi_trapz}, {"trim", bi_trim},
-    {"trim_left", bi_trim_left}, {"trim_right", bi_trim_right}, {"trunc", bi_trunc}, {"type_of", bi_type_of},
-    {"u32_to_bytes", bi_u32_to_bytes}, {"u64_to_bytes", bi_u64_to_bytes}, {"unhex", bi_unhex}, {"upper", bi_upper},
-    {"url_decode", bi_url_decode}, {"url_encode", bi_url_encode}, {"utf8_at", bi_utf8_at}, {"utf8_len", bi_utf8_len},
-    {"uuid_v4", bi_uuid_v4}, {"variance", bi_variance}, {"write_bytes", bi_write_bytes}, {"write_text", bi_write_text},
-    {"x25519", bi_x25519}, {"x25519_base", bi_x25519_base}, {"xchacha20_poly1305_decrypt", bi_xchacha20_poly1305_decrypt}, {"xchacha20_poly1305_encrypt", bi_xchacha20_poly1305_encrypt},
-    {"zeta", bi_zeta},
+    {"bits_f32", bi_bits_f32}, {"bits_f64", bi_bits_f64}, {"blas_dot", bi_dot}, {"bytes_alloc", bi_bytes_alloc},
+    {"bytes_append", bi_bytes_append}, {"bytes_append_bytes", bi_bytes_append_bytes}, {"bytes_append_slice", bi_bytes_append_slice}, {"bytes_append_u32", bi_bytes_append_u32},
+    {"bytes_append_u64", bi_bytes_append_u64}, {"bytes_compare", bi_bytes_compare}, {"bytes_concat", bi_bytes_concat}, {"bytes_contains", bi_bytes_contains},
+    {"bytes_copy", bi_bytes_copy}, {"bytes_ends_with", bi_bytes_ends_with}, {"bytes_fill", bi_bytes_fill}, {"bytes_find", bi_bytes_find},
+    {"bytes_from_str", bi_bytes_from_str}, {"bytes_get", bi_bytes_get}, {"bytes_index_of", bi_bytes_index_of}, {"bytes_len", bi_bytes_len},
+    {"bytes_repeat", bi_bytes_repeat}, {"bytes_resize", bi_bytes_resize}, {"bytes_reverse", bi_bytes_reverse}, {"bytes_set", bi_bytes_set},
+    {"bytes_slice", bi_bytes_slice}, {"bytes_starts_with", bi_bytes_starts_with}, {"bytes_to_u32", bi_bytes_to_u32}, {"bytes_to_u64", bi_bytes_to_u64},
+    {"bytes_u16", bi_bytes_u16}, {"bytes_write_u16", bi_bytes_write_u16}, {"bytes_write_u32", bi_bytes_write_u32}, {"bytes_write_u64", bi_bytes_write_u64},
+    {"bytes_xor", bi_bytes_xor}, {"cabs", bi_cabs}, {"capitalize", bi_capitalize}, {"cbrt", bi_cbrt},
+    {"ceil", bi_ceil}, {"chacha20_poly1305_decrypt", bi_chacha20_poly1305_decrypt}, {"chacha20_poly1305_encrypt", bi_chacha20_poly1305_encrypt}, {"chan_close", bi_chan_close},
+    {"chan_free", bi_chan_free}, {"chan_is_closed", bi_chan_is_closed}, {"chan_len", bi_chan_len}, {"chan_new", bi_chan_new},
+    {"chan_recv", bi_chan_recv}, {"chan_send", bi_chan_send}, {"chan_try_recv", bi_chan_try_recv}, {"char_at", bi_char_at},
+    {"chr", bi_chr}, {"clamp", bi_clamp}, {"comb", bi_comb}, {"complex", bi_complex},
+    {"conj", bi_conj}, {"contains_text", bi_contains_text}, {"copy_file", bi_copy_file}, {"correlation", bi_correlation},
+    {"cos", bi_cos}, {"cosh", bi_cosh}, {"count_text", bi_count_text}, {"cpu_caps", bi_cpu_caps_mask},
+    {"cpu_cycles", bi_cpu_cycles}, {"cpu_tier", bi_cpu_tier}, {"cpu_tier_level", bi_cpu_tier_level},
+    {"crc32", bi_crc32}, {"ct_compare_bytes", bi_ct_compare_bytes}, {"ct_equal_bytes", bi_ct_equal_bytes}, {"ct_equal_text", bi_ct_equal_text},
+    {"ct_select", bi_ct_select}, {"cwd", bi_cwd}, {"d2d_clear", bi_d2d_clear}, {"d2d_close", bi_d2d_close},
+    {"d2d_draw_image", bi_d2d_draw_image}, {"d2d_draw_image_region", bi_d2d_draw_image_region}, {"d2d_draw_rect", bi_d2d_draw_rect}, {"d2d_dt", bi_d2d_dt},
+    {"d2d_fill_circle", bi_d2d_fill_circle}, {"d2d_fill_rect", bi_d2d_fill_rect}, {"d2d_fill_rect_gradient", bi_d2d_fill_rect_gradient}, {"d2d_fill_round_rect", bi_d2d_fill_round_rect},
+    {"d2d_fps", bi_d2d_fps}, {"d2d_frame_count", bi_d2d_frame_count}, {"d2d_fullscreen", bi_d2d_fullscreen}, {"d2d_image_free", bi_d2d_image_free},
+    {"d2d_image_height", bi_d2d_image_height}, {"d2d_image_load", bi_d2d_image_load}, {"d2d_image_load_bytes", bi_d2d_image_load_bytes}, {"d2d_image_width", bi_d2d_image_width},
+    {"d2d_is_open", bi_d2d_is_open}, {"d2d_is_window", bi_d2d_is_window}, {"d2d_key_down", bi_d2d_key_down}, {"d2d_key_pressed", bi_d2d_key_pressed},
+    {"d2d_last_error", bi_d2d_last_error}, {"d2d_line", bi_d2d_line}, {"d2d_mouse_clicked", bi_d2d_mouse_clicked}, {"d2d_mouse_down", bi_d2d_mouse_down},
+    {"d2d_mouse_wheel", bi_d2d_mouse_wheel}, {"d2d_mouse_x", bi_d2d_mouse_x}, {"d2d_mouse_y", bi_d2d_mouse_y}, {"d2d_open", bi_d2d_open},
+    {"d2d_open_offscreen", bi_d2d_open_offscreen}, {"d2d_pop_clip", bi_d2d_pop_clip}, {"d2d_pop_transform", bi_d2d_pop_transform}, {"d2d_present", bi_d2d_present},
+    {"d2d_push_clip", bi_d2d_push_clip}, {"d2d_push_transform", bi_d2d_push_transform}, {"d2d_resize", bi_d2d_resize}, {"d2d_rgb", bi_d2d_rgb},
+    {"d2d_rgba", bi_d2d_rgba}, {"d2d_screenshot", bi_d2d_screenshot}, {"d2d_set_title", bi_d2d_set_title}, {"d2d_should_close", bi_d2d_should_close},
+    {"d2d_stroke_circle", bi_d2d_stroke_circle}, {"d2d_text", bi_d2d_text}, {"d2d_text_align", bi_d2d_text_align}, {"d2d_text_height", bi_d2d_text_height},
+    {"d2d_text_width", bi_d2d_text_width}, {"d2d_text_wrapped", bi_d2d_text_wrapped}, {"d2d_time", bi_d2d_time}, {"degrees", bi_degrees},
+    {"dot", bi_dot}, {"e_digits", bi_e_digits}, {"e_str", bi_e_str}, {"ed25519_public", bi_ed25519_public},
+    {"ed25519_sign", bi_ed25519_sign}, {"ed25519_verify", bi_ed25519_verify}, {"ends_with", bi_ends_with}, {"eprint", bi_eprint},
+    {"equals_ci", bi_equals_ci}, {"erf", bi_erf}, {"erfc", bi_erfc}, {"err_count", bi_err_count},
+    {"exp", bi_exp}, {"exp2", bi_exp2}, {"expm1", bi_expm1}, {"f32_bits", bi_f32_bits},
+    {"f32_round", bi_f32_round}, {"f64_bits", bi_f64_bits}, {"factorial", bi_factorial}, {"field", bi_field},
+    {"file_append_line", bi_file_append_line}, {"file_delete", bi_file_delete}, {"file_exists", bi_file_exists}, {"file_is_dir", bi_file_is_dir},
+    {"file_is_file", bi_file_is_file}, {"file_mtime", bi_file_mtime}, {"file_rename", bi_file_rename}, {"file_size", bi_file_size},
+    {"find", bi_find}, {"floor", bi_floor}, {"fma", bi_fma}, {"fmod", bi_fmod},
+    {"fnv1a32", bi_fnv1a32}, {"fnv1a64", bi_fnv1a64}, {"fract", bi_fract}, {"gamma", bi_gamma},
+    {"gc_collect", bi_gc_collect}, {"gc_is_lazy", bi_gc_is_lazy}, {"gc_lazy", bi_gc_lazy}, {"gc_pinned_count", bi_gc_pinned_count},
+    {"gcd", bi_gcd}, {"getenv", bi_getenv}, {"gui_close", bi_gui_close}, {"gui_get", bi_gui_get},
+    {"gui_load", bi_gui_load}, {"gui_run", bi_gui_run}, {"gui_set", bi_gui_set}, {"gui_show", bi_gui_show},
+    {"hex", bi_hex}, {"hex_decode", bi_hex_decode}, {"hex_encode", bi_hex_encode}, {"hkdf_sha256", bi_hkdf_sha256},
+    {"hkdf_sha512", bi_hkdf_sha512}, {"hmac_sha256", bi_hmac_sha256}, {"hmac_sha256_hex", bi_hmac_sha256_hex}, {"hmac_sha256_verify", bi_hmac_sha256_verify},
+    {"hmac_sha512", bi_hmac_sha512}, {"hmac_sha512_hex", bi_hmac_sha512_hex}, {"hypot", bi_hypot}, {"imag", bi_imag},
+    {"index_of", bi_index_of}, {"is_alnum", bi_is_alnum}, {"is_alpha", bi_is_alpha}, {"is_array", bi_is_array},
+    {"is_bigint", bi_is_bigint}, {"is_bytes", bi_is_bytes}, {"is_complex", bi_is_complex}, {"is_digit", bi_is_digit},
+    {"is_finite", bi_is_finite}, {"is_float", bi_is_float}, {"is_inf", bi_is_inf}, {"is_int", bi_is_int},
+    {"is_nan", bi_is_nan}, {"is_none", bi_is_none}, {"is_number", bi_is_number}, {"is_prime", bi_is_prime},
+    {"is_record", bi_is_record}, {"is_space", bi_is_space}, {"is_text", bi_is_text}, {"json_decode", bi_json_decode},
+    {"json_encode", bi_json_encode}, {"lapack_determinant2", bi_matrix2_det}, {"last_index_of", bi_last_index_of}, {"lcm", bi_lcm},
+    {"lerp", bi_lerp}, {"lgamma", bi_lgamma}, {"line_at", bi_line_at}, {"line_count", bi_line_count},
+    {"list_dir", bi_list_dir}, {"log", bi_log}, {"log10", bi_log10}, {"log1p", bi_log1p},
+    {"log2", bi_log2}, {"lower", bi_lower}, {"matrix2_det", bi_matrix2_det}, {"matrix2_inverse", bi_matrix2_inverse},
+    {"matrix2_mul_entry", bi_matrix2_mul_entry}, {"matrix3_inverse", bi_matrix3_inverse}, {"matrix_add", bi_matrix_add}, {"matrix_at", bi_matrix_at},
+    {"matrix_cols", bi_matrix_cols}, {"matrix_get", bi_matrix_get}, {"matrix_identity", bi_matrix_identity}, {"matrix_mul", bi_matrix_mul},
+    {"matrix_rows", bi_matrix_rows}, {"matrix_scale", bi_matrix_scale}, {"matrix_set", bi_matrix_set}, {"matrix_sub", bi_matrix_sub},
+    {"matrix_trace", bi_matrix_trace}, {"matrix_transpose", bi_matrix_transpose}, {"max", bi_max}, {"mean", bi_mean},
+    {"median", bi_median}, {"min", bi_min}, {"mkdir", bi_mkdir}, {"mod_inverse", bi_mod_inverse},
+    {"monotonic_ms", bi_monotonic_ms}, {"mutex_free", bi_mutex_free}, {"mutex_is_locked", bi_mutex_is_locked}, {"mutex_lock", bi_mutex_lock},
+    {"mutex_new", bi_mutex_new}, {"mutex_try_lock", bi_mutex_try_lock}, {"mutex_unlock", bi_mutex_unlock}, {"next_prime", bi_next_prime},
+    {"now_ms", bi_now_ms}, {"ord", bi_ord}, {"os_name", bi_os_name}, {"pad_left", bi_pad_left},
+    {"pad_right", bi_pad_right}, {"path_basename", bi_path_basename}, {"path_dirname", bi_path_dirname}, {"path_extension", bi_path_extension},
+    {"path_is_absolute", bi_path_is_absolute}, {"path_is_relative", bi_path_is_relative}, {"path_join", bi_path_join}, {"path_normalize", bi_path_normalize},
+    {"path_replace_extension", bi_path_replace_extension}, {"path_stem", bi_path_stem}, {"pbkdf2_sha256", bi_pbkdf2_sha256}, {"pbkdf2_sha512", bi_pbkdf2_sha512},
+    {"percentile", bi_percentile}, {"perm", bi_perm}, {"pi_digits", bi_pi_digits}, {"pi_str", bi_pi_str},
+    {"pow", builtin_pow}, {"radians", bi_radians}, {"rag_range", bi_rag_range}, {"random_bytes", bi_random_bytes},
+    {"random_float", bi_random_float}, {"random_hex", bi_random_hex}, {"random_int", bi_random_int}, {"random_secure", bi_random_secure},
+    {"random_u64", bi_random_u64}, {"read_bytes", bi_read_bytes}, {"read_lines", bi_read_lines}, {"read_text", bi_read_text},
+    {"real", bi_real}, {"repeat_text", bi_repeat_text}, {"replace", bi_replace}, {"reverse_array", bi_reverse_array},
+    {"reverse_text", bi_reverse_text}, {"round", bi_round}, {"scrypt", bi_scrypt}, {"secure_zero", bi_secure_zero},
+    {"sha256", bi_sha256}, {"sha256_hex", bi_sha256_hex}, {"sha3_256", bi_sha3_256}, {"sha3_256_hex", bi_sha3_256_hex},
+    {"sha3_512", bi_sha3_512}, {"sha3_512_hex", bi_sha3_512_hex}, {"sha512", bi_sha512}, {"sha512_hex", bi_sha512_hex},
+    {"shake128", bi_shake128}, {"shake256", bi_shake256}, {"sign", bi_sign}, {"simpson", bi_simpson},
+    {"sin", bi_sin}, {"sinh", bi_sinh}, {"smoothstep", bi_smoothstep}, {"solve_linear", bi_solve_linear},
+    {"sort_array", bi_sort_array}, {"split_count", bi_split_count}, {"split_text", bi_split_text}, {"sqrt", bi_sqrt},
+    {"sqrt2_digits", bi_sqrt2_digits}, {"sqrt2_str", bi_sqrt2_str}, {"starts_with", bi_starts_with}, {"std", bi_std},
+    {"step", bi_step}, {"str_from_bytes", bi_str_from_bytes}, {"strlen", bi_strlen}, {"substr_bytes", bi_substr_bytes},
+    {"tan", bi_tan}, {"tanh", bi_tanh}, {"tape", bi_tape}, {"task_cancel", bi_task_cancel},
+    {"task_count", bi_task_count}, {"task_error", bi_task_error}, {"task_is_done", bi_task_is_done}, {"task_release", bi_task_release},
+    {"task_result", bi_task_result}, {"task_start", bi_task_start}, {"task_status", bi_task_status}, {"task_wait", bi_task_wait},
+    {"temp_dir", bi_temp_dir}, {"text_center", bi_text_center}, {"text_char_freq", bi_text_char_freq}, {"text_concat", bi_text_concat},
+    {"text_ends_with_ci", bi_text_ends_with_ci}, {"text_join", bi_text_join}, {"text_lines", bi_text_lines}, {"text_replace_first", bi_text_replace_first},
+    {"text_starts_with_ci", bi_text_starts_with_ci}, {"text_truncate", bi_text_truncate}, {"text_words", bi_text_words}, {"time_unix", bi_time_unix},
+    {"title_case", bi_title_case}, {"to_number", bi_to_number}, {"to_text", builtin_to_text}, {"trapz", bi_trapz},
+    {"trim", bi_trim}, {"trim_left", bi_trim_left}, {"trim_right", bi_trim_right}, {"trunc", bi_trunc},
+    {"type_of", bi_type_of}, {"u32_to_bytes", bi_u32_to_bytes}, {"u64_to_bytes", bi_u64_to_bytes}, {"unhex", bi_unhex},
+    {"upper", bi_upper}, {"url_decode", bi_url_decode}, {"url_encode", bi_url_encode}, {"utf8_at", bi_utf8_at},
+    {"utf8_len", bi_utf8_len}, {"uuid_v4", bi_uuid_v4}, {"variance", bi_variance},
+    {"warnings_clear", bi_warnings_clear}, {"warnings_count", bi_warnings_count}, {"warnings_get", bi_warnings_get},
+    {"warnings_last", bi_warnings_last}, {"write_bytes", bi_write_bytes},
+    {"write_text", bi_write_text}, {"x25519", bi_x25519}, {"x25519_base", bi_x25519_base}, {"xchacha20_poly1305_decrypt", bi_xchacha20_poly1305_decrypt},
+    {"xchacha20_poly1305_encrypt", bi_xchacha20_poly1305_encrypt}, {"zeta", bi_zeta},
     {NULL, NULL}
 };
 

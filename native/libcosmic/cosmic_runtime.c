@@ -278,6 +278,7 @@ static void session_copy_options(CosmicSessionImpl *s, const CosmicRunOptions *s
             COPY_IF_PRESENT(o, src, sz, CosmicRunOptions, argc);
         if (sz >= offsetof(CosmicRunOptions, argv) + sizeof(src->argv))
             argv = src->argv;
+        COPY_IF_PRESENT(o, src, sz, CosmicRunOptions, no_warnings);
     }
 
     if (o->opt_level < 0) o->opt_level = 0;
@@ -288,6 +289,7 @@ static void session_copy_options(CosmicSessionImpl *s, const CosmicRunOptions *s
     o->allow_external = o->allow_external ? 1 : 0;
     if (o->no_input < -1 || o->no_input > 1) o->no_input = -1;
     if (o->max_loop < 0) o->max_loop = 0;
+    o->no_warnings = o->no_warnings ? 1 : 0;
 
     o->working_dir = working_dir ? arena_strdup(s, working_dir) : NULL;
     argc = o->argc;
@@ -1117,6 +1119,7 @@ static void session_apply_vm_settings(CosmicSessionImpl *s, Vm *vm, SessionRunCt
                                          : (s->opts.no_input ? 1 : 0);
     vm->max_loop_iterations = (long)(s->opts.max_loop > 0 ? s->opts.max_loop : 0);
     if (s->opts.strict >= 0) vm->strict = s->opts.strict ? 1 : 0;
+    vm_set_no_warnings(vm, s->opts.no_warnings);
     vm->prog_argc = s->opts.argc;
     vm->prog_argv = s->opts.argv;
     vm_jit_configure(vm, s->opts.jit ? 1 : 0, 200, 0);
@@ -1211,6 +1214,18 @@ static int session_run_impl(CosmicSessionImpl *s) {
     ctx.s = s;
     ctx.vm = vm;
     session_apply_vm_settings(s, vm, &ctx);
+    if (vm->strict && vm->tolerant) {
+        cosmic_mutex_lock(&s->state_mutex);
+        s->vm = NULL;
+        s->running = 0;
+        s->stop_requested = 0;
+        cosmic_mutex_unlock(&s->state_mutex);
+        vm_free(vm);
+        free(wd);
+        session_make_result(s, COSMIC_RUN_INVALID, 0, run_path, 0,
+                            "strict and tolerant are mutually exclusive");
+        return COSMIC_RUN_INVALID;
+    }
 
     int use_cwd = (wd && *wd && path_is_dir(wd)) ? 1 : 0;
     char *oldcwd = NULL;

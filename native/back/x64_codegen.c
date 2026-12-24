@@ -1,12 +1,13 @@
-/* v12 Tabby Cat: CBC1 字节码 -> x86-64 机器码 -> 自带 PE 写入器 + 内嵌运行时镜像。
+/* v12 Tabby Cat: CBC2 字节码（兼容 CBC1 ESU）-> x86-64 机器码 -> 自带 PE 写入器 + 内嵌运行时镜像。
  *
- * 覆盖全部 CBC1 操作码：栈/数值/变量/比较走内联快路径或 vm_do_* 辅助，其余
+ * 覆盖全部 CBC 操作码：栈/数值/变量/比较走内联快路径或 vm_do_* 辅助，其余
  * （文本/数组/记录/tape/try/dog/block/DLL/打印/…）由运行时里的单步解释器
  * vm_exec_one 兜底——语义与 cosmicvm 完全一致。全部状态都在 Vm 结构里，
  * cosmic_entry(vm) 按内嵌的 pc→本机偏移表（pc_map）跳到对应指令，因此
  * 出错/try 恢复时只需重新调用 cosmic_entry 即可在任意指令处继续。 */
 #include "x64_codegen.h"
 #include "x64.h"
+#include "cpu.h"
 #include "x64_pe.h"
 #include "rt_image.h"
 #include "rt_payload.h"
@@ -14,8 +15,15 @@
 #include "isa.h"
 #include "disasm.h"
 #include "vm.h"
+#include "numloop.h"
+#include "numloop_codegen.h"
+#include "nir.h"
+#include "cbc.h"
+#include "typeinfo.h"
+#include "v22loop.h"
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,9 +79,13 @@ typedef struct {
     BcFunc *funcs;
     int nfuncs;
     uint8_t math_mode, precision;
+    uint16_t flags;
+    uint8_t cpu_tier; /* v18.1 header byte 15 hint */
     struct { uint32_t pc, line; } *lines;
     int nlines;
     char **texts;
+    TypeInfo *types; /* v22: TYPES metadata (parsed or derived) */
+    int has_types;
 } Bc;
 
 static uint32_t rd_u32(const unsigned char *p) {
@@ -111,24 +123,28 @@ static int const_f64_bits(const Bc *bc, uint32_t index, uint64_t *out) {
 
 static int bc_open(Bc *bc, const unsigned char *data, size_t len, AotError *error) {
     memset(bc, 0, sizeof(*bc));
-    if (len < CBC_HEADER_SIZE || memcmp(data, CBC_MAGIC, 4) != 0)
-        return fail(error, 0, "not a CBC1 bytecode file");
-    if (cbc_get_u16(data + 4) != CBC_VERSION)
-        return fail(error, 0, "unsupported CBC version %u", (unsigned)cbc_get_u16(data + 4));
+    CbcImage img;
+    char *ierr = NULL;
+    if (!cbc_open(data, len, &img, &ierr)) {
+        fail(error, 0, "%s", ierr ? ierr : "invalid bytecode");
+        free(ierr);
+        return -1;
+    }
     bc->data = data;
     bc->len = len;
-    bc->math_mode = data[13];
-    bc->precision = data[14] ? data[14] : 15;
-    bc->entry_pc = rd_u32(data + 16);
-    bc->const_count = rd_u32(data + 20);
-    bc->code_len = rd_u32(data + 24);
-    uint32_t func_count = rd_u32(data + 36);
-    uint32_t line_off = rd_u32(data + 40);
-    uint32_t line_count = rd_u32(data + 44);
-    uint32_t const_off = rd_u32(data + 48);
-    uint32_t code_off = rd_u32(data + 52);
-    uint32_t func_off = rd_u32(data + 56);
-    if ((size_t)code_off + bc->code_len > len) return fail(error, 0, "corrupt bytecode layout");
+    bc->math_mode = img.math_mode;
+    bc->precision = img.precision ? img.precision : 15;
+    bc->flags = img.flags;
+    bc->cpu_tier = img.cpu_tier;
+    bc->entry_pc = img.entry_pc;
+    bc->const_count = img.const_count;
+    bc->code_len = img.code_count;
+    uint32_t func_count = img.func_count;
+    uint32_t line_off = img.line_table_off;
+    uint32_t line_count = img.line_count;
+    uint32_t const_off = img.const_off;
+    uint32_t code_off = img.code_off;
+    uint32_t func_off = img.func_off;
     bc->code = data + code_off;
     bc->const_off = (uint32_t *)xcalloc(bc->const_count ? bc->const_count : 1, sizeof(uint32_t));
     {
@@ -163,6 +179,24 @@ static int bc_open(Bc *bc, const unsigned char *data, size_t len, AotError *erro
         bc->funcs[i].locals = rd_u32(data + off + 12);
         bc->funcs[i].flags = rd_u32(data + off + 16);
     }
+    /* v22: load CBC2 TYPES metadata for the AOT backend (derive when absent). */
+    if (img.version == 2) {
+        TypeInfo *ti = (TypeInfo *)xcalloc(1, sizeof(TypeInfo));
+        char *terr = NULL;
+        int ok;
+        if (img.has_types)
+            ok = typeinfo_parse_blob(data + img.types_off, img.types_size, &img, ti, &terr);
+        else
+            ok = typeinfo_analyze_image(&img, ti, &terr);
+        free(terr);
+        if (ok) {
+            bc->types = ti;
+            bc->has_types = img.has_types;
+        } else {
+            typeinfo_free(ti);
+            free(ti);
+        }
+    }
     return 0;
 }
 
@@ -175,6 +209,60 @@ typedef struct {
     int64_t imm;
     uint32_t next;
 } Insn;
+
+static int aot_try_v22_loop(NumLoopCodegen *cg, const Bc *bc,
+                            uint32_t start, uint32_t end,
+                            int allow_fma, int allow_reassoc) {
+    int func_locals = 0;
+    int found = -1;
+    uint32_t best = 0;
+    for (int f = 0; f < bc->nfuncs; ++f) {
+        if (bc->funcs[f].entry <= start && bc->funcs[f].entry >= best) {
+            best = bc->funcs[f].entry;
+            found = f;
+        }
+    }
+    if (found >= 0) func_locals = (int)bc->funcs[found].locals;
+    if (func_locals <= 0) return 0;
+    V22FuncView *fv = (V22FuncView *)xcalloc((size_t)(bc->nfuncs ? bc->nfuncs : 1), sizeof(V22FuncView));
+    for (int i = 0; i < bc->nfuncs; i++) {
+        fv[i].entry = bc->funcs[i].entry;
+        fv[i].argc = bc->funcs[i].argc;
+        fv[i].locals = bc->funcs[i].locals;
+        fv[i].flags = bc->funcs[i].flags;
+        fv[i].name = const_text(bc, bc->funcs[i].name_off);
+    }
+    V22LoopEnv env;
+    memset(&env, 0, sizeof(env));
+    env.data = bc->data;
+    env.data_len = bc->len;
+    env.code = bc->code;
+    env.code_len = bc->code_len;
+    env.const_off = bc->const_off;
+    env.const_count = bc->const_count;
+    env.math_mode = bc->math_mode;
+    env.strict = (bc->flags & CBC_FLAG_STRICT) ? 1 : 0;
+    env.tolerant = (bc->flags & CBC_FLAG_TOLERANT) ? 1 : 0;
+    env.cpu_tier = cg->cpu_tier;
+    env.allow_fma = allow_fma;
+    env.allow_reassoc = allow_reassoc;
+    env.max_slot = (uint32_t)func_locals;
+    env.nfuncs = bc->nfuncs;
+    env.funcs = fv;
+    env.types = bc->has_types ? bc->types : NULL;
+    int max_depth = 0;
+    size_t old_len = cg->b->len;
+    size_t old_nlabels = cg->b->nlabels;
+    size_t old_nfixups = cg->b->nfixups;
+    int emitted = v22_emit_loop(&env, start, end, cg, &max_depth);
+    if (!emitted) {
+        cg->b->len = old_len;
+        cg->b->nlabels = old_nlabels;
+        cg->b->nfixups = old_nfixups;
+    }
+    free(fv);
+    return emitted;
+}
 
 static void decode_insn(const Bc *bc, uint32_t pc, Insn *out) {
     memset(out, 0, sizeof(*out));
@@ -237,6 +325,7 @@ enum {
     ABI_vm_do_set_last_none,
     ABI_vm_do_match_status,
     ABI_vm_do_call_begin,
+    ABI_vm_do_call_direct,
     ABI_vm_do_ret,
     ABI_cosmic_rt_vm_new,
     ABI_cosmic_rt_run,
@@ -266,6 +355,7 @@ static const uint32_t ABI_RVA[ABI_COUNT] = {
     (uint32_t)(RT_ADDR_vm_do_set_last_none - PE_IMAGE_BASE),
     (uint32_t)(RT_ADDR_vm_do_match_status - PE_IMAGE_BASE),
     (uint32_t)(RT_ADDR_vm_do_call_begin - PE_IMAGE_BASE),
+    (uint32_t)(RT_ADDR_vm_do_call_direct - PE_IMAGE_BASE),
     (uint32_t)(RT_ADDR_vm_do_ret - PE_IMAGE_BASE),
     (uint32_t)(RT_ADDR_cosmic_rt_vm_new - PE_IMAGE_BASE),
     (uint32_t)(RT_ADDR_cosmic_rt_run - PE_IMAGE_BASE),
@@ -305,6 +395,9 @@ _Static_assert(sizeof(Value) == 24, "emit_sync_sp assumes a 24-byte Value (see t
 #define OFF_VM_PC ((int32_t)offsetof(Vm, pc))
 #define OFF_VM_EXITING ((int32_t)offsetof(Vm, exiting))
 #define OFF_VM_EXIT_CODE ((int32_t)offsetof(Vm, exit_code))
+#define OFF_VM_CPU_TIER ((int32_t)offsetof(Vm, cpu_tier))
+#define AOT_ARR_DATA_OFF ((int32_t)offsetof(ArrayVal, data))
+#define AOT_ARR_LEN_OFF  ((int32_t)offsetof(ArrayVal, len))
 
 static void push_fix(Gen *g, size_t imm_offset, int kind, uint32_t index) {
     if (g->nfixes == g->fixes_cap) {
@@ -553,14 +646,39 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
         case OP_CALL: {
             int fallback = x64_new_label(b);
             int done = x64_new_label(b);
-            prepare_call(g, next_pc);
-            x64_mov_ri32(b, X64_RDX, (int32_t)in->a);
-            x64_mov_ri32(b, X64_R8, (int32_t)in->b);
-            emit_abi_call(g, ABI_vm_do_call_begin);
-            x64_test_rr32(b, X64_RAX, X64_RAX);
-            x64_jcc(b, X64_CC_S, fallback);
-            finish_call(g);
-            x64_jmp(b, g->label_dispatch);
+            int direct_fi = -1;
+            if (in->a < g->bc->const_count) {
+                const char *cname = const_text(g->bc, in->a);
+                if (cname) {
+                    for (int fi = 0; fi < g->bc->nfuncs; fi++) {
+                        uint32_t noff = g->bc->funcs[fi].name_off;
+                        const char *fname = const_text(g->bc, noff);
+                        if (fname && str_ieq(fname, cname)) { direct_fi = fi; break; }
+                    }
+                }
+            }
+            if (direct_fi >= 0) {
+                /* v18: AOT direct call - the callee index is known at compile
+                 * time; a tiny runtime helper builds the frame and jumps to the
+                 * callee's compiled entry through the dispatch table. */
+                prepare_call(g, next_pc);
+                x64_mov_ri32(b, X64_RDX, (int32_t)direct_fi);
+                x64_mov_ri32(b, X64_R8, (int32_t)in->b);
+                emit_abi_call(g, ABI_vm_do_call_direct);
+                x64_test_rr32(b, X64_RAX, X64_RAX);
+                x64_jcc(b, X64_CC_S, fallback);
+                finish_call(g);
+                x64_jmp(b, g->label_dispatch);
+            } else {
+                prepare_call(g, next_pc);
+                x64_mov_ri32(b, X64_RDX, (int32_t)in->a);
+                x64_mov_ri32(b, X64_R8, (int32_t)in->b);
+                emit_abi_call(g, ABI_vm_do_call_begin);
+                x64_test_rr32(b, X64_RAX, X64_RAX);
+                x64_jcc(b, X64_CC_S, fallback);
+                finish_call(g);
+                x64_jmp(b, g->label_dispatch);
+            }
             x64_bind(b, fallback);
             finish_call(g);
             emit_exec_one(g, pc, next_pc);
@@ -589,6 +707,62 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
             emit_abi_call(g, ABI_vm_do_ret);
             finish_call(g);
             x64_jmp(b, g->label_dispatch);
+            break;
+        }
+        case OP_LOAD_INDEX: {
+            /* v18 fast path: [.. array, index] -> [.. value]; guards fall back to
+             * the interpreter so every error message stays identical. */
+            int fallback = x64_new_label(b);
+            int done = x64_new_label(b);
+            x64_mov_rm32(b, X64_RAX, X64_R12, -2 * VAL_SIZE + VAL_TAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_ARRAY);
+            x64_jcc(b, X64_CC_NE, fallback);
+            x64_mov_rm32(b, X64_RAX, X64_R12, -VAL_SIZE + VAL_TAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_INT);
+            x64_jcc(b, X64_CC_NE, fallback);
+            x64_mov_rm(b, X64_RAX, X64_R12, -2 * VAL_SIZE + VAL_DATA_OFF);
+            x64_mov_rm(b, X64_RDX, X64_R12, -VAL_SIZE + VAL_DATA_OFF);
+            x64_cmp_rm(b, X64_RDX, X64_RAX, AOT_ARR_LEN_OFF);
+            x64_jcc(b, X64_CC_AE, fallback);
+            x64_mov_rm(b, X64_RAX, X64_RAX, AOT_ARR_DATA_OFF);
+            x64_movsd_xmi(b, X64_XMM0, X64_RAX, X64_RDX, 3, 0);
+            x64_sub_ri(b, X64_R12, 2 * VAL_SIZE);
+            x64_mov_mi32(b, X64_R12, VAL_TAG_OFF, V_FLOAT);
+            x64_mov_mi32(b, X64_R12, VAL_TAG_OFF + 4, 0);
+            x64_movsd_mx(b, X64_R12, VAL_DATA_OFF, X64_XMM0);
+            x64_mov_mi32(b, X64_R12, VAL_DATA_OFF + 8, 0);
+            x64_mov_mi32(b, X64_R12, VAL_DATA_OFF + 12, 0);
+            x64_add_ri(b, X64_R12, VAL_SIZE);
+            x64_jmp(b, done);
+            x64_bind(b, fallback);
+            emit_exec_one(g, pc, next_pc);
+            x64_bind(b, done);
+            break;
+        }
+        case OP_STORE_INDEX: {
+            int fallback = x64_new_label(b);
+            int done = x64_new_label(b);
+            x64_mov_rm32(b, X64_RAX, X64_R12, -3 * VAL_SIZE + VAL_TAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_ARRAY);
+            x64_jcc(b, X64_CC_NE, fallback);
+            x64_mov_rm32(b, X64_RAX, X64_R12, -2 * VAL_SIZE + VAL_TAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_INT);
+            x64_jcc(b, X64_CC_NE, fallback);
+            x64_mov_rm32(b, X64_RAX, X64_R12, -VAL_SIZE + VAL_TAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_FLOAT);
+            x64_jcc(b, X64_CC_NE, fallback);
+            x64_mov_rm(b, X64_RAX, X64_R12, -3 * VAL_SIZE + VAL_DATA_OFF);
+            x64_mov_rm(b, X64_RDX, X64_R12, -2 * VAL_SIZE + VAL_DATA_OFF);
+            x64_cmp_rm(b, X64_RDX, X64_RAX, AOT_ARR_LEN_OFF);
+            x64_jcc(b, X64_CC_AE, fallback);
+            x64_mov_rm(b, X64_RAX, X64_RAX, AOT_ARR_DATA_OFF);
+            x64_movsd_xm(b, X64_XMM0, X64_R12, -VAL_SIZE + VAL_DATA_OFF);
+            x64_movsd_mxi(b, X64_RAX, X64_RDX, 3, 0, X64_XMM0);
+            x64_sub_ri(b, X64_R12, 3 * VAL_SIZE);
+            x64_jmp(b, done);
+            x64_bind(b, fallback);
+            emit_exec_one(g, pc, next_pc);
+            x64_bind(b, done);
             break;
         }
         case OP_EXIT:
@@ -775,6 +949,89 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     x64_pop(b, X64_RBX);
     x64_ret(b);
 
+    /* v17: find natural numeric loops for register-machine specialisation. */
+    int *loop_of_pc = (int *)xmalloc(sizeof(int) * (size_t)(bc.code_len + 1));
+    for (uint32_t i = 0; i <= bc.code_len; ++i) loop_of_pc[i] = -1;
+    NumLoopInfo *loops = NULL;
+    int nloops = 0;
+    uint64_t *f64pool = NULL;
+    uint32_t f64pool_n = bc.const_count;
+    if (f64pool_n) {
+        f64pool = (uint64_t *)xcalloc(f64pool_n, sizeof(uint64_t));
+        for (uint32_t i = 0; i < f64pool_n; ++i) const_f64_bits(&bc, i, &f64pool[i]);
+    }
+    if (!(bc.flags & CBC_FLAG_STRICT) && !(bc.flags & CBC_FLAG_TOLERANT) &&
+        (bc.math_mode == MATH_FLOAT64 || bc.math_mode == MATH_FLOAT32 || bc.math_mode == MATH_INT64)) {
+        /* candidate loops: backward jumps; end is the instruction after the jump,
+         * target is the loop header (first instruction with pc >= target that
+         * the natural loop starts at).  We accept any backward JMP/JMP_IF_*. */
+        uint32_t pc = 0;
+        while (pc < bc.code_len) {
+            Insn in;
+            decode_insn(&bc, pc, &in);
+            if ((in.op == OP_JMP || in.op == OP_JMP_IF_FALSE || in.op == OP_JMP_IF_TRUE) &&
+                in.a < pc) {
+                uint32_t start = in.a, end = in.next;
+                int already = 0;
+                for (int k = 0; k < nloops; ++k)
+                    if (loops[k].start_pc == start) { already = 1; break; }
+                if (!already) {
+                    int func_locals = 0;
+                    {
+                        int found = -1;
+                        uint32_t best = 0;
+                        for (int f = 0; f < bc.nfuncs; ++f)
+                            if (bc.funcs[f].entry <= start && bc.funcs[f].entry >= best) {
+                                best = bc.funcs[f].entry; found = f;
+                            }
+                        if (found >= 0) func_locals = (int)bc.funcs[found].locals;
+                    }
+                    NumLoopInfo nl;
+                    int add_loop = numloop_analyze(bc.code, bc.code_len, start, end, bc.math_mode, 0,
+                                                   func_locals, f64pool, f64pool_n, &nl);
+                    if (!add_loop) {
+                        int nested = 0;
+                        for (int k = 0; k < nloops; ++k)
+                            if (loops[k].start_pc >= start && loops[k].end_pc <= end) nested = 1;
+                        if (!nested) {
+                            memset(&nl, 0, sizeof(nl));
+                            nl.start_pc = start;
+                            nl.end_pc = end;
+                            nl.nlocals = func_locals;
+                            add_loop = 1;
+                        }
+                    }
+                    if (add_loop) {
+                        loops = (NumLoopInfo *)xrealloc(loops, sizeof(NumLoopInfo) * (size_t)(nloops + 1));
+                        loops[nloops] = nl;
+                        for (uint32_t p = start; p < end; ) {
+                            if (p < bc.code_len && loop_of_pc[p] < 0) loop_of_pc[p] = nloops;
+                            Insn t;
+                            decode_insn(&bc, p, &t);
+                            if (t.next <= p) break;
+                            p = t.next;
+                        }
+                        nloops++;
+                    }
+                }
+            }
+            if (in.next <= pc) break;
+            pc = in.next;
+        }
+    }
+    int *loop_entry_lbl = nloops ? (int *)xmalloc(sizeof(int) * (size_t)nloops) : NULL;
+    int *loop_fallback_lbl = nloops ? (int *)xmalloc(sizeof(int) * (size_t)nloops) : NULL;
+    for (int k = 0; k < nloops; ++k) {
+        loop_entry_lbl[k] = x64_new_label(b);
+        loop_fallback_lbl[k] = -1;
+    }
+    if (getenv("COSMIC_AOT_DEBUG")) {
+        fprintf(stderr, "[aot] numeric loops candidate scan done: nloops=%d flags=0x%x mode=%d\n", nloops, bc.flags, bc.math_mode);
+        for (int k = 0; k < nloops; ++k)
+            fprintf(stderr, "[aot] numeric loop %d [%u,%u) nlocals=%d depth=%d\n",
+                    k, loops[k].start_pc, loops[k].end_pc, loops[k].nlocals, loops[k].max_depth);
+    }
+
     /* ---- 指令线性展开 ---- */
     {
         uint32_t pc = 0;
@@ -783,10 +1040,122 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
             decode_insn(&bc, pc, &in);
             x64_bind(b, labels[pc]);
             g.pc_map[pc] = (uint32_t)(g.code.len - g.code_origin_off);
+            if (loop_of_pc[pc] >= 0 && loops[loop_of_pc[pc]].start_pc == pc) {
+                /* guard-fail fallback label sits right after the entry jump, so a
+                 * failed guard falls through to the generic instruction stream */
+                loop_fallback_lbl[loop_of_pc[pc]] = x64_new_label(b);
+                x64_jmp(b, loop_entry_lbl[loop_of_pc[pc]]);
+                x64_bind(b, loop_fallback_lbl[loop_of_pc[pc]]);
+            }
             emit_instruction(&g, &in, pc, labels, in.next);
             pc = in.next;
         }
         x64_jmp(b, g.label_epilogue);
+    }
+
+    /* ---- specialised numeric loops (out of line, after the instruction stream) ---- */
+    int aot_tier = cosmic_cpu_host_tier();
+    if (aot_tier > COSMIC_CPU_V2A) aot_tier = COSMIC_CPU_V2A;
+    if (aot_tier < COSMIC_CPU_V1) aot_tier = COSMIC_CPU_V1;
+    /* the CBC header hint (--cpu) caps the AOT target: auto (0) = host;
+     * a hint at or below v1 keeps only the v1 baseline loop */
+    if (bc.cpu_tier >= CPU_HDR_V1 && bc.cpu_tier <= CPU_HDR_V2A && bc.cpu_tier < aot_tier)
+        aot_tier = bc.cpu_tier;
+    int aot_fma = (bc.flags & CBC_FLAG_FMA) ? 1 : 0;
+    int aot_reassoc = (bc.flags & CBC_FLAG_REASSOC) ? 1 : 0;
+    for (int k = 0; k < nloops; ++k) {
+        NumLoopInfo *nl = &loops[k];
+        x64_bind(b, loop_entry_lbl[k]);
+        int l_fail = x64_new_label(b);
+        int l_exit = x64_new_label(b);
+        int l_deopt = x64_new_label(b);
+        /* v18.1: the baseline loop always targets v1 (SSE2).  When the host
+         * and build target are above v1, also emit the tier-specialised loop
+         * and dispatch on vm->cpu_tier at loop entry. */
+        x64_mov_rm32(b, X64_RAX, X64_RBX, OFF_VM_CPU_TIER);
+        if (aot_tier > COSMIC_CPU_V1) {
+            int l_baseline = x64_new_label(b);
+            x64_cmp_ri(b, X64_RAX, aot_tier);
+            x64_jcc(b, X64_CC_L, l_baseline);
+            /* tier-specialised loop */
+            {
+                NumLoopCodegen cg;
+                memset(&cg, 0, sizeof(cg));
+                cg.b = b;
+                cg.loop = nl;
+                cg.reg_vm = X64_RBX;
+                cg.reg_locals = X64_R13;
+                cg.reg_stack = X64_R14;
+                cg.label_guard_fail = l_fail;
+                cg.label_exit_dispatch = l_exit;
+                cg.label_deopt_dispatch = l_deopt;
+                cg.cpu_tier = aot_tier;
+                cg.allow_fma = aot_fma;
+                cg.allow_reassoc = aot_reassoc;
+                b->cpu_tier = aot_tier;
+                b->allow_fma = aot_fma;
+                if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+            }
+            int l_done = x64_new_label(b);
+            x64_jmp(b, l_done);
+            x64_bind(b, l_baseline);
+            {
+                NumLoopCodegen cg;
+                memset(&cg, 0, sizeof(cg));
+                cg.b = b;
+                cg.loop = nl;
+                cg.reg_vm = X64_RBX;
+                cg.reg_locals = X64_R13;
+                cg.reg_stack = X64_R14;
+                cg.label_guard_fail = l_fail;
+                cg.label_exit_dispatch = l_exit;
+                cg.label_deopt_dispatch = l_deopt;
+                cg.cpu_tier = COSMIC_CPU_V1;
+                cg.allow_fma = 0;
+                b->cpu_tier = COSMIC_CPU_V1;
+                b->allow_fma = 0;
+                if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+            }
+            x64_bind(b, l_done);
+        } else {
+            NumLoopCodegen cg;
+            memset(&cg, 0, sizeof(cg));
+            cg.b = b;
+            cg.loop = nl;
+            cg.reg_vm = X64_RBX;
+            cg.reg_locals = X64_R13;
+            cg.reg_stack = X64_R14;
+            cg.label_guard_fail = l_fail;
+            cg.label_exit_dispatch = l_exit;
+            cg.label_deopt_dispatch = l_deopt;
+            cg.cpu_tier = COSMIC_CPU_V1;
+            cg.allow_fma = 0;
+            b->cpu_tier = COSMIC_CPU_V1;
+            b->allow_fma = 0;
+            if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+        }
+
+        x64_bind(b, l_fail);
+        if (loop_fallback_lbl[k] >= 0) x64_jmp(b, loop_fallback_lbl[k]);
+        else x64_jmp(b, labels[nl->start_pc]);
+
+        x64_bind(b, l_exit);
+        /* vm->pc was written by the loop codegen (exit target); route it back
+         * through the AOT dispatch */
+        x64_jmp(b, g.label_dispatch);
+
+        x64_bind(b, l_deopt);
+        /* the loop codegen materialised locals + the failing instruction's
+         * operands and set vm->pc; sync sp from R14 so the interpreter state
+         * matches the generic path, then dispatch. */
+        x64_mov_rr(b, X64_RAX, X64_R14);
+        x64_sub_rr(b, X64_RAX, X64_R15);
+        x64_shr_ri(b, X64_RAX, 3);
+        x64_mov_ri32(b, X64_RDX, 0xAAAAAAAB);
+        x64_imul_rr(b, X64_RAX, X64_RDX);
+        x64_shr_ri(b, X64_RAX, 33);
+        x64_mov_mr32(b, X64_RBX, OFF_VM_SP, X64_RAX);
+        x64_jmp(b, g.label_dispatch);
     }
 
     if (x64_resolve(&g.code) != 0) {
@@ -903,6 +1272,13 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     free(extra);
     free(iat_rvas);
     free(rt_fixed);
+    if (loops) {
+        for (int k = 0; k < nloops; ++k) numloop_free(&loops[k]);
+        free(loops);
+    }
+    free(loop_of_pc);
+    free(loop_entry_lbl);
+    free(f64pool);
     free(labels);
     free(g.pc_map);
     x64_free(&g.code);
@@ -919,3 +1295,4 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     return rc;
 }
 #endif
+

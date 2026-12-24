@@ -1,4 +1,5 @@
 #include "front.h"
+#include "cpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,18 +21,20 @@ static double wall_ms(void) {
 static void print_usage(FILE *out) {
     fputs(
         "usage: cosmicc <source.cos> [-o output.cbc] [--check] [--json]\n"
-        "                [-O0|-O1|-O2|--opt=N] [--target portable|host] [--strict]\n"
+        "                [-O0|-O1|-O2|-O3|--opt=N] [--target portable|host] [--strict] [--tolerant]\n"
         "\n"
-        "Compile Cosmic ASM source to CBC1 bytecode (hybrid stack + frame slots).\n"
+        "Compile Cosmic ASM source to CBC2 bytecode (hybrid stack + frame slots).\n"
         "  -o, --output PATH   write bytecode to PATH (default: <source>.cbc)\n"
         "  --check             only parse/validate, emit diagnostics\n"
         "  --json              with --check, report diagnostics as JSON\n"
         "  --strict            enable strict mode (rejects unsafe/empty-value syntax)\n"
+        "  --tolerant          enable tolerant mode (warnings + fallback values)\n"
         "  --emit-pre          print include-expanded + HOP-expanded source\n"
         "  --stats             print per-phase timings to stderr\n"
-        "  -O0|-O1|-O2|--opt=N optimisation level (default: -O0, byte-identical to stage0)\n"
+        "  -O0|-O1|-O2|-O3|--opt=N optimisation level (default: -O0, byte-identical to stage0)\n"
         "  -O                  same as -O1\n"
-        "  --target portable|host  bytecode target (default: portable, runs on every platform)\n", out);
+        "  --target portable|host  bytecode target (default: portable, runs on every platform)\n"
+        "  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint written to the CBC header\n", out);
 }
 
 static void json_escape(const char *s) {
@@ -59,24 +62,29 @@ int main(int argc, char **argv) {
     int emit_pre = 0;
     int show_stats = 0;
     int strict = 0;
+    int tolerant = 0;
     const char *target = NULL;
+    const char *cpu = NULL;
     int opt = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { print_usage(stdout); return 0; }
         else if (strcmp(argv[i], "--check") == 0) check = 1;
         else if (strcmp(argv[i], "--json") == 0) json = 1;
         else if (strcmp(argv[i], "--strict") == 0) strict = 1;
+        else if (strcmp(argv[i], "--tolerant") == 0) tolerant = 1;
         else if (strcmp(argv[i], "--emit-pre") == 0) emit_pre = 1;
         else if (strcmp(argv[i], "--stats") == 0) show_stats = 1;
         else if (strcmp(argv[i], "-O") == 0) opt = 1;
         else if (strcmp(argv[i], "-O0") == 0) opt = 0;
         else if (strcmp(argv[i], "-O1") == 0) opt = 1;
         else if (strcmp(argv[i], "-O2") == 0) opt = 2;
+        else if (strcmp(argv[i], "-O3") == 0) opt = 3;
         else if (strncmp(argv[i], "--opt=", 6) == 0) {
             const char *v = argv[i] + 6;
             if (strcmp(v, "0") == 0) opt = 0;
             else if (strcmp(v, "1") == 0) opt = 1;
             else if (strcmp(v, "2") == 0) opt = 2;
+            else if (strcmp(v, "3") == 0) opt = 3;
             else { fprintf(stderr, "cosmicc: unknown optimisation level '%s'\n", argv[i]); return 2; }
         }
         else if (strncmp(argv[i], "-O", 2) == 0) {
@@ -84,6 +92,11 @@ int main(int argc, char **argv) {
             return 2;
         }
         else if (strncmp(argv[i], "--target=", 9) == 0) target = argv[i] + 9;
+        else if (strncmp(argv[i], "--cpu=", 6) == 0) cpu = argv[i] + 6;
+        else if (strcmp(argv[i], "--cpu") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "cosmicc: missing value for --cpu\n"); return 2; }
+            cpu = argv[++i];
+        }
         else if (strcmp(argv[i], "--target") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "cosmicc: missing value for --target\n"); return 2; }
             target = argv[++i];
@@ -103,10 +116,22 @@ int main(int argc, char **argv) {
     if (!source) { print_usage(stderr); return 2; }
     cosmic_compile_set_opt_level(opt);
     cosmic_compile_set_strict(strict);
+    cosmic_compile_set_tolerant(tolerant);
     if (target) {
         if (strcmp(target, "host") == 0) cosmic_compile_set_host_target(1);
         else if (strcmp(target, "portable") == 0) cosmic_compile_set_host_target(0);
         else { fprintf(stderr, "cosmicc: unknown --target '%s' (expected portable or host)\n", target); return 2; }
+    }
+    if (cpu) {
+        int tier = cosmic_cpu_parse(cpu);
+        if (tier < 0) {
+            if (strcmp(cpu, "v3") == 0)
+                fprintf(stderr, "cosmicc: CPU tier 'v3' (AVX-512) is undefined in this build\n");
+            else
+                fprintf(stderr, "cosmicc: unknown CPU tier '%s' (expected auto, v1, v1b, v2, v2a)\n", cpu);
+            return 2;
+        }
+        cosmic_compile_set_cpu_tier(tier);
     }
 
     FrontDiag diag = { 0, NULL, NULL };

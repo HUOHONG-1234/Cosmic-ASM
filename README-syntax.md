@@ -4,6 +4,8 @@
 > 项目简介与 v15 发行说明看 [RELEASE_NOTES.md](./RELEASE_NOTES.md)。
 >
 > **v15（6.0.0 / Nyx）现状**：当前工具链为纯原生 `cosmic` / `cosmicc` / `cosmicvm` / `cosp`，新增 `CosmicSession` 全栈嵌入 ABI（`cosmic/runtime.h`，宿主只填表/选项）与 Linux（Debian / Arch x86_64）发行包；Python 参考解释器、C11 后端与 REPL/TUI 已于 v14 整体移除（仅本地归档，不入库）。下文带「已于 v14 移除」横幅的章节只作历史参考；当前实现、优化器与 CLI 参考见文末 v14 章。
+>
+> **v21（6.0.0 发行线）现状**：编译器默认且仅输出 **CBC2** 字节码；CBC1 进入 3 个月 ESU（只读兼容加载 + 弃用提示，之后冻结），并提供 `cosmic convert` 迁移工具；新增 Python 风格任意精度整数（`#%math = int` / `pyint`）与 opt-in PHP 风格容错（`#%tolerant = on|off|php`、CLI `--tolerant` / `--no-warnings`）。详见文末 v21 章。
 
 ## 目录
 
@@ -130,6 +132,33 @@
   - [测试与 CI](#测试与-ci)
   - [验证结果](#验证结果)
   - [已知限制](#已知限制-4)
+- [v16 Direct2D 与真并发](#v16-direct2d-与真并发)
+- [v17 float32、-O3、数值循环 JIT/AOT 与新 API](#v17-float32-o3数值循环-jitaot-与新-api)
+- [v18.1 CosmicCPU 分级（SSE2 → SSE4 → AVX2 → AVX2+FMA3）](#v181-cosmiccpu-分级sse2--sse4--avx2--avx2fma3)
+  - [等级表](#等级表)
+  - [检测与 CLI](#检测与-cli)
+  - [`#%fma = on`（FMA3 opt-in）](#fma--onfma3-opt-in)
+  - [实现位置](#实现位置)
+- [v18 数组下标访问与优化扩展](#v18-数组下标访问与优化扩展)
+  - [数组下标 `a[i]` 与 `set a[i] = v`](#数组下标-ai-与-set-ai--v)
+  - [字符串驻留](#字符串驻留)
+  - [数值循环扩展（JIT 与 AOT 共用）](#数值循环扩展jit-与-aot-共用)
+  - [AOT 调用与下标快速路径](#aot-调用与下标快速路径)
+  - [测试与基准](#测试与基准)
+- [v21 主推 CBC2、CBC1 ESU、Python 任意精度 int 与 PHP 容错](#v21-主推-cbc2cbc1-esupython-任意精度-int-与-php-容错)
+  - [CBC2 字节码格式与校验](#cbc2-字节码格式与校验)
+  - [CBC1 ESU 政策与迁移](#cbc1-esu-政策与迁移)
+  - [PYINT：`#%math = int` / `pyint`](#pyintmath--int--pyint)
+  - [容错模式：`#%tolerant`](#容错模式tolerant)
+  - [v21 已知限制](#v21-已知限制)
+  - [v21 测试与验证](#v21-测试与验证)
+- [v22 乐观执行、CBC2 TYPES 与快速矩阵内核](#v22-乐观执行cbc2-types-与快速矩阵内核)
+  - [CBC2 TYPES（TYP1）段](#cbc2-typestyp1段)
+  - [运行期类型反馈](#运行期类型反馈)
+  - [JIT 与数值循环](#jit-与数值循环)
+  - [快速矩阵乘法](#快速矩阵乘法)
+  - [v22 已知限制](#v22-已知限制)
+  - [v22 测试与验证](#v22-测试与验证)
 ---
 
 # Cosmic ASM 完整语法参考
@@ -141,7 +170,7 @@
 
 ## 运行
 
-`cosmic run` 是最常用入口：`.cos` 源码会先编译成 CBC1 字节码（默认 `-O2`，带字节码缓存）再交给原生 VM（默认开启混合循环 JIT）；`.cbc` 字节码直接运行。
+`cosmic run` 是最常用入口：`.cos` 源码会先编译成 CBC2 字节码（默认 `-O2`，带字节码缓存）再交给原生 VM（默认开启混合循环 JIT）；`.cbc` 字节码直接运行（CBC1 仅作 ESU 只读兼容加载并打印一次性弃用提示，可用 `cosmic convert` 迁移）。
 
 ```
 cosmic run 路径\到\程序.cos
@@ -236,7 +265,7 @@ if up = (ok) goto (push ({answer} = {(in = up)}))
 print (<{answer}>)
 ```
 
-- `math_run <表达式> = ? -类型`：求值。类型后缀 `-int32` / `-int64` / `-float64` / `-complex` / `-bigint` / `-uint32`；**文本结果不加后缀**。
+- `math_run <表达式> = ? -类型`：求值。类型后缀 `-int32` / `-int64` / `-float64` / `-float32` / `-complex` / `-bigint` / `-uint32`，以及 v21 的 `-int` / `-pyint`（Python 任意精度整数模式）；**文本结果不加后缀**。
 - `if up = (状态) goto (...)`：按状态跳转。
 - `print (<{var}>)` 打变量，`print (<{"literal"}>)` 打文本。
 - `kill {var}` 销毁变量；`sleep (30)` 暂停。
@@ -343,7 +372,7 @@ v5 的全部特性都在解释器和 GCC 编译版中同时实现，并由测试
 
 ### 位运算与 `-uint32`
 
-- 新增 `&`、`|`、`^`、`<<`、`>>`、`~`。位运算只能在整数模式下使用（`int32`/`int64`/`uint32`/`bigint`），在 `float64`/`complex` 下会明确报错。
+- 新增 `&`、`|`、`^`、`<<`、`>>`、`~`。位运算只能在整数模式下使用（`int32`/`int64`/`uint32`/`bigint`，以及 v21 的 `int`/`pyint`），在 `float64`/`complex` 下会明确报错。
 - 新增 `-uint32` 模式：结果按 2³² 回绕而不是报溢出，`>>` 恒为逻辑右移。用户函数在 `uint32` 模式下返回 `uint32_t`，函数体内也使用无符号语义。
 - `bigint` 模式下位运算以补码表示实现，`>>` 与 Python 一样是算术右移。
 - 新增 `hex(value[, width])`（返回字符串）和 `unhex(text)`（建议配 `bigint` 模式，因为结果可能超出 64 位）。
@@ -795,7 +824,7 @@ function build_list(n) -> text
 - `dog(status)` 检查最近完成的执行块状态；`dog(名称)` 检查指定名称执行块的状态。
 - `jump` 使用文件中的物理行号（包括空行和注释）；只可跳到当前执行块内直接的普通语句，避免跳入嵌套控制结构。
 - `math` 和 `execute` 是内置组件。`pe` 在 v6 起已移除，写入会报编译错误。
-- `#%math = int32`、`#%math = int64`、`#%math = float64`、`#%math = complex`、`#%math = bigint`、`#%math = uint32` 设置数学计算模式；单条表达式可用 `math_run ... = ? -complex` 或其他模式覆盖。`#%math` 每个程序只能声明一次。
+- `#%math = int32`、`#%math = int64`、`#%math = float64`、`#%math = float32`、`#%math = complex`、`#%math = bigint`、`#%math = uint32`、`#%math = int`（别名 `pyint`）设置数学计算模式；单条表达式可用 `math_run ... = ? -complex` / `-int` / `-pyint` 或其他模式覆盖。`#%math` 每个程序只能声明一次。
 - `#%precision = 17` 将 `float64` 数值结果设为 17 位有效数字（范围 1–17，默认 15）；该设置同时作用于解释器和 GCC 编译结果。它只控制显示精度，不会增加 `double` 的实际计算精度。
 - 数学表达式支持已赋值变量 `{name}`、带引号的字符串字面量 `{"text"}`、括号、`+ - * / // % **`、比较/逻辑运算，以及 `pi`、`e`、`tau` 常数。未知变量引用会报错。
 - 内置科学函数包括 `abs`、`sqrt`、三角/反三角和双曲函数、`exp`、`log`、`log10`、`log2`、`floor`、`ceil`、`pow`、`fmod`、`hypot`、`erf`、`erfc`、`gamma`、`lgamma`、`beta`、`zeta`，以及 Unicode 转换 `chr(codepoint)`、`ord(character)`。`ord` 参数须是一个 Unicode 字符（可使用字符串字面量或文本变量）；`chr` 的参数须是有效 Unicode 标量值。受当前 C 字符串表示限制，NUL 字符不支持。三角函数采用弧度。表达式由受限语法解析，不会执行任意 Python 代码。
@@ -3666,3 +3695,385 @@ print(<{G}>)
 * 性能：`scripts/bench_bootstrap.py`、`scripts/bench_startup.py` 与 `--stats` 已就绪；启动到首指令已实测全部低于 1 ms（见上表）。`opt_bootstrap.py --level 2` 的本机耗时见本轮验证输出（未在文档中固化易变的绝对秒数）。
 * `tests/native_english_ui.py` 对 `native/front/pre.c` 的 HOP 动词表使用白名单（中文动词/粒子/`存` 是语言表面）。
 * `#%no-precompute*` 的冻结粒度是**源语句行**（标识符边界提及冻结变量即整行冻结），不是逐变量数据流分析。
+
+---
+
+## v16 Direct2D 与真并发
+
+v16 在不改 CBC1/ISA 的前提下给原生运行时增加了三块能力：
+
+1. **Direct2D / DirectWrite / WIC 简化绘制 API**（Windows；Linux 编译通过但运行时明确返回 Windows-only 错误）；
+2. **HSP 风格真并发**：每个 `task_start` 创建独立 `Vm` + OS 线程，参数/结果深拷贝，通过 `chan_*` / `mutex_*` / `atomic_*` 通信；
+3. **懒惰 GC 策略与按需导入的 `lib/galgame.cos` GalGame 框架**：导入模块即 `gc_lazy(1)`，D2D/图片/音频资源由运行时与模块资源表持有，直到 `gal_shutdown`/`d2d_close` 才释放。
+
+### D2D 简化调用
+
+颜色统一为 `0xAARRGGBB`，用 `d2d_rgb(r,g,b)` / `d2d_rgba(r,g,b,a)` 构造。所有 `d2d_*` 必须在创建窗口/离屏目标的线程（主线程）调用；worker 任务调用会得到可被捕获的英文错误。
+
+| 分类 | 内置函数 |
+| --- | --- |
+| 生命周期 | `d2d_open(title,w,h)`、`d2d_open_offscreen(w,h)`、`d2d_close()`、`d2d_is_open()`、`d2d_is_window()`、`d2d_should_close()`、`d2d_resize(w,h)`、`d2d_fullscreen(on)`、`d2d_set_title(text)`、`d2d_present()` |
+| 绘制 | `d2d_clear(color)`、`d2d_fill_rect(x,y,w,h,color)`、`d2d_draw_rect(x,y,w,h,color,thickness)`、`d2d_fill_round_rect(x,y,w,h,radius,color)`、`d2d_fill_rect_gradient(x,y,w,h,c1,c2,vertical)`、`d2d_line(x1,y1,x2,y2,color,thickness)`、`d2d_fill_circle(cx,cy,r,color)`、`d2d_stroke_circle(cx,cy,r,color,thickness)`、`d2d_push_clip(x,y,w,h)` / `d2d_pop_clip()`、`d2d_push_transform(tx,ty,angle_deg,scale)` / `d2d_pop_transform()` |
+| 图片 | `d2d_image_load(path)`、`d2d_image_load_bytes(bytes)`、`d2d_image_free(handle)`、`d2d_image_width(handle)`、`d2d_image_height(handle)`、`d2d_draw_image(handle,x,y,w,h[,alpha])`、`d2d_draw_image_region(handle,sx,sy,sw,sh,dx,dy,dw,dh[,alpha])` |
+| 文字 | `d2d_text(text,x,y,size,color[,font])`（默认 `Microsoft YaHei UI` 回退 `Segoe UI`）、`d2d_text_wrapped(text,x,y,width,line_height,size,color[,font])`、`d2d_text_width(text,size[,font])`、`d2d_text_height(text,width,size[,font])`、`d2d_text_align(align)`（0 左 / 1 中 / 2 右） |
+| 输入/时间 | `d2d_mouse_x/y/wheel()`、`d2d_mouse_down/clicked(button)`（0 左 1 右 2 中）、`d2d_key_down/pressed(vk)`、`d2d_time()` / `d2d_dt()` / `d2d_fps()` / `d2d_frame_count()` |
+| 其它 | `d2d_screenshot(path)`（离屏目标导出 PNG）、`d2d_last_error()`、`await(ms)`（分片等待并泵 D2D 窗口消息，尊重停止请求） |
+
+语义要点：
+
+* 第一次绘制调用自动 `BeginDraw`，`d2d_present()` 结束一帧并泵消息；窗口模式自动处理 `D2DERR_RECREATE_TARGET`（重建 target，图片在下一次绘制时从保留的 WIC 位图重建）。
+* `d2d_image_load*` 失败返回 0 并设置 `d2d_last_error()`；`d2d_open*` 失败会 `vm_fail`。
+* `d2d_screenshot` 仅支持离屏目标（`d2d_open_offscreen`）。
+* 窗口/音频/图片资源与 VM `Value` 堆分离；`d2d_clear` 等调用不依赖 `gc_pin`，`lib/galgame.cos` 的模块资源表会在 `gal_shutdown` 前持续持有它们。
+
+### 真并发任务与同步
+
+`task_start(fn, ...args)` 立即启动一个独立 OS 线程，线程内用 `vm_load` 载入同一份字节码创建独立 `Vm`，不共享全局变量/栈/帧。参数与返回值做深拷贝（text/bytes/array/record/bigint）。worker 继承 strict/precision/输出与 `write`/`read_line`/`exec` host 钩子（宿主 `call` 不继承）。
+
+| API | 说明 |
+| --- | --- |
+| `task_start(fn, ...args)` | 创建并启动任务，返回 id（函数不存在/参数非法时 `vm_fail`）；可省略尾部参数（补 `none`） |
+| `task_wait(id[,timeout_ms])` | 阻塞等待并返回结果；超时返回 `none`；任务错误/停止时抛普通运行时错误（可 `try`/`catch`） |
+| `task_status(id)` | `"running"` / `"done"` / `"error"` / `"stopped"` / `"unknown"` |
+| `task_result(id)` / `task_error(id)` | 读取已完成结果（深拷贝）/ 错误文本 |
+| `task_cancel(id)` / `task_release(id)` / `task_count()` | 协作式取消 / 释放并 join / 活动任务数 |
+| `chan_new([cap])` | 通道；cap 0 为同步汇聚，1..4096 有界缓冲 |
+| `chan_send(id,v)` / `chan_recv(id)` / `chan_try_recv(id)` / `chan_close(id)` / `chan_len(id)` / `chan_free(id)` | 收发深拷贝；关闭且空时 `recv` 返回 `none` |
+| `mutex_new()` / `mutex_lock(id)` / `mutex_try_lock(id)` / `mutex_unlock(id)` / `mutex_free(id)` | 非递归互斥量；同一线程重复 lock 报错，`try_lock` 返回 1/0 |
+| `atomic_new([init])` / `atomic_get(id)` / `atomic_set(id,v)` / `atomic_add(id,delta)` / `atomic_cas(id,expected,desired)` / `atomic_free(id)` | 64 位原子操作；`add` 返回新值，`cas` 返回旧值 |
+
+退出 root VM 时 `vm_free` 会取消/唤醒/join 全部任务并销毁同步对象。旧 `#atom`/`proton` 仍保持 v4 的顺序语义，新代码用 `task_*`。
+
+### 懒惰 GC 与按需 GalGame 模块
+
+* `gc_lazy(on)` / `gc_is_lazy()` 开关与查询懒惰 GC 策略（strict 模式可用）；`gc_collect()` 是显式安全入口，`gc_pinned_count()` 返回当前 pin 计数总和。
+* `gc_pin({name})` / `gc_unpin({name})` 现在真实记录 pin 计数表；`The_world (stop/start)` 维护 `world_depth`，`force` 为显式安全空操作（strict 模式仍按 v14 禁止 `gc_pin`/`The_world`）。原生 VM 的 `Value` 仍是进程生命周期分配，因此 lazy 策略表达的是「暂停自动回收 + 原生资源独立所有权」，不是引用计数回收器。
+* `lib/galgame.cos` **不预加载**：只有脚本显式 `#%include`（路径相对声明文件，例如示例中的 `../lib/galgame.cos`）才展开。模块第一条可执行语句调用 `gc_lazy(1)`；`gal_init()` 内也幂等调用一次。
+* GalGame API 分层：
+  * 生命周期：`gal_init(title,w,h)`（Windows 开窗；非 Windows 跳过画面）、`gal_init_offscreen(w,h)`、`gal_run_begin()`、`gal_update()`、`gal_should_quit()`、`gal_shutdown()`；
+  * 背景/立绘：`gal_bg(path)`、`gal_bg_color(color)`、`gal_bg_transition(path,ms)`、`gal_sprite_add(name,path,x,y,w,h)`、`gal_sprite_show(name[,alpha])`、`gal_sprite_hide(name)`、`gal_sprite_move(name,x,y,ms)`、`gal_sprite_clear()`；
+  * 文本/选项：`gal_say(speaker,text[,options])`、`gal_textbox_style(x,y,w,h,bg,border,text_color,speaker_color,font_size)`、`gal_text_speed(cps)`、`gal_choose("选项1\n选项2\n...")`（`\n` 分隔；返回 0 基下标，无窗口返回 0；语言数组仅支持数值，故选项用文本行传递）；
+  * 音频：`gal_bgm(path[,vol])`、`gal_bgm_stop()`、`gal_se(path[,vol])`、`gal_volume(master)`（Windows 通过动态加载 `winmm.dll` 的 MCI 播放，失败返回 0；Linux stub 报 Windows-only 错误）；
+  * 转场/等待：`gal_fade_out(ms)`、`gal_fade_in(ms)`、`gal_fade_to(color,ms)`、`gal_wait(ms)`、`gal_wait_click()`；
+  * 历史/自动：`gal_history_add(speaker,text)`、`gal_history_show()`、`gal_auto_mode(on)`、`gal_skip_mode(on)`；
+  * 存读档/截图：`gal_save(slot,state_text)`、`gal_load(slot)`、`gal_save_exists(slot)`、`gal_delete_save(slot)`、`gal_screenshot(path)`（文件位于 `saves/slotN.sav`）。
+* 可选尾部参数由运行时补 `none`（非严格模式；严格模式仍要求参数个数精确匹配），因此 `gal_sprite_show("alice")` 与 `gal_sprite_show("alice", 128)` 都可用。
+* 模块加载的图片句柄进入 `gal_handles` 资源表，只有 `gal_shutdown()` 才调用 `d2d_image_free`；执行 `The_world (force)` 或丢弃脚本变量不会释放 D2D/WIC/音频/任务资源。`examples/galgame_demo.cos` 提供无素材可运行演示。
+
+v16 测试覆盖：`native/tests/test_task.c`、`test_gc.c`、`test_d2d.c`（Windows 离屏绘制/截图/图片，非 Windows 跳过）、`tests/test_v16_concurrency.py`、`test_v16_d2d.py`、`test_v16_gc.py`；既有 `parity_bootstrap.py` / `opt_parity_stage0.py` 语料已包含 `examples/galgame_demo.cos`（语义对拍时按交互窗口示例跳过运行）。
+
+### 限制与平台
+
+* Direct2D/DirectWrite/WIC 与 MCI 音频仅 Windows（win-x64）；Linux 可编译并运行任务并发与 GalGame 无画面逻辑测试，D2D/音频 stub 返回英文错误/0。
+* D2D 与音频必须在主线程；`await`/`d2d_present` 泵消息，`task_start` 的 worker 不能调用 UI/音频 API。
+* `d2d_screenshot` 仅离屏目标；窗口截图请通过离屏烘焙或系统截图工具。
+* 音频格式由 Windows MCI 编解码器决定（WAV/MP3 常见；OGG 依赖系统解码器）。
+* 图片支持 WIC PNG/JPEG/BMP/GIF/TIFF（首帧）；不支持 WebP。
+* `calldll` 直接共享缓冲仍沿用旧规则需要 `gc_pin`（非 GalGame 路径）。
+* 任务隔离：worker 不共享父 VM 全局变量；不继承宿主 `host.call`。
+
+## v17 float32、-O3、数值循环 JIT/AOT 与新 API
+
+v17 在不破坏 `-O0/-O1/-O2` 既有字节码的前提下增加四块能力。
+
+### float32 数学模式
+
+* 新增 `#%math = float32` 与 `math_run ... ? -float32`（`MATH_FLOAT32 = 6`）。
+* 语义：每个浮点结果按 IEEE-754 binary32 舍入（C `float` 运算），例如 `0.1 + 0.2` 为 `0.300000011920929`；比较沿用 VM 数值比较。
+* 解释器、JIT、AOT 三端一致；`while`/`if` 条件在 float32 模式下也使用 float32 模式。
+* 新增辅助内置：`f32_round(x)`、`f32_bits(x)`、`bits_f32(bits)`。
+
+### 数值循环纯寄存器机（JIT 与 AOT 共享）
+
+* 新增 `native/vm/numloop.h/.c`（分析器）与 `native/vm/numloop_codegen.h/.c`（x86-64 代码生成），被 `jit.c` 与 `back/x64_codegen.c` 共用。
+* 识别形如 `while (i < n) { x = x * a + b; i = i + 1 }` 的自然数值循环：
+  * 循环内局部标量常驻 `XMM8–XMM15`，虚拟栈在 `XMM0–XMM6`，`XMM7` 为临时寄存器；
+  * 循环体内不读写 tagged `Value` 内存、不做逐 op 类型检查，只在入口守卫、出口和 deopt 处物化；
+  * 类型推断（整数/float64/float32；只读参数按用途选择整数或 double）；最多 8 个局部、深度 ≤ 7；
+  * 比较+条件跳转融合为单次比较分支；
+  * 除零、整数溢出、守卫类型不符时 deopt 回解释器（错误文案与解释器一致）。
+* 入门守卫失败时（参数不是数值等）自动回退到通用路径。
+* 实测（`scripts/bench_float.py`，`x = x * 1.0000001 + 0.0000001` + 整数自增）JIT 与 AOT 均约 9.6 cycles/op，远低于 15 的目标；解释器约 700–800 cycles/op 作为参考基线。
+
+### -O3 激进优化
+
+* `cosmic` / `cosmicc` / 自举编译器统一接受 `-O3` 与 `--opt=3`；`-O0/-O1/-O2` 输出保持逐字节不变。
+* `-O3` 在 O2 之上追加（C `native/front/opt.c` 与 `native/front/asm/cosmicc.cos` 镜像实现）：
+  * 浮点常量折叠：`PUSH_F64 a; PUSH_F64 b; ADD/SUB/MUL/DIV`（有限结果、非零除数，float32 模式按 binary32 舍入）以及浮点比较与 `NEG`；
+  * 有限复制传播：`LOAD_LOCAL a; STORE_LOCAL b` 之后在两者未改写前把 `LOAD_LOCAL b` 改写为 `LOAD_LOCAL a`；
+  * 死存储消除（仅非严格模式）：直线段内同一局部在读取前被覆盖的前一次 `STORE_LOCAL` 改写为 `POP`；
+  * 更宽的冗余 `MATH_MODE` 消除（NOP/PUSH/POP/DUP/SWAP/局部/上值/set_last 之间）。
+* stage0 与 stage1 的 `-O3` 输出逐字节一致；`opt_bootstrap.py --level 3` 验证 stage1o == stage2o 固定点。
+
+### 新增 API（约 34 个）
+
+* 性能/浮点：`cpu_cycles()`、`exp2`、`fract`、`fma`、`f32_round`、`f32_bits`、`bits_f32`、`step`、`smoothstep`。
+* 文本：`capitalize`、`title_case`、`text_center`、`text_truncate`、`text_words`、`text_replace_first`、`text_char_freq`、`text_starts_with_ci`、`text_ends_with_ci`。
+* 字节：`bytes_u16`、`bytes_write_u16`、`bytes_index_of`。
+* 路径/文件：`path_is_relative`、`path_replace_extension`、`path_normalize`、`file_append_line`。
+* 数组：`array_rotate`、`array_rotate_left`、`array_rotate_right`、`array_shuffle`。
+* 并发：`atomic_exchange`、`atomic_sub`、`task_is_done`、`chan_is_closed`、`mutex_is_locked`。
+
+v17 测试覆盖：`tests/test_v17_features.py`（float32 舍入/比较/JIT/AOT 一致、数值循环 deopt 边界、新 API、-O3 折叠/语义/死存储/复制传播）、`scripts/bench_float.py`（cycles/op 门槛 15）；`parity_bootstrap.py --opt 3 --semantic`、`opt_parity_stage0.py --level 3`、`opt_bootstrap.py --level 3` 校验编译器一致性。
+
+
+## v18.1 CosmicCPU 分级（SSE2 → SSE4 → AVX2 → AVX2+FMA3）
+
+v18.1 给 JIT / AOT 的机器码生成加上了 CPU 指令集分级，默认行为向后兼容，同时保留手动锁定目标等级的能力。
+
+### 等级表
+
+| 等级 | 名称 | 指令集 | 说明 |
+| --- | --- | --- | --- |
+| `v1` | CosmicCPUv1 | SSE2（x86-64 基线） | v17 的标量标量循环，所有产物必须可运行 |
+| `v1b` | CosmicCPUv1b | SSE4（SSE4.1 / SSE4.2 / POPCNT） | 检测并启用；现有数值循环结果与 v1 相同 |
+| `v2` | CosmicCPUv2 | AVX2 | 循环使用 128 位 VEX 标量指令（三操作数，减少搬运与零化） |
+| `v2a` | CosmicCPUv2a | AVX2 + FMA3 | 在 v2 基础上，`#%fma = on` 时把 `acc * k + c` 融合成 `vfmadd213sd/ss` |
+| `v3` | 未知领域 | （AVX-512） | 本构建**未定义**：`--cpu=v3` 明确拒绝；主机有 AVX-512 时只在能力信息里标注 |
+
+### 检测与 CLI
+
+* `cosmic cpu` / `cosmic cpu --json` 打印主机等级、能力名（`sse2,sse4.1,sse4.2,popcnt,avx,avx2,fma3`，AVX-512 仅标注 `avx512`）与可用等级列表。检测使用原始 CPUID + XGETBV，不依赖 `-mavx` 编译选项。
+* `cosmic version --json` 增加 `cpu` 对象：`{"tier":"v2a","level":4,"caps":"...","avx512":false,"tiers":["v1","v1b","v2","v2a"],"v3":"undefined"}`。
+* `cosmic run` / `cosmic build` / `cosmicc` 接受 `--cpu auto|v1|v1b|v2|v2a`（默认 `auto`）：
+  - `auto`：JIT 编译为本机最高等级（封顶 v2a）；AOT 同时生成 v1 基线循环和本机最高等级专用循环，运行时按 `vm->cpu_tier` 派发。
+  - 显式高于主机能力的等级报错并退出 2；`v3` 报 “undefined in this build”。
+  - 等级写入 CBC 头第 15 字节（`001`/`v1`=1 … `v2a`=4，`auto`=0）；AOT 的 `--cpu` 提示会把专用循环上限压到提示值，但 v1 基线永远保留。
+* `cosmic run` 的字节码缓存键包含 CPU 等级，`--cpu=v1` 与 `--cpu=v2a` 不会互相复用缓存。
+* 运行期内置：`cpu_tier()`（文本 `v1`…`v2a`）、`cpu_tier_level()`（1…4）、`cpu_caps()`（能力位掩码）。
+
+### `#%fma = on`（FMA3 opt-in）
+
+默认不融合：解释器、JIT、AOT 对所有 FMA 能融合的式子都按“先乘后加”的 IEEE 舍入，结果位级一致。`#%fma = on` 打开 CBC 头 `CBC_FLAG_FMA (0x0002)` 后，只有 v2a 目标的 JIT/AOT 才会把
+
+```
+set x = x * 1.0000001 + 0.0000001
+```
+
+编译成 `vfmadd213sd/ss`（2 次舍入变成 1 次），结果与解释器可能有末位差异；v1 基线循环与 `--cpu=v1/v2` 仍不融合。显式 `fma(a, b, c)` 内置函数不受该开关影响，始终可用。
+
+### 实现位置
+
+* `native/arch/cpu.h/.c`：CPUID/XGETBV 检测、等级名解析、能力文本；支持 GCC/MinGW 与 MSVC。
+* `native/arch/x64.h/.c`：VEX 三字节编码器、128 位 AVX/AVX2 标量指令（`vaddsd/vsubsd/vmulsd/vdivsd/vsqrt*/vucomi*/vmovsd/vmovss/vmovq/vcvtsi2*/vcvtsd2ss/vcvtss2sd/vxor*`）和 FMA3 `vfmadd213/vfmsub213/vfmadd231`。`X64Buf` 带 `cpu_tier` 与 `allow_fma`。
+* `native/vm/numloop_codegen.c`：tier ≥ v2 用 VEX 三操作数指令；tier ≥ v2a 且开启 FMA 时识别 `OP_MUL` + 单条压栈 + `OP_ADD/OP_SUB` 模式发射融合指令；入口守卫、出口与 deopt 物化在两种表示间保持语义一致。
+* `native/vm/jit.c`：按 `vm->cpu_tier`（受 `--cpu` 限制）生成；`vm_set_cpu_tier()` / `vm_get_cpu_tier()`。
+* `native/back/x64_codegen.c`：v1 基线循环 + 目标等级专用循环，入口按 `vm->cpu_tier` 派发；CBC 头的 `CBC_FLAG_FMA` 与第 15 字节参与目标选择。
+* `native/isa/isa.h`：`CBC_FLAG_FMA`、`CPU_HDR_*`、`CbcHeader::cpu_tier`（原 `reserved0`）。
+* `native/front/compile.c` 与 `native/front/asm/cosmicc.cos`：解析 `#%fma = on|off`、`--cpu`，stage0/stage1 字节一致。
+* 测试：`native/tests/test_cpu.c`、`tests/test_v18_cpu_tiers.py`、`scripts/bench_float.py --cpu <tier>`。
+
+示例：`examples/v18_cpu_tiers.cos`。
+
+## v18 数组下标访问与优化扩展
+
+v18 在 v17 数值循环寄存器机与 v18.1 CPU 分级之上，补上了 GalGame / 通用数值代码最常用的数组下标语法，并扩展了循环代码生成器的容量与策略。所有优化默认保持解释器 / JIT / AOT 结果位级一致；需要重结合时必须显式打开 `#%reassoc = on`。
+
+### 数组下标 `a[i]` 与 `set a[i] = v`
+
+新增两个单字节 opcode：`OP_LOAD_INDEX = 91`、`OP_STORE_INDEX = 92`（追加在 `OP_TRY_LEAVE` 之后，不改既有编号；`OP_COUNT` 从 91 变 93）。
+
+```
+function sum_to(n)
+{
+    let a = [1.0, 2.0, 3.0, 4.0]
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {
+        set s = s + a[i]      # 读：a[i]
+        set i = i + 1
+    }
+    return s
+}
+```
+
+* `expr[index]` 可后置于任意表达式（`a[i]`、链式 `a[i][j]`、数组字面量 `[10, 20][1]`、函数返回值 `f()[0]`）。栈序：先压数组，再压下标，`OP_LOAD_INDEX` 弹下标、弹数组、压 `V_FLOAT`。
+* `set name[index] = expr` 只在函数体内可用（`name` 是局部或一层 upval）；栈序：压数组、下标、值，`OP_STORE_INDEX` 弹三者并原地写 `a->data[i]`，不压回值。`set name = ...` 的顶层全局赋值语法与旧程序字节码完全不变。
+* 语义与 `array_at` / `array_set` 一致：下标必须可转整数（`d != floor(d)` 报 `array index expects an integer`），`0 <= i < len` 否则在解释器 / JIT / AOT 都报 `array index out of range`；矩阵按线性下标访问；元素必须是数值（strict 下空值报错）。
+* `a[i]` 与 `array_at(a, i)` 可互换；`-O0/-O1/-O2` 对不含新语法的旧程序逐字节不变。
+
+### 字符串驻留
+
+`Vm` 新增每实例开地址哈希驻留表（FNV-1a，负载因子 0.7 扩容，指针在 `vm_free` 前稳定）：
+
+* `const char *vm_intern_text(Vm *, const char *)` / `vm_intern_text_len` / `Value vm_text(Vm *, const char *)` 声明在 `native/vm/vm.h`。
+* `vm_const_text`、VM 内所有文本生成（拼接、大小写、切片、格式化、编码、哈希十六进制…）统一走 `vm_text`；`const_text_cache` 条目指向驻留表，不再单独分配。
+* `v_equal` / `v_compare` 的文本快速路径：指针相等直接返回相等/0，否则回退 `strcmp`。嵌入 API / 宿主返回的裸 `v_text` 仍不强制驻留，比较时照常工作。
+* `vm_free` 先释放 `const_text_cache` 数组（不释放条目），再释放驻留表的字符串与桶数组；`free_vm_partial` 同步。
+
+### 数值循环扩展（JIT 与 AOT 共用）
+
+`numloop` 分析器与 `numloop_codegen` 扩展如下（全部在 `native/vm/numloop*.c`，v18.1 的 tier/VEX/FMA 分支保持原样）：
+
+* **数组局部**：识别 `V_ARRAY` 局部（最多 4 个），入口守卫 `tag == V_ARRAY && data != NULL`，`ArrayVal*` 常驻 `R8..R11`；`a[i]` 读写在 `[data + i*8]` 上使用 SIB 寻址（`x64_movsd_xmi/mxi`、`x64_vmovsd_xmi/mxi`，scale 3 = x8）。每次访问前做无符号范围检查（`cmp index, [arr+len]; jae deopt`），失败 deopt 到原 pc，解释器给出与直接执行一致的越界报错。
+* **SIB 发射器**：`native/arch/x64.h/.c` 新增 `modrm_sib` 与 SSE2/VEX 的索引装载/存储；正确处理 base=rsp/r12/rbp/r13、index 不得为 rsp（VEX 固定 `X=1`），scale 1/2/4/8。
+* **更多数值局部**：`NUMLOOP_MAX_NUMERIC = 20`（8 个在 `XMM8..XMM15`，其余溢出到原生栈帧的 16 字节槽，随 `XMM6..15` 一起保存/恢复，deopt 与出口照常物化）与最多 4 个数组局部。
+* **循环展开**：回边为无条件 `JMP` 且循环体不超过 512 条指令时复制循环体两份（x2）；每个副本仍各自执行循环头谓词，退出 / deopt 状态与未展开时相同（奇数迭代、越界、除零在第二次副本内触发都精确）。
+* **多累加器归约（opt-in）**：新增 `#%reassoc = on|off` 文件级指令（CBC 头 `CBC_FLAG_REASSOC = 0x0004`，默认关）。打开后 JIT/AOT 对满足 `acc = acc + ...` 形状且整循环只读/写一次的 F64/F32 累加局部使用第二个原生累加器（x2 展开的第一份读写原寄存器，第二份读写溢出槽），出口/deopt 合并 `acc += acc1`。**默认关闭时绝不重排**；打开后结果允许与解释器有末位差异（解释器仍按原顺序），测试用容差比较。
+
+### AOT 调用与下标快速路径
+
+* **AOT 直接跨函数调用**：`OP_CALL` 在编译期按常量名解析到 `funcs[fi]`，调用新运行时辅助 `vm_do_call_direct(vm, fi, argc)`（AOT 运行时 ABI 新增 `RT_ADDR_vm_do_call_direct`，已登记 `native/cmake/gen_rt_abi.cmake`）；它只做参数个数 / strict 空实参 / 递归深度 1024 守卫后建帧并跳编译后的函数入口，失败回退 `vm_do_call_begin` + 解释器，报错文本不变。
+* **AOT 下标快速路径**：AOT 通用指令流内联 `OP_LOAD_INDEX` / `OP_STORE_INDEX`（`V_ARRAY` + `V_INT` 下标 + 范围检查），任何守卫失败或错误情形回退 `vm_exec_one`，错误信息由 VM 统一给出。
+* **AOT 数值循环守卫失败回退**：入口守卫失败原来会跳回循环头再次进入专用循环；现在改为落入通用指令流执行（`loop_fallback_lbl`），避免守卫失败（例如循环初值类型与循环内类型不一致）时死循环。
+
+### 测试与基准
+
+* 新增 `tests/test_v18_arrays.py`（下标读写、函数局部、矩阵、链式/字面量下标、越界与类型错误、strict、驻留比较、stage0/stage1 对拍）与 `tests/test_v18_loops.py`（>8 局部溢出、展开奇数迭代、展开内 deopt、`#%reassoc` 开关与头标志、自举对拍）。
+* `scripts/bench_v18.py`：64K 元素数组归约，JIT/AOT 约 7–8 cycles/元素，解释器约 530 cycles/元素；`scripts/bench_float.py` 标量循环仍 ≤ 15 cycles/op。
+
+---
+
+## v21 主推 CBC2、CBC1 ESU、Python 任意精度 int 与 PHP 容错
+
+v21 把字节码主线迁到 **CBC2**，同时把 CBC1 降级为只读 ESU 兼容格式；语言层新增 Python 风格任意精度整数与 opt-in 的 PHP 风格容错。默认模式、旧程序输出与错误消息保持零回归；所有新语义在解释器、通用 JIT 与 x64 AOT 三后端一致。
+
+### CBC2 字节码格式与校验
+
+CBC2 是唯一编译输出（`cosmicc` / `cosmic build` / `cosmic run` 缓存 / 自举 stage0+stage1 字节一致），保留 CBC1 的常量池、函数表、行表与代码段编码（**已有 opcode 不重排、不重编号**；v18 的 `OP_LOAD_INDEX=91` / `OP_STORE_INDEX=92` 不变），只重写头部并增加段表与 CRC32：
+
+| 偏移 | 大小 | 字段 | 说明 |
+|---|---|---|---|
+| 0 | 4 | `magic` | `"CBC2"` |
+| 4 | u16 | `version` | `2` |
+| 6 | u16 | `flags` | bit0 strict，bit1 fma，bit2 reassoc，bit3 tolerant（`CBC_FLAG_KNOWN=0x000F`） |
+| 8 | u32 | `caps` | 能力位（与 CBC1 兼容） |
+| 12 | u8 | `target` | 0 portable / 1 win64 / 2 linux64 |
+| 13 | u8 | `math_mode` | 0..7；`7` = `MATH_PYINT`（`#%math = int`/`pyint`） |
+| 14 | u8 | `precision` | 1..17 |
+| 15 | u8 | `cpu_tier` | 0 auto / 1 v1 / 2 v1b / 3 v2 / 4 v2a（v3 未定义） |
+| 16 | u32 | `entry_pc` | 入口代码偏移 |
+| 20 | u32 | `const_count` | 常量池条目数 |
+| 24 | u32 | `code_count` | 代码段字节数 |
+| 28 | u32 | `local_max` | 局部槽上限 |
+| 32 | u32 | `stack_max` | 栈深上限 |
+| 36 | u32 | `func_count` | 函数表条目数（每条 24 字节） |
+| 40 | u32 | `line_table_off` | 行表段偏移 |
+| 44 | u32 | `line_count` | 行表条目数（每条 8 字节） |
+| 48 | u32 | `const_off` | 常量池段偏移（规范布局恒为 160） |
+| 52 | u32 | `code_off` | 代码段偏移 |
+| 56 | u32 | `func_off` | 函数表段偏移 |
+| 60 | u32 | `crc32` | 整个文件（本字段按 0 计）的标准 CRC32 |
+| 64 | u32 | `section_table_off` | 恒为 96 |
+| 68 | u16 | `section_count` | 恒为 4 |
+| 70 | u16 | `header_size` | 恒为 96（`CBC2_HEADER_SIZE`） |
+| 72 | u16 | `isa_version` | 恒为 2（`CBC2_ISA_VERSION`） |
+| 74 | u16 | `flags2` | 保留，必须 0 |
+| 76 | u32 | `required_features` | bit0 `CBC2_FEAT_PYINT`，bit1 `CBC2_FEAT_TOLERANT`，bit2 `CBC2_FEAT_TYPES`；除可选 bit2 外必须与 `math_mode`/`flags` 精确匹配 |
+| 80 | u32 | `types_off` | v22：TYP1 段偏移（无 TYPES 时为 0） |
+| 84 | u32 | `types_size` | v22：TYP1 段字节数（无 TYPES 时为 0） |
+| 88..95 | 8B | `reserved` | 必须全 0 |
+
+* 段表紧接头部（96..159），4 项 ×16 字节 `{u32 id, u32 offset, u32 size, u32 flags}`：`1=CONST`、`2=FUNC`、`3=LINE`、`4=CODE`，`flags` 为 0（或关键段标记 `CBC2_SECTION_FLAG_CRITICAL`）。规范布局为头 96 字节 + 段表 64 字节 + 四段连续排列。
+* `cbc_open()` / `cbc_verify2()`（`native/isa/cbc.c`）统一校验：头/版本/标志/保留位、段表边界与互不重叠、CRC32、常量池标签与长度（含 bigint 文本合法性）、函数表、行表、线性解码（操作数与常量/槽/分支/`dog`/try 目标）、`MATH_MODE` 值域、基于 BFS 抽象解释的栈深与可达性、入口/函数边界，以及 `strict` 与 `tolerant` 互斥。
+* VM（`vm_load`）、AOT（`x64_codegen.c`）、反汇编（`disasm.c`）与 CLI 全部经由 `cbc_open()` 读取 CBC2；未知 target 仍报 “different platform target”，错误文本带明确原因（checksum/version/header_size/required_features 等）。
+* `cosmic dump` 对 `.cbc` 自动识别 CBC2 或 CBC1（ESU legacy）。
+
+### CBC1 ESU 政策与迁移
+
+* **CBC2 是默认且唯一的编译输出**，不提供写 CBC1 的输出开关。
+* **CBC1 进入 3 个月 ESU（Extended Support Unit）**：ESU 期间只修复重大安全问题，不新增功能、不改布局；期满后冻结为**只读兼容加载**（VM / AOT / dump 长期可读，不再演进）。
+* CBC1 加载打印一次性弃用提示：`warning: CBC1 bytecode is in ESU legacy mode; rebuild as CBC2`；`--no-warnings`、`--quiet` 或环境变量 `COSMIC_NO_DEPRECATION=1` 可静默。
+* `cosmic convert <in.cbc> -o <out.cbc>`：把 CBC1 迁移为 CBC2（只重写头/段表/CRC，四段原样搬运并做完整 CBC2 校验）；输入已是 CBC2 时校验后拷贝；无效输入返回 1。
+* `cosmic build <CBC1.cbc> -o out.cbc`（非 `--x64`）直接拒绝并提示使用 `cosmic convert`；`cosmic build <CBC1.cbc> --x64` 打印弃用警告后按原语义生成原生可执行文件。
+* 旧 CBC1 样本保存在 `tests/fixtures/cbc1/`（`simple` / `loops` / `tryfunc`）用于只读兼容、弃用警告与转换回归测试。
+
+### PYINT：`#%math = int` / `pyint`
+
+* 开启：`#%math = int`（别名 `#%math = pyint`）或单条表达式 `math_run ... = ? -int` / `-pyint`；CBC2 头 `math_mode = 7`、`required_features` bit0 置位。默认数学模式仍是 `float64`。
+* 表示：小整数继续走 `V_INT`（int64 快路径）；超出 int64 的结果自动提升为 `V_BIGINT`（base-1e9 任意精度，最多 1,000,000 位）。`+ - *` 溢出自动提升，`type_of` 在 PYINT 下对 `V_INT`/`V_BIGINT` 都返回 `"int"`，`is_int` 两者皆真，`is_bigint` 在 PYINT 下返回 0（其他模式不变）。
+* `/` 为真除法返回 `V_FLOAT`（`1 / 2 = 0.5`）；`//` 为向负无穷取整的 floor 除法，`%` 余数符号随除数；`**` 非负整数指数精确计算，负指数返回浮点（`2 ** -1 = 0.5`；`0 ** 负指数` 报除零）。
+* 位运算 `& | ^ ~ << >>` 对任意精度整数采用二补码无限符号扩展语义，`>>` 为算术右移；负移位量/超大结果按错误或容错回退表处理。
+* 比较：`V_INT`/`V_BIGINT`/`V_FLOAT` 混合比较按精确语义（不经过 double 截断，NaN 保持无序），例如 `2**53 + 1 == 9007199254740992.0` 为假。
+* `validate_result`（PYINT）：接受 `V_INT`/`V_BIGINT`/有限 `V_FLOAT`（按 precision 往返）；拒绝 complex/array/record/none。`to_number` 超 int64 文本返回 bigint；`pow` 整数底数/指数走精确整数幂；`abs`、`hex`/`unhex`、`json_encode`/`json_decode` 均有 bigint 分支（JSON 超大整数不再降级为 double）；`to_text`/`print` 输出十进制文本。
+* JIT/AOT：数值循环特化只在 FLOAT64/FLOAT32 启用，PYINT 自动走通用解释/通用 JIT；涉及 bigint 的通用路径回退 `vm_do_*`/解释器，不允许截断。`#%math = int` 下 `--no-jit`、`--jit-threshold 1` 与 `build --x64` 输出三方一致。
+
+### 容错模式：`#%tolerant`
+
+* 开启：源码指令 `#%tolerant = on | off | php`（`php` 同 `on`），或 CLI `--tolerant`（对 `.cos` 编译期强制开启；对 `.cbc` 运行期覆盖开启，并覆盖源码里的 `= off`）；`--no-warnings`（`run`/`vm`）静默警告输出但计数不变。CBC2 头 flag bit3、`required_features` bit1。
+* `strict` 与 `tolerant` 互斥：`#%strict = on` + `#%tolerant = on`、CLI `--strict --tolerant` 或 CBC2 同时置两位均为错误 `strict and tolerant are mutually exclusive`。
+* 运行期可恢复错误变 warning（`line N: warning: ...`）并继续执行，退出码仍为 0；**不触发 `try/catch`**（warning 不 longjmp）。VM 最多保存 1024 条 warning 并统计丢弃数。
+
+| 场景 | 容错模式行为（非容错/严格仍硬错误） |
+|---|---|
+| 浮点 `/` 除以 0（含 int→float） | `V_FLOAT`：`x/±0` 为 `±inf`，`0/0` 为 `nan`；`validate_result` 允许非有限浮点 |
+| 整数 `//`、`%` 除以 0（int/BigInt） | 结果为 `V_NONE` + warning |
+| 数组 `a[i]` 读：非数组基址/非数值或非整数下标/越界 | `V_NONE` + warning |
+| 数组 `a[i] = v` 写：同上或非数值/空值 | 忽略写入（仍消耗栈上 3 个值）+ warning |
+| 全局变量未定义/未初始化/已删除（`LOAD_GLOBAL` / `LOAD_GLOBAL_SOFT`） | `V_NONE` + warning |
+| 记录字段 get/set 越界或非记录 | get → `V_NONE`；set 忽略 + warning |
+| `up` 无上一行值 | `V_NONE` + warning |
+| `coerce_number` 失败：非数字文本/`V_NONE`/数组/记录 | 数值 0 参与（`V_NONE` 静默 0；其他 warning + 0） |
+| `want_int`/位移/位运算的类型或范围错误 | 截断/结果 0 + warning（移位越界 → 0） |
+| int32/int64/uint32 算术溢出 | 保留已提升的 `V_BIGINT` + warning（不丢精度，文档语义不同于 PHP 提升 float） |
+| `validate_result` 非整数/非有限 float | warning + 保留原值（`inf`/`nan` 继续传播） |
+| 常见 builtin 参数个数/类型/格式错误（如 `abs`/`array_at`/`type_of`/`hex_decode`/`json_decode`） | warning + 返回 `V_NONE`（通过 `vm_builtin_call` 捕获，不执行副作用） |
+| 编译错误、字节码校验错误、未知 opcode、OOM、递归超限、`raise`/宿主错误、文件 I/O 致命错误 | **仍硬失败**（不拦截） |
+
+* 新增内置函数：`warnings_count()`、`warnings_get(i)`（越界返回 `none`）、`warnings_last()`、`warnings_clear()`。
+* 嵌入 API：`Vm` 新增 `vm_set_tolerant()` / `vm_is_tolerant()` / `vm_set_no_warnings()` / `vm_warn()` / `vm_fail_or_warn()`；`VmHostHooks.warning(userdata, line, message)`；`CosmicHooks.warning` 回调、`COSMIC_OPT_TOLERANT`（-1 跟随字节码头，0/1 覆盖）与 `COSMIC_OPT_NO_WARNINGS`；`CosmicRunOptions.no_warnings`。
+* JIT/AOT：`vm->tolerant` 时 `jit_compile_numeric` 返回 -1，AOT 不生成数值循环特化；通用 JIT/AOT 的内联数值/下标/全局/`up` 快速路径在任何守卫失败时 deopt/回退解释器 helper，由共享 VM 逻辑产生与解释器一致的 warning 与回退值。
+
+### v21 已知限制
+
+* 数组与矩阵元素存储仍是 `double *data`：PYINT 只作用于标量、表达式与 `math_run`；把大整数放进数组会按 double 近似（`type_of(a[0]) == "float"`）。
+* 超过 64 位的 `0x...` 十六进制字面量在两个前端仍不提升为 bigint（C 与自举 stage1 的 `strtoll` 行为一致）；请改用十进制大整数（`OP_PUSH_BIGINT` 已支持）、表达式计算或 `unhex()`。
+* PYINT 是 Python `int` 的**子集**：暂不提供 `divmod` 内置函数（可用 `//` 与 `%`），也没有任意精度 `float`/`Decimal`；`/` 结果始终是 IEEE double。
+* CBC1 只读兼容以 ESU 冻结为界，不再新增 CBC1 特性；需要新语义请迁移 CBC2。
+* 容错是 opt-in 的有限回退集合，不等同于 PHP 的全部错误处理器/异常语义；编译期错误与致命错误永远不会被容错吞掉。
+
+### v21 测试与验证
+
+* `native/tests/test_cbc2.c`：CBC2 头/段表/CRC、合法重写与畸形输入（version/header_size/保留位/strict+tolerant/features/越界/截断）拒绝。
+* `tests/test_v21_cbc2.py`：头部与段表布局、CRC、verify 拒绝畸形、CBC1 ESU 只读运行与弃用提示静默、`cosmic convert`（CBC1→CBC2 与 CBC2 拷贝）、`build CBC1 --x64`、`--tolerant` 头标志。
+* `tests/test_v21_pyint.py`：溢出提升、`//`/`%` 负数、`**`、位运算/移位/取反（与 Python 计算期望逐项对照）、精确混合比较、类型/转换/内置大整数审计、`math_run -int/-pyint`、三方后端一致性、错误路径。
+* `tests/test_v21_tolerant.py`：回退表逐项、`php` 别名、CLI 覆盖与 `--no-warnings`、strict 互斥、warnings API 与 1024 上限、warning 不触发 catch、硬错误仍失败、PYINT+容错组合与三方后端一致。
+* 全量门禁：`cmake --build native/build`、`ctest --test-dir native/build --output-on-failure`、`python -m pytest tests -q`、`python scripts/parity_bootstrap.py`（含 `--self`）、优化器 parity/bootstrap 与性能基准脚本。
+* 示例：`examples/v21_pyint.cos`、`examples/v21_tolerant.cos`。
+
+---
+
+## v22 乐观执行、CBC2 TYPES 与快速矩阵内核
+
+v22 在不破坏 v21 CBC2/CBC1 兼容性的前提下，落地了分层乐观执行的**静态类型层、运行期反馈层与第一批快速内核**。未开启 `#%reassoc` / `#%fma` 时解释器 / JIT / AOT 结果仍保持位级一致。
+
+### CBC2 TYPES（TYP1）段
+
+* 新增 `CBC2_FEAT_TYPES = 0x0004`（`required_features` bit2）。TYPES 数据追加在 CODE 之后，由头部 `types_off`（offset 80）与 `types_size`（offset 84）引用；没有 TYPES 时这两个字段与 88..95 全为 0，旧 CBC2 与 `cosmic convert` 的 CBC1→CBC2 输出保持原样。
+* `TYP1` 布局：20 字节头（magic `"TYP1"`、version=1、flags=0、nfuncs、nglobals、reserved）+ 每函数 32 字节记录（func_index/entry_pc/nlocals/local_bytes/nsite/site_bytes/func_flags/reserved）+ 4 字节局部类型/标志 + 12 字节 site（pc/kind/in_type/out_type/flags/aux）+ 12 字节全局记录（name_const/flags/reserved）。所有记录按 func_index / slot / pc 升序发射，保留字段恒 0。
+* 类型格：`BT_UNKNOWN < BT_NONE`、`BT_INT/BT_BIGINT/BT_FLOAT32/BT_FLOAT64/BT_NUM/BT_COMPLEX`、`BT_TEXT/BT_BYTES/BT_ARRAY/BT_RECORD`、`BT_ANY`；标志：`TF_STABLE/TF_READONLY/TF_PARAM`、`TF_PURE_LEAF/TF_NUMERIC_LEAF/TF_INLINABLE`、`TF_SINGLE_WRITER`。
+* `native/isa/typeinfo.c` 提供确定性 CFG worklist 抽象解释器、纯度/内联/单写者分析、TYP1 序列化与校验；`cosmicc`（C）与自举 `cosmicc.cos`（经内部 `__cbc2_types` 内置函数复用同一 C 分析器）都发射 TYPES，stage0/stage1 与优化器对拍逐字节一致。
+* `cosmic dump` 头行显示 `types=yes/no`，`cosmic dump --types` 打印 TYP1 摘要；`cbc_verify2()` 校验 magic/version/flags、函数与字节码一致、site pc 为合法指令边界且升序、type/kind/flags 值域与全局 name_const 为 TEXT，错误前缀为 `corrupt CBC2 types:`。
+* 运行期 `vm_get_typeinfo()` 懒加载 TYPES（或对无 TYPES 的 CBC2 加载期推导并缓存），并提供 `vm_typeinfo_func/site/global` 查询；AOT `bc_open()` 同样读取并缓存 TYPES。
+
+### 运行期类型反馈
+
+* 每 VM 私有 `VmFeedback` 对热循环懒分配（冷代码零分摊）；记录 `exec_count`、`stable_count`、`deopt_count`/最近原因、每槽主 tag + 冲突标记、site 输入/输出 tag、调用点（user/builtin/host + 目标 + argc）与分支 T/F 计数。
+* 记录窗口在回边达到阈值一半时激活，只写元数据、不影响语义；`--jit-stats` 输出反馈摘要，`vm_free` 释放。
+* 数值循环 JIT 的 `COSMIC_JIT_DEBUG` 判定改为一次性缓存，避免未编译成功的回边每次都调用 `getenv` 造成微秒级开销。
+
+### JIT 与数值循环
+
+* 数值循环分析器与 JIT/AOT 入口新增 `MATH_INT64` 简单整数循环与 `&`/`|`/`^` 整数位运算支持；共享 `numloop_codegen` 以 GPR 处理整数局部变量、进位/溢出溢出 deopt。
+* 仍保留 `numloop` 的 x2 展开、`#%reassoc` 多累加器与 v18.1 SSE2/VEX/FMA 分级路径。通用 Tier1/Tier2/Tier3 NIR 与 Trace 分层尚未完成，复杂循环和函数调用仍由解释器或通用 JIT 处理。
+
+### 快速矩阵乘法
+
+* `matrix_mul` 使用 i-k-j 行主序累加（保持每个 C[i][j] 的 k 升序，与朴素 i-j-k 逐位一致）；x86-64 上在 CosmicCPUv2+ 使用 AVX2 4 路 FMA/MUL+ADD 内核，v2a 且 `#%fma = on` 时启用 FMA 融合，小矩阵走标量路径。
+* 256×256 `matrix_mul` 基准从约 1.6 ns/乘加降至约 0.2 ns/乘加，解释器/JIT/AOT 输出一致（`scripts/bench_v22.py`）。
+
+### v22 已知限制
+
+* 完整的 Tier1 整函数 Baseline JIT、Tier2 去装箱/PIC/内联、Tier3 NIR（GVN/LICM/BCE/PBQP/展开/调度）与 Tier3b Trace 尚在规划中；当前复杂控制流与函数调用循环仍以解释器执行。
+* opt-in AVX2 归约向量化尚未实现：`sum/dot/map` 仍依赖标量 x2 展开/多累加器，和 V8 仍有约 2.3–2.7× 差距；`scalar_f64` 已接近或超过 V8，`matmul_f64` 已显著快于 V8。
+* AVX2/FMA 矩阵内核仅单线程；大矩阵多线程分块与循环嵌入识别未实现。
+
+### v22 测试与验证
+
+* `native/tests/test_typeinfo.c`：类型格/函数/全局/局部/site 分析、确定性序列化、TYP1→CBC2 writer/verifier、畸形 magic/count/type/site/feature 拒绝、C 端转储。
+* `native/tests/test_v22_runtime.c`、`native/tests/test_feedback.c`：VM 加载 TYPES 与无 TYPES 推导、查询 API、反馈记录与 VM 热循环集成。
+* `tests/test_v22_types.py`：`-O0..-O3` 布局/CRC/feature 检查、`dump --types`、`convert` 无 TYPES、畸形 TYPES 拒绝。
+* `scripts/bench_v22.py`：8 个内核对标 V8（含 `--optin`）；`scripts/bench_vs_luajit.py` 在未安装 LuaJIT 时优雅跳过。
+* 自举与优化器门禁：`parity_bootstrap.py --self --examples` 58 文件一致 + 固定点、`opt_parity_stage0.py --level 3`、`opt_bootstrap.py --level 3` 全部通过；`ctest` 与 `pytest` 全量回归。
+

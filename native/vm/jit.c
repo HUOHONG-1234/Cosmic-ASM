@@ -10,7 +10,13 @@
 #include "jit.h"
 #include "vm.h"
 #include "x64.h"
+#include "numloop.h"
+#include "numloop_codegen.h"
+#include "nir.h"
+#include "cpu.h"
 #include "disasm.h"
+#include "feedback.h"
+#include "v22loop.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -53,6 +59,8 @@ struct JitRegion {
     int compiled; /* 0 未编译, 1 已编译, -1 放弃 */
     int hot_count;
     int deopt_count;
+    int compile_attempts; /* v22: bounded retries instead of one-shot abandon */
+    int retry_at;
     void *code;
     size_t code_size;
     int max_depth;
@@ -60,6 +68,8 @@ struct JitRegion {
     int nglobals;
     uint32_t global_const[JIT_MAX_GLOBALS];
     VarDef *global_ptrs[JIT_MAX_GLOBALS];
+    NumLoopInfo *numloop; /* v17: numeric register loop (NULL = generic JIT) */
+    struct VmFeedbackRegion *feedback; /* v22: runtime type feedback */
 };
 
 typedef struct JitState {
@@ -204,7 +214,7 @@ int jit_call_builtin(Vm *vm, uint32_t name_idx, uint32_t argc) {
     if (vm_resolve_call(vm, name_idx, &fi, &bf) != 2) return 1;
     Value args[8];
     for (uint32_t i = 0; i < argc; ++i) args[i] = vm->stack[vm->sp - (int)argc + (int)i];
-    Value result = bf(vm, args, (int)argc);
+    Value result = vm_builtin_call(vm, bf, args, (int)argc);
     vm->sp -= (int)argc;
     vm_push(vm, result);
     return 0;
@@ -243,6 +253,7 @@ void vm_jit_free(Vm *vm) {
         JitRegion *region = state->regions[i];
         if (!region) continue;
         if (region->code) exec_free(region->code, region->code_size);
+        if (region->numloop) { numloop_free(region->numloop); free(region->numloop); }
         free(region);
     }
     free(state->regions);
@@ -255,6 +266,7 @@ void vm_jit_report(Vm *vm) {
     if (!state || !state->stats) return;
     fprintf(stderr, "[jit] compiled=%lld execs=%lld deopts=%lld threshold=%d\n",
             state->compiled_count, state->exec_count, state->deopt_count, state->threshold);
+    if (vm->feedback) feedback_report((VmFeedback *)vm->feedback, stderr);
 }
 
 static void jit_ensure_stack(Vm *vm, int need) {
@@ -392,6 +404,7 @@ static int jit_op_ok(unsigned char op) {
         case OP_NOP: case OP_MATH_MODE: case OP_PUSH_I64: case OP_PUSH_F64:
         case OP_LOAD_LOCAL: case OP_STORE_LOCAL: case OP_DUP: case OP_POP: case OP_SWAP:
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_NEG:
+        case OP_LOAD_INDEX: case OP_STORE_INDEX:
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
         case OP_AND: case OP_OR: case OP_NOT:
         case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL: case OP_LOAD_LAST:
@@ -438,10 +451,254 @@ static void jit_decode(Vm *vm, uint32_t pc, JitInsn *out) {
     }
 }
 
+/* v22.1: try the typed GPR/XMM loop compiler (CFG, BCE, FMA). Returns 1 when
+ * it emitted and installed code; 0 lets the legacy numloop path try. */
+static int jit_compile_v22_numeric(Vm *vm, JitRegion *region) {
+    uint32_t start = region->start_pc, end = region->end_pc;
+    if (end <= start || end > vm->code_len) return 0;
+    if (vm->strict || vm->tolerant) return 0;
+    if (vm->math_mode != MATH_FLOAT64 && vm->math_mode != MATH_FLOAT32 && vm->math_mode != MATH_INT64) return 0;
+    int func_locals = 0;
+    {
+        int found = -1;
+        uint32_t best_entry = 0;
+        for (int i = 0; i < vm->nfuncs; ++i) {
+            if (vm->funcs[i].entry <= start && vm->funcs[i].entry >= best_entry) {
+                best_entry = vm->funcs[i].entry;
+                found = i;
+            }
+        }
+        if (found >= 0) func_locals = (int)vm->funcs[found].locals;
+    }
+    if (func_locals <= 0) return 0;
+    V22FuncView *fv = (V22FuncView *)xcalloc((size_t)(vm->nfuncs ? vm->nfuncs : 1), sizeof(V22FuncView));
+    for (int i = 0; i < vm->nfuncs; i++) {
+        fv[i].entry = vm->funcs[i].entry;
+        fv[i].argc = vm->funcs[i].argc;
+        fv[i].locals = vm->funcs[i].locals;
+        fv[i].flags = vm->funcs[i].flags;
+        fv[i].name = vm->funcs[i].name;
+    }
+    V22LoopEnv env;
+    memset(&env, 0, sizeof(env));
+    env.data = vm->data;
+    env.data_len = vm->data_len;
+    env.code = vm->code;
+    env.code_len = vm->code_len;
+    env.const_off = vm->const_off;
+    env.const_count = vm->const_count;
+    env.math_mode = vm->math_mode;
+    env.strict = vm->strict;
+    env.tolerant = vm->tolerant;
+    env.cpu_tier = vm->cpu_tier;
+    env.allow_fma = vm->fma_allowed;
+    env.allow_reassoc = vm->reassoc_allowed;
+    env.max_slot = (uint32_t)func_locals;
+    env.nfuncs = vm->nfuncs;
+    env.funcs = fv;
+    env.types = vm_get_typeinfo(vm);
+
+    X64Buf buf;
+    x64_init(&buf);
+    int jit_tier = vm->cpu_tier >= COSMIC_CPU_V1 ? vm->cpu_tier : cosmic_cpu_host_tier();
+    if (jit_tier > COSMIC_CPU_V2A) jit_tier = COSMIC_CPU_V2A;
+    if (jit_tier < COSMIC_CPU_V1) jit_tier = COSMIC_CPU_V1;
+    buf.cpu_tier = jit_tier;
+    buf.allow_fma = vm->fma_allowed;
+    x64_push(&buf, X64_RBX);
+    x64_push(&buf, X64_R12);
+    x64_push(&buf, X64_R13);
+    x64_mov_rr(&buf, X64_RBX, JIT_ABI_ARG0);
+    int l_guard_fail = x64_new_label(&buf);
+    int l_exit_dispatch = x64_new_label(&buf);
+    int l_deopt_dispatch = x64_new_label(&buf);
+    int l_epilogue = x64_new_label(&buf);
+    NumLoopCodegen cg;
+    memset(&cg, 0, sizeof(cg));
+    cg.b = &buf;
+    cg.reg_vm = X64_RBX;
+    cg.reg_locals = X64_R12;
+    cg.reg_stack = X64_R13;
+    cg.label_guard_fail = l_guard_fail;
+    cg.label_exit_dispatch = l_exit_dispatch;
+    cg.label_deopt_dispatch = l_deopt_dispatch;
+    cg.cpu_tier = jit_tier;
+    cg.allow_fma = vm->fma_allowed;
+    cg.allow_reassoc = vm->reassoc_allowed;
+    int max_depth = 0;
+    int emitted = v22_emit_loop(&env, start, end, &cg, &max_depth);
+    free(fv);
+    if (!emitted) { x64_free(&buf); return 0; }
+    x64_bind(&buf, l_exit_dispatch);
+    x64_mov_ri32(&buf, X64_RAX, 0);
+    x64_jmp(&buf, l_epilogue);
+    x64_bind(&buf, l_deopt_dispatch);
+    x64_mov_ri32(&buf, X64_RAX, 1);
+    x64_jmp(&buf, l_epilogue);
+    x64_bind(&buf, l_guard_fail);
+    x64_mov_ri32(&buf, X64_RAX, 2);
+    x64_bind(&buf, l_epilogue);
+    x64_pop(&buf, X64_R13);
+    x64_pop(&buf, X64_R12);
+    x64_pop(&buf, X64_RBX);
+    x64_ret(&buf);
+    if (x64_resolve(&buf) != 0) { x64_free(&buf); return 0; }
+    const char *dump_path = getenv("COSMIC_JIT_DUMP");
+    if (dump_path && *dump_path) {
+        FILE *dump = fopen(dump_path, "wb");
+        if (dump) { fwrite(buf.code, 1, buf.len, dump); fclose(dump); }
+    }
+    void *handle = NULL;
+    void *memory = exec_alloc(buf.len ? buf.len : 1, &handle);
+    if (!memory) { x64_free(&buf); return 0; }
+    memcpy(memory, buf.code, buf.len);
+    exec_protect_read(memory, buf.len);
+    region->code = memory;
+    region->code_size = buf.len;
+    region->max_depth = max_depth;
+    region->uses_locals = 1;
+    region->deopt_count = 0;
+    region->numloop = NULL;
+    x64_free(&buf);
+    return 1;
+}
+
+/* v17: try to compile the region as a pure register-machine numeric loop.
+ * Returns 0 when compiled (region->numloop set), -1 to fall back to the
+ * generic tagged-value JIT. */
+static int jit_compile_numeric(Vm *vm, JitRegion *region) {
+    if (jit_compile_v22_numeric(vm, region)) return 0;
+    uint32_t start = region->start_pc, end = region->end_pc;
+    if (end <= start || end > vm->code_len) return -1;
+    if (vm->math_mode != MATH_FLOAT64 && vm->math_mode != MATH_FLOAT32 && vm->math_mode != MATH_INT64) return -1;
+    if (vm->strict) return -1;
+    if (vm->tolerant) return -1;
+
+    int func_locals = 0;
+    {
+        int found = -1;
+        uint32_t best_entry = 0;
+        for (int i = 0; i < vm->nfuncs; ++i) {
+            if (vm->funcs[i].entry <= start && vm->funcs[i].entry >= best_entry) {
+                best_entry = vm->funcs[i].entry;
+                found = i;
+            }
+        }
+        if (found >= 0) func_locals = (int)vm->funcs[found].locals;
+    }
+
+    uint32_t nconst = vm->const_count;
+    uint64_t *f64bits = nconst ? (uint64_t *)xcalloc(nconst, sizeof(uint64_t)) : NULL;
+    for (uint32_t i = 0; i < nconst; ++i) {
+        uint32_t off = vm->const_off[i];
+        if (off < vm->data_len && vm->data[off] == CONST_F64 && off + 9 <= vm->data_len) {
+            uint64_t bits = 0;
+            for (int k = 0; k < 8; ++k) bits |= ((uint64_t)vm->data[off + 1 + k]) << (8 * k);
+            f64bits[i] = bits;
+        }
+    }
+    NumLoopInfo *nl = (NumLoopInfo *)xcalloc(1, sizeof(NumLoopInfo));
+    int ok = numloop_analyze(vm->code, vm->code_len, start, end, vm->math_mode, vm->strict,
+                             func_locals, f64bits, nconst, nl);
+    free(f64bits);
+    if (!ok) {
+        free(nl);
+        return -1;
+    }
+
+    X64Buf buf;
+    x64_init(&buf);
+    int jit_tier = vm->cpu_tier >= COSMIC_CPU_V1 ? vm->cpu_tier : cosmic_cpu_host_tier();
+    if (jit_tier > COSMIC_CPU_V2A) jit_tier = COSMIC_CPU_V2A;
+    if (jit_tier < COSMIC_CPU_V1) jit_tier = COSMIC_CPU_V1;
+    buf.cpu_tier = jit_tier;
+    buf.allow_fma = vm->fma_allowed;
+    x64_push(&buf, X64_RBX);
+    x64_push(&buf, X64_R12);
+    x64_push(&buf, X64_R13);
+    x64_mov_rr(&buf, X64_RBX, JIT_ABI_ARG0);
+    int l_guard_fail = x64_new_label(&buf);
+    int l_exit_dispatch = x64_new_label(&buf);
+    int l_deopt_dispatch = x64_new_label(&buf);
+    int l_epilogue = x64_new_label(&buf);
+
+    NumLoopCodegen cg;
+    memset(&cg, 0, sizeof(cg));
+    cg.b = &buf;
+    cg.loop = nl;
+    cg.reg_vm = X64_RBX;
+    cg.reg_locals = X64_R12;
+    cg.reg_stack = X64_R13;
+    cg.label_guard_fail = l_guard_fail;
+    cg.label_exit_dispatch = l_exit_dispatch;
+    cg.label_deopt_dispatch = l_deopt_dispatch;
+    cg.cpu_tier = jit_tier;
+    cg.allow_fma = vm->fma_allowed;
+    cg.allow_reassoc = vm->reassoc_allowed;
+    if (!nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+
+    x64_bind(&buf, l_exit_dispatch);
+    x64_mov_ri32(&buf, X64_RAX, 0);
+    x64_jmp(&buf, l_epilogue);
+    x64_bind(&buf, l_deopt_dispatch);
+    x64_mov_ri32(&buf, X64_RAX, 1);
+    x64_jmp(&buf, l_epilogue);
+    x64_bind(&buf, l_guard_fail);
+    x64_mov_ri32(&buf, X64_RAX, 2);
+    x64_bind(&buf, l_epilogue);
+    x64_pop(&buf, X64_R13);
+    x64_pop(&buf, X64_R12);
+    x64_pop(&buf, X64_RBX);
+    x64_ret(&buf);
+
+    if (x64_resolve(&buf) != 0) {
+        if (getenv("COSMIC_NIR_DEBUG")) {
+            fprintf(stderr, "[jit] numeric resolve failed nlabels=%zu\n", buf.nlabels);
+            for (size_t li = 0; li < buf.nlabels; li++)
+                if (buf.labels[li] == SIZE_MAX) fprintf(stderr, "  unbound label %zu\n", li);
+            for (size_t fi = 0; fi < buf.nfixups; fi++)
+                if (buf.fixups[fi].label < 0 || (size_t)buf.fixups[fi].label >= buf.nlabels)
+                    fprintf(stderr, "  bad fixup %zu label=%d\n", fi, buf.fixups[fi].label);
+        }
+        x64_free(&buf);
+        numloop_free(nl);
+        free(nl);
+        return -1;
+    }
+    const char *dump_path = getenv("COSMIC_JIT_DUMP");
+    if (dump_path && *dump_path) {
+        FILE *dump = fopen(dump_path, "wb");
+        if (dump) { fwrite(buf.code, 1, buf.len, dump); fclose(dump); }
+    }
+    void *handle = NULL;
+    void *memory = exec_alloc(buf.len ? buf.len : 1, &handle);
+    if (!memory) {
+        x64_free(&buf);
+        numloop_free(nl);
+        free(nl);
+        return -1;
+    }
+    memcpy(memory, buf.code, buf.len);
+    exec_protect_read(memory, buf.len);
+
+    region->code = memory;
+    region->code_size = buf.len;
+    region->max_depth = nl->max_depth;
+    region->uses_locals = 1;
+    region->deopt_count = 0;
+    region->numloop = nl;
+    x64_free(&buf);
+    return 0;
+}
+
 /* 编译失败时返回 -1（该循环永久放弃）。 */
 static int jit_compile(Vm *vm, JitRegion *region) {
-    int dbg = getenv("COSMIC_JIT_DEBUG") != NULL;
+    int dbg = jit_debug_enabled();
     if (dbg) fprintf(stderr, "[jit] compile attempt [%u,%u)\n", region->start_pc, region->end_pc);
+    if (jit_compile_numeric(vm, region) == 0) {
+        if (dbg) fprintf(stderr, "[jit] numeric loop compiled [%u,%u)\n", region->start_pc, region->end_pc);
+        return 0;
+    }
     uint32_t start = region->start_pc, end = region->end_pc;
     if (end <= start || end > vm->code_len) {
         if (dbg) fprintf(stderr, "[jit] bad region bounds\n");
@@ -497,6 +754,10 @@ static int jit_compile(Vm *vm, JitRegion *region) {
             case OP_LOAD_LAST: case OP_MATCH_STATUS: case OP_DUP:
                 delta = 1; break;
             case OP_POP: case OP_STORE_LOCAL: case OP_STORE_GLOBAL: case OP_SET_LAST:
+                delta = -1; break;
+            case OP_STORE_INDEX:
+                delta = -3; break;
+            case OP_LOAD_INDEX:
                 delta = -1; break;
             case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_EQ: case OP_NE:
             case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_AND: case OP_OR:
@@ -978,6 +1239,37 @@ static int jit_compile(Vm *vm, JitRegion *region) {
 
 /* ---------- 运行期 ---------- */
 
+static uint32_t jit_nearest_locals(Vm *vm, uint32_t start) {
+    int found = -1;
+    uint32_t best_entry = 0;
+    for (int i = 0; i < vm->nfuncs; ++i) {
+        if (vm->funcs[i].entry <= start && vm->funcs[i].entry >= best_entry) {
+            best_entry = vm->funcs[i].entry;
+            found = i;
+        }
+    }
+    return found >= 0 ? vm->funcs[found].locals : 0;
+}
+
+/* A nested backedge means this region is an outer loop wrapping a hot inner
+ * loop.  Keep it in the interpreter (the inner loop still gets its own JIT
+ * region) instead of paying for a doomed whole-region compile attempt. */
+static int jit_region_has_nested_backedge(Vm *vm, uint32_t start, uint32_t end) {
+    uint32_t pc = start;
+    int guard = 0;
+    while (pc < end && guard++ < 100000) {
+        if (pc >= vm->code_len) return 0;
+        JitInsn in;
+        jit_decode(vm, pc, &in);
+        if (in.next <= pc) return 0;
+        if ((in.op == OP_JMP || in.op == OP_JMP_IF_FALSE || in.op == OP_JMP_IF_TRUE) &&
+            in.a > start && in.a < pc)
+            return 1;
+        pc = in.next;
+    }
+    return 0;
+}
+
 JitRegion *vm_jit_backedge(Vm *vm, uint32_t target, uint32_t latch_pc_after) {
     JitState *state = (JitState *)vm->jit;
     if (!state || !state->enabled) return NULL;
@@ -992,18 +1284,37 @@ JitRegion *vm_jit_backedge(Vm *vm, uint32_t target, uint32_t latch_pc_after) {
         region->end_pc = latch_pc_after;
         state->regions[target] = region;
     }
+    if (region->compiled == 0 &&
+        jit_region_has_nested_backedge(vm, region->start_pc, region->end_pc)) {
+        region->compiled = -1;
+    }
     if (region->compiled == 0) {
         region->hot_count++;
-        if (region->hot_count >= state->threshold) {
+        int warm = state->threshold >= 2 ? state->threshold / 2 : 1;
+        if (region->hot_count == warm) {
+            if (!vm->feedback) vm->feedback = feedback_new();
+            VmFeedbackRegion *fr = feedback_region((VmFeedback *)vm->feedback, target,
+                                                   latch_pc_after, jit_nearest_locals(vm, target));
+            if (fr) {
+                fr->recording = 1;
+                vm->feedback_active = fr;
+                region->feedback = fr;
+            }
+        }
+        if (region->hot_count >= state->threshold &&
+            (region->compile_attempts == 0 || region->hot_count >= region->retry_at)) {
+            region->compile_attempts++;
             if (jit_compile(vm, region) == 0) {
                 region->compiled = 1;
                 state->compiled_count++;
+            } else if (region->compile_attempts >= 3) {
+                region->compiled = -1; /* 3 次失败后放弃：该循环留在解释器 */
             } else {
-                region->compiled = -1; /* 放弃：该循环留在解释器 */
+                region->retry_at = region->hot_count * 2 + 32;
             }
         }
     }
-    if (getenv("COSMIC_JIT_DEBUG")) {
+    if (jit_debug_enabled()) {
         fprintf(stderr, "[jit] backedge target=%u latch=%u hot=%d compiled=%d code=%p size=%zu\n",
                 target, latch_pc_after, region->hot_count, region->compiled, region->code,
                 region->code_size);
@@ -1014,18 +1325,30 @@ JitRegion *vm_jit_backedge(Vm *vm, uint32_t target, uint32_t latch_pc_after) {
 int vm_jit_run(Vm *vm, JitRegion *region) {
     JitState *state = (JitState *)vm->jit;
     jit_ensure_stack(vm, vm->sp + region->max_depth + 4);
-    jit_bind_globals(region, vm);
+    if (!region->numloop) jit_bind_globals(region, vm);
     vm->pc = region->start_pc;
     int (*fn)(Vm *) = (int (*)(Vm *))region->code;
-    int dbg = getenv("COSMIC_JIT_DEBUG") != NULL;
+    int dbg = jit_debug_enabled();
     if (dbg) fprintf(stderr, "[jit] enter sp=%d\n", vm->sp);
     int rc = fn(vm);
+    VmFeedbackRegion *fb = (VmFeedbackRegion *)region->feedback;
     if (dbg) fprintf(stderr, "[jit] leave rc=%d sp=%d pc=%zu\n", rc, vm->sp, vm->pc);
+    if (rc == 2) {
+        /* v17 numeric loop entry guard failed: the caller's frame/locals are in a
+         * state the register machine cannot represent (e.g. a parameter is text).
+         * Disable the region and let the interpreter continue at the header. */
+        if (fb) feedback_record_deopt(fb, FB_DEOPT_GUARD, 0);
+        region->compiled = -1;
+        region->deopt_count = JIT_DEOPT_LIMIT;
+        vm->pc = region->start_pc;
+        return 2;
+    }
     state->exec_count++;
     if (rc != 0) {
         state->deopt_count++;
         region->deopt_count++;
-        if (getenv("COSMIC_JIT_DEBUG")) {
+        if (fb) feedback_note_exec(fb, 1);
+        if (jit_debug_enabled()) {
             fprintf(stderr, "[jit] deopt at pc=%zu sp=%d stack=[", vm->pc, vm->sp);
             for (int i = 0; i < vm->sp && i < 6; ++i) {
                 fprintf(stderr, "%d:%lld ", (int)vm->stack[i].tag,
@@ -1040,6 +1363,8 @@ int vm_jit_run(Vm *vm, JitRegion *region) {
             }
         }
         if (region->deopt_count >= JIT_DEOPT_LIMIT) region->compiled = -1; /* 反复 deopt：不再尝试 */
+    } else if (fb) {
+        feedback_note_exec(fb, 0);
     }
     return rc;
 }

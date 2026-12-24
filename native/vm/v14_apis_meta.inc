@@ -2,42 +2,43 @@
 
 static Value bi_type_of(Vm *vm, Value *args, int argc) {
     (void)vm;
-    if (argc != 1) vm_fail(vm, "type_of expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "type_of expects 1 argument");
     switch (args[0].tag) {
-        case V_NONE: return v_text("none");
-        case V_INT: return v_text("int");
-        case V_FLOAT: return v_text("float");
-        case V_BIGINT: return v_text("bigint");
-        case V_TEXT: return v_text("text");
-        case V_COMPLEX: return v_text("complex");
-        case V_ARRAY: return v_text("array");
-        case V_RECORD: return v_text("record");
-        case V_BYTES: return v_text("bytes");
+        case V_NONE: return vm_text(vm, "none");
+        case V_INT: return vm_text(vm, "int");
+        case V_FLOAT: return vm_text(vm, "float");
+        case V_BIGINT: return vm_text(vm, vm->math_mode == MATH_PYINT ? "int" : "bigint");
+        case V_TEXT: return vm_text(vm, "text");
+        case V_COMPLEX: return vm_text(vm, "complex");
+        case V_ARRAY: return vm_text(vm, "array");
+        case V_RECORD: return vm_text(vm, "record");
+        case V_BYTES: return vm_text(vm, "bytes");
     }
-    return v_text("unknown");
+    return vm_text(vm, "unknown");
 }
-static Value bi_is_none(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_none expects 1 argument"); return v_int(args[0].tag == V_NONE); }
-static Value bi_is_int(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_int expects 1 argument"); return v_int(args[0].tag == V_INT); }
-static Value bi_is_float(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_float expects 1 argument"); return v_int(args[0].tag == V_FLOAT); }
-static Value bi_is_bigint(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_bigint expects 1 argument"); return v_int(args[0].tag == V_BIGINT); }
+static Value bi_is_none(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_none expects 1 argument"); return v_int(args[0].tag == V_NONE); }
+static Value bi_is_int(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_int expects 1 argument"); return v_int(args[0].tag == V_INT || (vm->math_mode == MATH_PYINT && args[0].tag == V_BIGINT)); }
+static Value bi_is_float(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_float expects 1 argument"); return v_int(args[0].tag == V_FLOAT); }
+static Value bi_is_bigint(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_bigint expects 1 argument"); return v_int(args[0].tag == V_BIGINT && vm->math_mode != MATH_PYINT); }
 static Value bi_is_number(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "is_number expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "is_number expects 1 argument");
     VTag t = args[0].tag;
     return v_int(t == V_INT || t == V_FLOAT || t == V_BIGINT);
 }
-static Value bi_is_text(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_text expects 1 argument"); return v_int(args[0].tag == V_TEXT); }
-static Value bi_is_array(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_array expects 1 argument"); return v_int(args[0].tag == V_ARRAY); }
-static Value bi_is_record(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_record expects 1 argument"); return v_int(args[0].tag == V_RECORD); }
-static Value bi_is_bytes(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_bytes expects 1 argument"); return v_int(args[0].tag == V_BYTES); }
-static Value bi_is_complex(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail(vm, "is_complex expects 1 argument"); return v_int(args[0].tag == V_COMPLEX); }
+static Value bi_is_text(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_text expects 1 argument"); return v_int(args[0].tag == V_TEXT); }
+static Value bi_is_array(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_array expects 1 argument"); return v_int(args[0].tag == V_ARRAY); }
+static Value bi_is_record(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_record expects 1 argument"); return v_int(args[0].tag == V_RECORD); }
+static Value bi_is_bytes(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_bytes expects 1 argument"); return v_int(args[0].tag == V_BYTES); }
+static Value bi_is_complex(Vm *vm, Value *args, int argc) { if (argc != 1) vm_fail_or_warn(vm, "is_complex expects 1 argument"); return v_int(args[0].tag == V_COMPLEX); }
 
 /* ---------- JSON ---------- */
-enum { V14_J_NULL = 0, V14_J_BOOL, V14_J_INT, V14_J_FLOAT, V14_J_STR, V14_J_ARR, V14_J_OBJ };
+enum { V14_J_NULL = 0, V14_J_BOOL, V14_J_INT, V14_J_BIGINT, V14_J_FLOAT, V14_J_STR, V14_J_ARR, V14_J_OBJ };
 typedef struct V14JNode {
     int type;
     int b;
     int64_t i;
     double d;
+    BigInt *big;
     char *s;
     struct V14JNode **vals;
     char **keys;
@@ -46,6 +47,7 @@ typedef struct V14JNode {
 
 static void v14_jfree(V14JNode *n) {
     if (!n) return;
+    if (n->big) { free(n->big->d); free(n->big); }
     free(n->s);
     for (int i = 0; i < n->n; i++) {
         v14_jfree(n->vals[i]);
@@ -191,8 +193,8 @@ static V14JNode *v14_json_parse_number(const char **p, int *ok) {
         while (*q >= '0' && *q <= '9') q++;
     }
     size_t len = (size_t)(q - start);
-    if (len >= 120) { *ok = 0; return NULL; }
-    char buf[128];
+    if (len >= 1100) { *ok = 0; return NULL; }
+    char buf[1100];
     memcpy(buf, start, len);
     buf[len] = 0;
     V14JNode *n = NULL;
@@ -203,6 +205,9 @@ static V14JNode *v14_json_parse_number(const char **p, int *ok) {
         if (errno != ERANGE && end && *end == 0) {
             n = v14_jnew(V14_J_INT);
             n->i = (int64_t)v;
+        } else if (errno == ERANGE && end && *end == 0) {
+            n = v14_jnew(V14_J_BIGINT);
+            n->big = bi_from_text(buf);
         } else {
             is_float = 1;
         }
@@ -289,6 +294,7 @@ static void v14_jdump(StrBuf *sb, const V14JNode *n) {
         case V14_J_NULL: sb_adds(sb, "null"); break;
         case V14_J_BOOL: sb_adds(sb, n->b ? "true" : "false"); break;
         case V14_J_INT: sb_addf(sb, "%lld", (long long)n->i); break;
+        case V14_J_BIGINT: { char *t = bi_to_text(n->big); sb_adds(sb, t); free(t); break; }
         case V14_J_FLOAT: v14_json_double(sb, n->d); break;
         case V14_J_STR: v14_json_escape(sb, n->s ? n->s : ""); break;
         case V14_J_ARR:
@@ -368,35 +374,36 @@ static void v14_json_encode_value(StrBuf *sb, const Value *v, int depth, int *ok
 }
 
 static Value bi_json_encode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "json_encode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "json_encode expects 1 argument");
     StrBuf sb; sb_init(&sb);
     int ok = 1;
     v14_json_encode_value(&sb, &args[0], 0, &ok);
     if (!ok) { sb_free(&sb); vm_fail(vm, "json_encode: unsupported value or nesting too deep"); }
-    Value v = v_text(sb.data ? sb.data : "");
+    Value v = vm_text(vm, sb.data ? sb.data : "");
     sb_free(&sb);
     return v;
 }
 
 static Value bi_json_decode(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "json_decode expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "json_decode expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "json_decode");
     const char *p = s;
     int ok = 1;
     V14JNode *root = v14_json_parse_value(&p, 0, &ok);
-    if (!root || !ok) { v14_jfree(root); vm_fail(vm, "json_decode: invalid JSON"); }
+    if (!root || !ok) { v14_jfree(root); vm_fail_or_warn(vm, "json_decode: invalid JSON"); return v_none(); }
     v14_json_skip_ws(&p);
-    if (*p) { v14_jfree(root); vm_fail(vm, "json_decode: trailing characters after JSON value"); }
+    if (*p) { v14_jfree(root); vm_fail_or_warn(vm, "json_decode: trailing characters after JSON value"); return v_none(); }
     Value out = v_none();
     if (root->type == V14_J_NULL) out = v_none();
     else if (root->type == V14_J_BOOL) out = v_int(root->b ? 1 : 0);
     else if (root->type == V14_J_INT) out = v_int(root->i);
+    else if (root->type == V14_J_BIGINT) { out = v_bigint(root->big); root->big = NULL; }
     else if (root->type == V14_J_FLOAT) out = v_float(root->d);
-    else if (root->type == V14_J_STR) out = v_text(root->s ? root->s : "");
+    else if (root->type == V14_J_STR) out = vm_text(vm, root->s ? root->s : "");
     else {
         StrBuf sb; sb_init(&sb);
         v14_jdump(&sb, root);
-        out = v_text(sb.data ? sb.data : "");
+        out = vm_text(vm, sb.data ? sb.data : "");
         sb_free(&sb);
     }
     v14_jfree(root);
@@ -423,21 +430,21 @@ static uint32_t v14_adler32(const unsigned char *d, size_t n) {
     return (b << 16) | a;
 }
 static Value bi_fnv1a32(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "fnv1a32 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "fnv1a32 expects 1 argument");
     BinArg b = bin_arg(vm, args, argc, 0, "fnv1a32", 1);
     uint32_t h = v14_fnv1a32(b.data, b.len);
     bin_release(&b);
     return v_int((int64_t)h);
 }
 static Value bi_fnv1a64(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "fnv1a64 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "fnv1a64 expects 1 argument");
     BinArg b = bin_arg(vm, args, argc, 0, "fnv1a64", 1);
     uint64_t h = v14_fnv1a64(b.data, b.len);
     bin_release(&b);
     return v_int((int64_t)h);
 }
 static Value bi_adler32(Vm *vm, Value *args, int argc) {
-    if (argc != 1) vm_fail(vm, "adler32 expects 1 argument");
+    if (argc != 1) vm_fail_or_warn(vm, "adler32 expects 1 argument");
     BinArg b = bin_arg(vm, args, argc, 0, "adler32", 1);
     uint32_t h = v14_adler32(b.data, b.len);
     bin_release(&b);
@@ -445,7 +452,7 @@ static Value bi_adler32(Vm *vm, Value *args, int argc) {
 }
 static Value bi_uuid_v4(Vm *vm, Value *args, int argc) {
     (void)args;
-    if (argc != 0) vm_fail(vm, "uuid_v4 expects no arguments");
+    if (argc != 0) vm_fail_or_warn(vm, "uuid_v4 expects no arguments");
     unsigned char b[16];
     v14_random_fill(vm, b, sizeof b, "uuid_v4");
     b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);
@@ -455,5 +462,5 @@ static Value bi_uuid_v4(Vm *vm, Value *args, int argc) {
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
              b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
-    return v_text(out);
+    return vm_text(vm, out);
 }

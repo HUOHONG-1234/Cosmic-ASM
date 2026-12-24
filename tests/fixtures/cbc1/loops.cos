@@ -1,0 +1,25 @@
+#%math = float64
+function fill(n)
+{
+    let a = array_fill(n, 0.0)
+    let i = 0
+    while (i < n)
+    {
+        set a[i] = i + 0.5
+        set i = i + 1
+    }
+    return a
+}
+function reduce(a, n)
+{
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {
+        set s = s + a[i]
+        set i = i + 1
+    }
+    return s
+}
+array arr = fill(16)
+print(reduce(arr, 16))

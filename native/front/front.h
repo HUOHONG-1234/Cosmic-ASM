@@ -65,8 +65,13 @@ int cosmic_compile_host_target(void);
 void cosmic_compile_set_opt_level(int level);
 int cosmic_compile_opt_level(void);
 
+/* v18.1 CosmicCPU tier hint written into header byte 15 (0 = auto, 1..4 = v1..v2a). */
+void cosmic_compile_set_cpu_tier(int tier);
+int cosmic_compile_cpu_tier(void);
+
 /* v14 strict mode: CLI --strict forces strict mode regardless of #%strict directives. */
 void cosmic_compile_set_strict(int on);
+void cosmic_compile_set_tolerant(int on);
 int cosmic_compile_strict(void);
 
 /* v14 --stats: time spent in the optimiser / serialiser during the last compile (milliseconds). */

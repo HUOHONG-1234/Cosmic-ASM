@@ -1,0 +1,31 @@
+#% v21: Python-style arbitrary-precision integers (#%math = int / pyint)
+#%math = int
+
+function factorial(n)
+{
+    let r = 1
+    let i = 1
+    while (i <= n)
+    {
+        set r = r * i
+        set i = i + 1
+    }
+    return r
+}
+
+function main()
+{
+    let huge = 2 ** 100
+    print(huge + 1)
+    print(factorial(30))
+    print((0 - 7) // 3)
+    print((0 - 7) % 3)
+    print(~5)
+    print((1 << 100) >> 95)
+    print(huge == 1267650600228229401496703205376.0)
+    print(type_of(huge))
+    print(pow(2, 100) == huge)
+    print(to_number("1267650600228229401496703205376") == huge)
+    return 0
+}
+main()

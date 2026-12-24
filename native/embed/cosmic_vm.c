@@ -51,6 +51,8 @@ struct CosmicVm {
     int jit_threshold;       /* COSMIC_OPT_JIT_THRESHOLD */
     int precision;           /* COSMIC_OPT_PRECISION, 0 = bytecode header value */
     int strict_override;     /* COSMIC_OPT_STRICT: -1 = header flag, 0/1 override */
+    int tolerant_override;   /* COSMIC_OPT_TOLERANT: -1 = header flag, 0/1 override */
+    int no_warnings;         /* COSMIC_OPT_NO_WARNINGS */
     volatile int stop_requested; /* set by cosmic_vm_request_stop (cross-thread) */
     CosmicHooks hooks;
     HostFn *hostfns;
@@ -208,6 +210,11 @@ static int hook_exec(void *ud, const char *cmd, char *out, size_t cap, size_t *o
     return cvm->hooks.exec(cvm->hooks.userdata, cmd, out, cap, out_len);
 }
 
+static void hook_warning(void *ud, int line, const char *message) {
+    CosmicVm *cvm = (CosmicVm *)ud;
+    if (cvm->hooks.warning) cvm->hooks.warning(cvm->hooks.userdata, line, message);
+}
+
 static HostFn *cv_find_hostfn(CosmicVm *cvm, const char *name) {
     for (size_t i = 0; i < cvm->nhostfns; i++) {
         if (str_ieq(cvm->hostfns[i].name, name)) return &cvm->hostfns[i];
@@ -252,12 +259,15 @@ static void cv_apply_vm_settings(CosmicVm *cvm) {
     vm->max_loop_iterations = cvm->max_loop;
     if (cvm->precision > 0) vm->precision = cvm->precision;
     if (cvm->strict_override >= 0) vm->strict = cvm->strict_override ? 1 : 0;
+    if (cvm->tolerant_override >= 0) vm->tolerant = cvm->tolerant_override ? 1 : 0;
+    vm_set_no_warnings(vm, cvm->no_warnings);
     vm_jit_configure(vm, cvm->jit, cvm->jit_threshold, 0);
     vm->host.userdata = cvm;
     vm->host.write = cvm->hooks.write ? hook_write : NULL;
     vm->host.read_line = cvm->hooks.read_line ? hook_read_line : NULL;
     vm->host.exec = cvm->hooks.exec ? hook_exec : NULL;
     vm->host.call = hook_call;
+    vm->host.warning = cvm->hooks.warning ? hook_warning : NULL;
 }
 
 /* ---------- version / misc ---------- */
@@ -292,6 +302,7 @@ CosmicVm *cosmic_vm_new(void) {
     cvm->no_input = -1;
     cvm->jit_threshold = 200;
     cvm->strict_override = -1;
+    cvm->tolerant_override = -1;
     return cvm;
 }
 
@@ -362,6 +373,11 @@ int cosmic_vm_run(CosmicVm *cvm, int *exit_code) {
     cvm->vm->stopped = 0;
     cv_clear_error(cvm);
     cv_apply_vm_settings(cvm);
+    if (cvm->vm->strict && cvm->vm->tolerant) {
+        cvm->running = 0;
+        cv_set_error(cvm, 0, "strict and tolerant are mutually exclusive");
+        return COSMIC_ERR_RUNTIME;
+    }
     char *err = NULL;
     int ec = 0;
     int rc = vm_run(cvm->vm, &ec, &err);
@@ -572,6 +588,13 @@ int cosmic_vm_set_option(CosmicVm *cvm, CosmicOption option, int64_t value) {
             if (value < -1 || value > 1) return COSMIC_ERR_INVALID_ARG;
             cvm->strict_override = (int)value;
             break;
+        case COSMIC_OPT_TOLERANT:
+            if (value < -1 || value > 1) return COSMIC_ERR_INVALID_ARG;
+            cvm->tolerant_override = (int)value;
+            break;
+        case COSMIC_OPT_NO_WARNINGS:
+            cvm->no_warnings = value ? 1 : 0;
+            break;
         default: return COSMIC_ERR_UNSUPPORTED;
     }
     cv_apply_vm_settings(cvm);
@@ -590,6 +613,8 @@ int cosmic_vm_get_option(const CosmicVm *cvm, CosmicOption option, int64_t *valu
         case COSMIC_OPT_JIT_THRESHOLD: *value = cvm->jit_threshold; break;
         case COSMIC_OPT_PRECISION: *value = cvm->precision ? cvm->precision : (cvm->vm ? cvm->vm->precision : 15); break;
         case COSMIC_OPT_STRICT: *value = cvm->strict_override >= 0 ? cvm->strict_override : (cvm->vm ? cvm->vm->strict : 0); break;
+        case COSMIC_OPT_TOLERANT: *value = cvm->tolerant_override >= 0 ? cvm->tolerant_override : (cvm->vm ? cvm->vm->tolerant : 0); break;
+        case COSMIC_OPT_NO_WARNINGS: *value = cvm->no_warnings; break;
         default: return COSMIC_ERR_UNSUPPORTED;
     }
     return COSMIC_OK;

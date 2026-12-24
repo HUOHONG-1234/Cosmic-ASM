@@ -22,6 +22,10 @@ endif()
 set(COSMIC_INCLUDES common isa front vm gui cosp arch back crypto ${CMAKE_BINARY_DIR})
 
 file(GLOB COMMON_SOURCES common/*.c)
+# v21: shared CBC1/CBC2 format support (parser, verifier, writer, converter)
+list(APPEND COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/isa/cbc.c)
+# v22: shared CBC2 TYPES (TYP1) analyzer / serializer / validator
+list(APPEND COMMON_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/isa/typeinfo.c)
 file(GLOB CRYPTO_SOURCES crypto/*.c)
 file(GLOB ARCH_SOURCES arch/*.c)
 file(GLOB FRONT_SOURCES front/*.c)
@@ -45,10 +49,12 @@ if(WIN32)
 
   add_executable(cosmicrt
     rt/rt_exports.c rt/rt_jit_stubs.c
-    vm/vm.c vm/value.c vm/builtins.c vm/dll.c
+    vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
+    arch/cpu.c
     ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
   target_include_directories(cosmicrt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/isa
-    ${CMAKE_CURRENT_SOURCE_DIR}/vm ${CMAKE_CURRENT_SOURCE_DIR}/gui ${CMAKE_CURRENT_SOURCE_DIR}/crypto)
+    ${CMAKE_CURRENT_SOURCE_DIR}/vm ${CMAKE_CURRENT_SOURCE_DIR}/gui ${CMAKE_CURRENT_SOURCE_DIR}/crypto
+    ${CMAKE_CURRENT_SOURCE_DIR}/arch)
   target_compile_definitions(cosmicrt PRIVATE COSMIC_RT_BUILD)
   target_compile_options(cosmicrt PRIVATE -fno-stack-protector -fno-asynchronous-unwind-tables -fno-ident)
   target_link_options(cosmicrt PRIVATE
@@ -101,7 +107,7 @@ endfunction()
 
 set(ALL_LIBSRC ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${ARCH_SOURCES} ${FRONT_SOURCES} ${VM_SOURCES} ${GUI_SOURCES} ${COSP_SOURCES} ${BACK_SOURCES})
 
-add_executable(cosmicc front/cosmicc_main.c ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${ARCH_SOURCES} ${FRONT_SOURCES} ${BACK_SOURCES})
+add_executable(cosmicc front/cosmicc_main.c ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${ARCH_SOURCES} ${FRONT_SOURCES} vm/numloop.c vm/numloop_codegen.c vm/nir.c vm/pbqp.c vm/v22loop.c ${BACK_SOURCES})
 cosmic_link(cosmicc)
 
 add_executable(cosmicvm vm/cosmicvm_main.c ${ALL_LIBSRC})
@@ -137,8 +143,8 @@ endif()
 # ---------------------------------------------------------------------------
 set(EMBED_SOURCES
   embed/cosmic_vm.c
-  vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/jit.c
-  arch/x64.c
+  vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/jit.c vm/numloop.c vm/numloop_codegen.c vm/nir.c vm/pbqp.c vm/feedback.c vm/v22loop.c
+  arch/x64.c arch/cpu.c
   back/disasm.c
   ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
 if(COSMIC_EMBED_NO_JIT)
@@ -264,3 +270,4 @@ endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/installer/cosmic_setup.c)
   add_subdirectory(installer)
 endif()
+

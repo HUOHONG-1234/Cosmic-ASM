@@ -1,0 +1,23 @@
+#% v22: CBC2 TYPES static metadata + fast matrix_mul demo
+#%math = float64
+function leaf(x, y)
+{
+    return x * 2.0 + y
+}
+function sum_loop(n)
+{
+    let s = 0.0
+    let i = 0
+    while (i < n)
+    {
+        set s = s + i * 0.5
+        set i = i + 1
+    }
+    return s
+}
+array A = matrix_identity(4)
+array B = matrix_identity(4)
+array C = matrix_mul(A, B)
+print(leaf(1.5, 2.0))
+print(sum_loop(10))
+print(matrix_at(C, 1, 1))

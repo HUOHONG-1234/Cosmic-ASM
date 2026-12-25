@@ -69,14 +69,12 @@
   - [C11 后端：冻结为历史](#c11-后端冻结为历史)
   - [包管理器 cosp（C 版）](#包管理器-cospc-版)
   - [GUI：`.cgui` 与虚拟机 GUI 运行时](#guicgui-与虚拟机-gui-运行时)
-  - [IDE：插件与窗体设计器](#ide插件与窗体设计器)
   - [测试与对比](#测试与对比)
 - [v11.1 — C11 后端的最后一次调优（3.1.0 / Harald）](#v111--c11-后端的最后一次调优310--harald)
   - [优化清单（全部在生成的 C 里，语言层看不见）](#优化清单全部在生成的-c-里语言层看不见)
   - [基准（`python scripts\bench_c11.py --repeat 3`，只算编译出来的 EXE 的运行时间）](#基准python-scriptsbench_c11py---repeat-3只算编译出来的-exe-的运行时间)
   - [验证](#验证)
   - [原生安装器（`native/installer/`）](#原生安装器nativeinstaller)
-  - [CosmicIDE MSI](#cosmicide-msi)
 - [v12 Tabby Cat（4.0.0）— x86-64 机器码 AOT 编译器（全语法）+ 内嵌运行时 + 亚毫秒启动](#v12-tabby-cat400-x86-64-机器码-aot-编译器全语法-内嵌运行时--亚毫秒启动)
   - [1. x86-64 发射器（`native/arch/x64.h|.c`）](#1-x86-64-发射器nativearchx64hc)
   - [2. AOT 编译器（`native/back/`）](#2-aot-编译器nativeback)
@@ -159,6 +157,13 @@
   - [快速矩阵乘法](#快速矩阵乘法)
   - [v22 已知限制](#v22-已知限制)
   - [v22 测试与验证](#v22-测试与验证)
+- [v22.2 — DLL 编写、导入 ABI、Linux ELF AOT 与 VS Code 插件](#v222--dll-编写导入-abilinux-elf-aot-与-vs-code-插件)
+  - [优化：map / branch / 重结合归约](#优化map--branch--重结合归约)
+  - [DLL 编写（`#export` / `cosmic build --dll`）](#dll-编写export--cosmic-build---dll)
+  - [DLL 导入（`#dll` / `calldll`）ABI 增强](#dll-导入dll--calldllabi-增强)
+  - [Linux x86-64 ELF AOT](#linux-x86-64-elf-aot)
+  - [编辑器：VS Code 插件](#编辑器vs-code-插件)
+  - [v22.2 测试与验证](#v222-测试与验证)
 ---
 
 # Cosmic ASM 完整语法参考
@@ -236,6 +241,15 @@ cosmic build --x64 程序.cos -o 程序.exe
 ```
 
 该产物不依赖 Python 或外部 GCC。**执行程序里的 `bash = 命令` 会运行系统命令，只编译/运行你信任的源码。**
+
+要连**运行时素材**（程序用相对路径读的文件）和 **v12.1 嵌入式 VM** 一起塞进单个 EXE，用打包脚本：
+
+```
+python scripts\pack_single_exe.py 程序.cos --out dist\程序.exe ^
+    --asset 素材目录=examples\素材目录 --asset 素材.wav=examples\素材.wav
+```
+
+脚本会 `cosmic build` 出 CBC2、把素材打成 `CPK1` 包、用 `embed_tool` 生成 C 数组，再把 `native/embed/embed_pack.c` 与嵌入 VM 源文件静态链接成一个 exe；运行时宿主把素材解到 `%TEMP%\cosmic_pack_<pid>\`、切到那儿执行、退出时清理，并把自己的命令行参数交给 `args_count()` / `args_at(i)`。
 
 ## 基础（v1–v3）：变量、状态机、执行块
 
@@ -1788,7 +1802,9 @@ call = (DLL)
 #link user32
 ```
 
-支持类型：`VOID INT UINT LONG DWORD WORD BYTE CHAR PTR STR FLOAT DOUBLE`
+支持类型：`VOID INT UINT LONG DWORD WORD BYTE CHAR PTR STR FLOAT DOUBLE FLOAT32 INT32 UINT32 BOOL`
+（v22.2 起最多 12 个参数，int / float 可混合；调用约定由生成的 ABI thunk 负责，见
+[Linux x86-64 ELF AOT](#linux-x86-64-elf-aot) 一节的说明）。
 
 ---
 
@@ -1800,6 +1816,28 @@ cdll = come (user32) (messagebox) (0) ({text}) ({title}) (0)
 cdll = status (user32)      # 返回 loaded / unloaded / missing
 cdll = out (user32)         # 卸载，不接受参数
 ```
+
+---
+
+### 从 Cosmic 导出 DLL（v22.2）
+
+```cos
+function add(a, b)
+{
+    return a + b
+}
+#export add (INT, INT) -> INT
+#export scale (DOUBLE) -> DOUBLE as dll_scale
+```
+
+```
+cosmic build file.cos --dll -o file.dll
+```
+
+`#export <函数> (参数类型...) -> 返回类型 [as 导出名]` 只记录导出声明、**不进 CBC2 字节码**；
+`--dll` 与 `.cbc` 输入互斥，仅 win-x64 支持。DLL 会额外导出一个内置的
+`cosmic_dll_last_error()`（返回上次调用的错误消息，正常为 NULL）。详见文末
+[DLL 编写](#dll-编写export--cosmic-build---dll)。
 
 ---
 
@@ -2160,7 +2198,7 @@ C 前端把 `.cos` 源码编译为 CBC1，VM 按与 Python 解释器相同的语
 * `try / catch / finally`（`OP_TRY_ENTER` 捕获与 finally）、`lock { } [-timeout N]`；
 * 记录（可带 `: text` 字段）、`operator + - * /` 记录运算符（按值复制）、函数（表达式体 / 语句体 / 嵌套函数 / `-> Record` 返回记录）；
 * 数组、矩阵、字节数组、带符号/扩展图灵机磁带、`gc_pin`、`The_world`；
-* `#dll` / `#extern` / `calldll` / `cdll = status|come|out`：Windows 下 `LoadLibrary`/`GetProcAddress`，其它平台 `dlopen`/`dlsym`（0–6 个参数，整型/指针/文本/浮点按声明类型转换）；
+* `#dll` / `#extern` / `calldll` / `cdll = status|come|out`：Windows 下 `LoadLibrary`/`GetProcAddress`，其它平台 `dlopen`/`dlsym`（v22.2 起支持最多 12 个参数、int/float 混合调用与 `INT32/UINT32/FLOAT32` 等声明类型，见文末「DLL 导入 ABI 增强」）；
 * `#gui` 与 `.cgui` 窗体运行时（见下）。
 
 已知与解释器不同的地方（有意为之）：
@@ -2239,18 +2277,14 @@ VM 内置函数（`#gui` 声明 GUI 能力位 `CAP_GUI`）：
 | `gui_get(id)` / `gui_set(id, text)` | 读写控件当前文本（勾选框为 `"1"` / `"0"`） |
 | `gui_close()` | 关闭窗口 |
 
-Windows 上由 Win32 后端（`STATIC/EDIT/BUTTON` 经典控件）显示；非 Windows 构建是 headless：`gui_run` 报错并提示 `.cgui` 仍可在 CosmicIDE 设计器中编辑。示例见 `examples/gui_hello.cgui` 与 `examples/gui_hello.cos`。
+Windows 上由 Win32 后端（`STATIC/EDIT/BUTTON` 经典控件）显示；非 Windows 构建是 headless：`gui_run` 报错并提示 `.cgui` 可在 VS Code 插件的设计器中编辑。示例见 `examples/gui_hello.cgui` 与 `examples/gui_hello.cos`。
 
-## IDE：插件与窗体设计器
+## 编辑器：VS Code 插件
 
-CosmicIDE（`D:\ASM\CosmicIDE`）在 v11 增加：
-
-* `src/CosmicIde.PluginApi`：插件契约（`ICosmicPlugin` / `IPluginHost` / `DesignerControlDescriptor`，`ApiVersion = "1"`）；
-* `Plugins/`：`PluginHost`（收集扩展点）、`PluginLoader`（`plugin.json` 清单 + `AssemblyLoadContext` + `AssemblyDependencyResolver`，`CosmicIde.PluginApi` 与宿主共享）、`PluginManagerWindow`（启用/禁用、重新加载、日志）；
-* 五个扩展点：**命令**（插件菜单）、**工具面板**（底部标签页）、**语法高亮**（XSHD）、**设计器控件**（工具箱）、**外部包索引**（插件菜单 → 外部索引 → `cosmic pkg index --index …`）；
-* 插件目录：`%APPDATA%\CosmicIDE\plugins\<目录>\plugin.json`（用户）与 `<工作区>\.cosmicide\plugins\`（工作区）；启用状态保存在 `%APPDATA%\CosmicIDE\plugins.json`；
-* `Designer/FormDesignerWindow`：工具箱（内置 4 种 + 插件控件）、拖拽移动、右下角手柄缩放、8 px 吸附、属性面板、`.cgui` 读写、生成 `.cos` 骨架、预览、撤销/重做；
-* 示例插件 `samples/HelloPlugin`。
+CosmicIDE 不再随本仓库分发。编辑器支持改由 [editors/vscode](./editors/vscode) 的
+VS Code 插件提供（语法高亮、诊断、补全、悬停、跳转、运行/构建命令与 .cgui 可视化
+设计器），详见 [编辑器：VS Code 插件](#编辑器vs-code-插件)。旧宿主仍可使用
+`cosmic/ide.h` 的 legacy ABI。
 
 ## 测试与对比
 
@@ -2353,18 +2387,6 @@ cosmic-setup.exe /S /UNINSTALL [/D=<目录>]
 * 卸载信息写在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\CosmicASM`；
 * 许可证为 MIT（`Copyright (c) 2026 Aya`）。
 
-## CosmicIDE MSI
-
-`D:\ASM\CosmicIDE\installer\`（WiX v4：`WixToolset.Sdk/4.0.6` + `WixToolset.UI.wixext 4.0.6`）：
-
-```
-powershell -File D:\ASM\CosmicIDE\installer\build.ps1
-```
-
-先 `dotnet publish` 到 `dist\ide\`，再产出 `dist\CosmicIDE-3.1.0-x64.msi`。MSI 特性树可选：
-`Cosmic IDE`（必装）、`Start menu shortcuts`、`Desktop shortcut`、`Add to PATH`；
-许可证页是 MIT（`Copyright (c) 2026 Aya`），UI 为 `WixUI_FeatureTree`。
-
 ---
 
 # v12 Tabby Cat（4.0.0）— x86-64 机器码 AOT 编译器（全语法）+ 内嵌运行时 + 亚毫秒启动
@@ -2383,7 +2405,7 @@ v12（代号 **Tabby Cat**，版本号 4.0.0）在**不改语言语义**的前�
 在 VM 与 AOT exe 之间对拍（stdout + 退出码），`scripts/bench_v12.py --check-only` 负责数值循环三路对拍。
 
 > 平台：**只有 win-x64**。AOT 自带 PE32+ 多段写入器，**不需要** gcc/clang/link/objdump 任何外部工具；
-> JIT 用 `VirtualAlloc` 申请 RWX 内存。Linux 上这些后端可以构建但不执行机器码。
+> JIT 用 `VirtualAlloc` 申请 RWX 内存。v22.2 起 Linux 上也会产出 ELF AOT 可执行文件（见文末的 Linux ELF AOT 一节）。
 
 ---
 
@@ -2710,6 +2732,7 @@ static int host_add(CosmicVm *vm, void *ud,
 | `int cosmic_vm_load_file(CosmicVm *, const char *path)` | 从文件加载 |
 | `int cosmic_vm_reset(CosmicVm *)` | 用同一份字节码重新开始（宿主函数保留） |
 | `int cosmic_vm_run(CosmicVm *, int *exit_code)` | 跑入口点；`exit N` 的 N 写进 `*exit_code` |
+| `int cosmic_vm_set_args(CosmicVm *, int argc, const char *const *argv)` | 程序参数（`args_count()` / `args_at(i)`）；字符串会被复制，`cosmic_vm_reset` 后仍保留 |
 
 **调用 / 全局变量**
 
@@ -4076,4 +4099,170 @@ v22 在不破坏 v21 CBC2/CBC1 兼容性的前提下，落地了分层乐观执�
 * `tests/test_v22_types.py`：`-O0..-O3` 布局/CRC/feature 检查、`dump --types`、`convert` 无 TYPES、畸形 TYPES 拒绝。
 * `scripts/bench_v22.py`：8 个内核对标 V8（含 `--optin`）；`scripts/bench_vs_luajit.py` 在未安装 LuaJIT 时优雅跳过。
 * 自举与优化器门禁：`parity_bootstrap.py --self --examples` 58 文件一致 + 固定点、`opt_parity_stage0.py --level 3`、`opt_bootstrap.py --level 3` 全部通过；`ctest` 与 `pytest` 全量回归。
+
+---
+
+# v22.2 — DLL 编写、导入 ABI、Linux ELF AOT 与 VS Code 插件
+
+v22.2 不加语言语法，补的是**边界**：把 `cosmic build` 的产物从「可执行文件」扩到
+**Windows DLL** 与 **Linux ELF 可执行文件**，把 `#dll` 导入的调用约定从「整型/浮点二选一、
+最多 6 个参数」扩到真正的 C ABI，并且把 v22 的 map / branch / 重结合归约优化追平
+GCC / MSVC，同时不再分发 CosmicIDE、改由仓库内的 VS Code 插件取代。
+
+## 优化：map / branch / 重结合归约
+
+* **AVX2 256 位发射器**（`native/arch/x64.{h,c}`）：`vmovupd/vbroadcastsd/vmulpd/vaddpd`、
+  packed FMA（W=1，`VFMADD213PD=A8` / `VFMADD231PD=B8`，与 scalar 的 `A9/B9` 不同）、
+  `vpermilpd`、`vextractf128`、`vzeroupper`、`movsxd`。
+* **map 循环向量化**（`native/vm/v22loop.c`）：`v22_match_map_loop` 识别 `out[i] = f(in[i])`
+  形态，`v22_emit_vec_map` 每次发 4 个 double，尾部走标量；**默认开启**且与解释器位级一致。
+* **重结合归约**（仅 `#%reassoc`）：`v22_emit_fast_reduce_vec` 走 4 路 YMM 累加器
+  （sum / dot），fp32 仍用标量 4 累加器，保持容差语义。
+* **branch 相位展开**（`v22_match_bitzero_diamond_loop`）：把
+  `(i & 3) == 0 ? s += i : s += c` 的菱形按 4 相位展开，中间值放 R11，溢出时 deopt 回块首
+  （新增 `COLD_DEOPT=5` 冷路径）。
+* **闭式折叠（仅 `#%reassoc`）**：等价于 MSVC `/fp:fast /GL` 的循环折叠，但默认 IEEE 模式绝不触发。
+  * 单循环仿射递推 `x = x*k + c`（含 `x = leaf(x, c)` 叶函数形式，`leaf(x,y)=x*k±y`）→
+    `x_n = (x0 - f)*k^n + f`（`f = c/(1-k)`，`k^n` 走平方乘；`k == 1` 时 `x + n*c`）；
+    非有限结果与 NaN/inf 输入一律回退通用循环体（`v22_emit_affine_closed_form`）。
+  * 嵌套仿射 map（`while r<reps { while i<n { a[i] = a[i]*k+c } }`）→ 一次 pass，
+    系数用仿射对 `(P,Q)` 二进制幂合成（`P², P*Q+Q`），随后一次 4 路 AVX2（无 AVX2 时标量）；
+    越界/`n<=0`/非有限系数回退（`v22_emit_nested_map_collapse`）。
+  * 嵌套归约（`while r<reps { while i<n { s = s + a[i]*(k) } }`）→ `s += reps*k*sum(a[0..n))`，
+    一次 4 路 AVX2 求和 + 两次乘法；`n<=0` 直接置 `i=0, r=reps`（`v22_emit_nested_reduce_hoist`）。
+  * 折叠块由 `v22_emit_nested_collapse` 以完整“外层循环”形式发射（AOT 的嵌套候选与 JIT 的外层区域
+    都从循环头进入，语义干净），JIT 在外层区域不再因“含嵌套回边”直接放弃编译。
+  * `v22_emit_loop` 现在会拒绝含内部回边的区域（返回 0 走通用路径），避免嵌套循环留下未绑定标签。
+* 发射器新增 `tests/test_x64` 的 YMM 冒烟用例。
+
+实测（`python scripts\bench_v22.py --gate --optin`，取 3 次最小值）：
+
+| 内核 | 默认 | opt-in | 说明 |
+| --- | --- | --- | --- |
+| scalar | 1.03x V8 | 0.000 ns/iter | 仿射闭式，仅 `#%reassoc` |
+| call | 1.00x V8 | 0.000 ns/iter | `leaf` 内联后仿射闭式 |
+| sum | 0.96x V8 | 0.012 ns/elem | 归约提到外层（每 reps 只剩一次求和） |
+| dot | 0.90x V8 | 0.012 ns/elem | 同上，`k` 折进系数 |
+| map | 0.21x V8 | 0.012–0.017 ns/elem | 仿射对合成后单次 pass |
+| branch | 0.32x V8 | 0.325 ns/elem | 4 相位展开 |
+| sum_f32 | 0.96x V8 | 0.36–0.40 ns/elem | fp32 不做闭式（保容差语义） |
+| matmul | 0.07x V8 | 0.208 ns/乘加 | AVX2/FMA 内核 |
+
+对比 `scripts/bench_vs_msvc.py --aot`：`cosmic_optin` / `cosmic_optin_aot` 在
+`msvc_aggr`（`/O2 /arch:AVX2 /fp:fast /GL /LTCG /Ox`）的 8 个内核上全部不输
+（scalar 0.000 vs 0.209，call 0.000 vs 0.207，dot 0.013 vs 0.026，map 0.013 vs 0.014 ns）。
+
+## DLL 编写（`#export` / `cosmic build --dll`）
+
+新声明（**不进 CBC2 字节码**，因此 DLL 只能从 `.cos` 构建）：
+
+```cos
+function add(a, b)
+{
+    return a + b
+}
+#export add (INT, INT) -> INT
+#export scale (DOUBLE) -> DOUBLE as dll_scale   # 导出名可改
+#export greet (STR) -> STR
+```
+
+```
+cosmic build examples\v22_dll.cos --dll -o v22.dll
+Generated DLL: v22.dll (4 exports)
+```
+
+* 支持的类型词：`INT/INT64/I64/UINT/UINT64/U64/PTR/PTR64`、`INT32/I32`、`UINT32/U32/BOOL`、
+  `FLOAT/DOUBLE/F64`、`FLOAT32/F32`、`STR/LPCSTR`、`VOID`；最多 8 个参数。
+* 每个导出函数由一个自动生成的 win-x64 C ABI thunk 包装：按位置分派 GPR/XMM、5 个之后的
+  参数从栈读、f32 用 `cvtss2sd` 归一、整型返回按类型截断/符号扩展，然后走
+  `cosmic_rt_dll_*` 运行时 ABI（`push_int/push_u32/push_f64/push_f32/push_str`、
+  `call_begin`、`pop_*`）。
+* 模块内懒惰建一个 VM，跨调用复用；运行时错误不崩溃，返回 0 并可用内置导出
+  `cosmic_dll_last_error()`（或 `cosmic_rt_dll_clear_error`）查询消息。
+* PE 写入器（`native/back/x64_pe.c`）新增 `IMAGE_FILE_DLL`、导出目录、`.reloc`
+  基址重定位（生成代码里的绝对地址 + 运行时镜像的 DIR64 项），因此 DLL 可被
+  `LoadLibrary`/`ctypes` 装到任意基址。
+* `#export` 校验：未知函数、参数个数不符、未知类型、重复导出名/重复函数、保留符号
+  `cosmic_dll_last_error` 都在编译期报错。
+* `--dll` + `.cbc` 输入会报错；`--dll` 仅 win-x64（Linux 上会提示 only available on win-x64）。
+
+## DLL 导入（`#dll` / `calldll`）ABI 增强
+
+`native/vm/dll.c` 把原来的「全整型/全浮点两组 switch」换成**动态 ABI thunk**：按
+`#extern` 声明的类型序列生成一小段机器码（Windows x64 与 SysV x86-64 两套寄存器分配），
+缓存后复用。
+
+* 混合 int / float 参数（按位置或按类分派，取决于平台 ABI）；
+* 最多 **12** 个参数（超出报错）；`FLOAT32` 参数/返回按 4 字节传递；
+* 返回值归一：`INT32` 符号扩展、`UINT32`/`BOOL` 零扩展、`FLOAT32` 转 double、`PTR` 原样；
+* Windows 仍走 `LoadLibrary/GetProcAddress`，Linux 仍走 `dlopen/dlsym`（缺失库的报错信息不变）。
+
+```cos
+#dll
+#extern mix4 (INT, DOUBLE, INT, DOUBLE) -> DOUBLE
+calldll = (fx.dll)
+cdll = come (fx.dll) (mix4) (1) (2.5) (3) (4.25)
+if up = (ok) goto (push ({r} = {(in = up)}))
+print(<{r}>)            # 10.75
+```
+
+## Linux x86-64 ELF AOT
+
+`cosmic build x.cos --x64` 在 Linux 上产出 **ELF64 ET_EXEC** 可执行文件（不做 ARM，不做
+`.so` 导出）：
+
+* `cosmicrt` 在 Linux 下链接成完整静态非 PIE 可执行文件（`-static -no-pie
+  -Wl,-Ttext-segment=0x800000`，`main()` 在 `native/rt/rt_elf_main.c`），libc crt 负责启动；
+* `native/back/rt_image.c` 新增 ELF 解析（`PT_LOAD` → 段表，保持 PE 路径不变），
+  `x64_codegen.c` 把运行时各段**原 VA** 搬进输出，只重写一个 8×u64 配置槽
+  （`cosmic_rt_elf_config`：magic / entry / cbc / len / pc_map / code_base / rdata_base）；
+* 新 `native/back/x64_elf.{h,c}` 写 PT_LOAD（生成 `.text` 在 `0x400000`、`.rdata` 在
+  `0x600000`、运行时段按原址）、`PT_GNU_STACK`（不可执行栈），入口是运行时镜像的 `e_entry`，
+  写完 `chmod 0755`；不需要节头；
+* AOT 代码生成的运行时调用按平台选寄存器（Win `rcx/rdx/r8/r9` + 32B shadow，SysV
+  `rdi/rsi/rdx/rcx/r8/r9`、16B 栈对齐），**Windows 产物逐字节不变**（5 参数调用在 SysV
+  也全走寄存器）；
+* `cosmic build hello.cos --x64` 在 Linux 默认输出 `hello`（像 `cc`），Windows 仍是
+  `<source>.exe`。
+
+## 编辑器：VS Code 插件
+
+`editors/vscode/` 是一个**纯 JS、零 npm 依赖**的扩展（`node --test` 直接跑测试，
+`python scripts/package_vscode.py` 纯 zipfile 打 `.vsix`）：
+
+* `package.json`：语言 `cosmic-asm`（`.cos`）与 `cosmic-cgui`（`.cgui`，JSON Schema 校验）、
+  TextMate 语法、片段、命令、配置、菜单；
+* 语法高亮分两层：`cosmic-asm.tmLanguage.json`（指令 / 值规格 `{...}` `<...>` / 关键字 /
+  运算符 / 数字）与**生成的注入语法** `builtins.tmLanguage.json`（438 个内建函数名）；
+* `scripts/gen_vscode_data.py` 从 `native/vm/builtins.c` 抽取内建表生成
+  `data/builtins.json`（名称 + 常用签名/简介）与注入语法，保证编辑器与 VM 同步；
+* 诊断：`cosmic check --json`（JSON 里新增 `file` 字段）→ `DiagnosticCollection`，打开 /
+  保存时检查（可配 `cosmic.checkOnType` 去抖），未保存的缓冲写临时文件再查；
+* 补全（关键字 / 指令 / `#%math` 值 / 内建 / 本文件函数）、悬停（内建签名 + 简介、函数签名）、
+  跳转（本文件函数 + `#%include "path"` 目标）、文档符号（function / record / `#export`）、
+  同文件引用；
+* 命令：`cosmic.runFile`、`cosmic.buildBytecode`、`cosmic.buildExe`、`cosmic.buildDll`、
+  `cosmic.checkFile`、`cosmic.dumpBytecode`、`cosmic.stop`、`cosmic.selectExecutable`，
+  外加输出通道与状态栏（`cosmic version --json`）；
+* `.cgui` 设计器：`Cosmic: Open .cgui Designer` 打开 Webview 画布，拖拽移动（8px 吸附）、
+  增删控件、属性面板改 `id/type/text/x/y/width/height/on_click/on_change`，改动经
+  `WorkspaceEdit` 写回文本；**未知字段保留**，非法 JSON 不写回；模型在
+  `src/cguiModel.js`（无 vscode 依赖，可单测）。
+
+## v22.2 测试与验证
+
+* `tests/test_v22_dll.py`（14 项）：`cosmic build --dll` 后用 `ctypes` 调 INT / DOUBLE /
+  INT32 / STR / 6 参数 / 混合 int+double、运行时错误 → `cosmic_dll_last_error`、重复调用、
+  两个模块各自重定位加载、默认输出名、`.cbc`/缺 `#export` 拒绝、`#export` 校验矩阵；
+  以及**把 Cosmic 自己产出的 DLL 当作 `calldll` 目标**的往返测试（解释器与 AOT exe 输出一致）。
+* `tests/test_v22_elf.py`（Linux 5 项）：ELF 头（`ET_EXEC`/`EM_X86_64`/入口/可执行位）、与
+  解释器逐行一致、程序参数、运行时错误退出码非 0、`--dll` 在 Linux 被拒、`gcc -shared` 造的
+  `.so` 通过 `calldll` 调混合 ABI / 12 参数 / float32 / int32 负返回。
+* `tests/test_v22_loops.py`：map / branch / 重结合在解释器、JIT、AOT 三路对拍（Linux 上
+  现在也会跑 AOT）。
+* 前端 `#export` 不进字节码：`parity_bootstrap.py` 21/21、`opt_parity_stage0.py --level 2`
+  60/60 逐字节一致。
+* `editors/vscode` 的 15 个 `node --test` 用例（模型 / 清单 / 语法 / 打包 HTML）+
+  `scripts/package_vscode.py` 的 vsix 结构自检；`check_readme_toc.py` 校验目录。
+
 

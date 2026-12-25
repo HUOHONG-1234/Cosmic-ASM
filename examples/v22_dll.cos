@@ -1,0 +1,24 @@
+#% v22.2: DLL authoring — `cosmic build examples/v22_dll.cos --dll out.dll`
+#% Each `#export` wraps a Cosmic function in a C-ABI thunk that exports it
+#% under its own name (or `as SYM`). The module keeps one lazily created VM,
+#% so every call is a normal function call from the host's point of view.
+function add(a, b)
+{
+    return a + b
+}
+function scale(x)
+{
+    return x * 2.5
+}
+function square_i32(x)
+{
+    return x * x
+}
+function greet(name)
+{
+    return text_concat("hello ", name)
+}
+#export add (INT, INT) -> INT
+#export scale (DOUBLE) -> DOUBLE as dll_scale
+#export square_i32 (INT32) -> INT32
+#export greet (STR) -> STR

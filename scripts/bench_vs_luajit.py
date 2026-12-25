@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""v22: optional benchmark vs LuaJIT (skips gracefully when luajit is absent).
+"""v22.1: benchmark the Cosmic ASM numeric kernels against LuaJIT (2.1 x64).
+
+Runs the same eight kernels as scripts/bench_v22.py on LuaJIT (FFI arrays) and
+on Cosmic ASM (JIT, default IEEE vs #%fma/#%reassoc opt-in), then reports
+ns/op plus core cycles/op (calibrated TSC and core/TSC ratio).
 
 Usage:
-    python scripts/bench_vs_luajit.py [--reps N] [--json] [--optin]
+    python scripts/bench_vs_luajit.py [--reps N] [--luajit PATH] [--json]
 """
 
 from __future__ import annotations
@@ -16,127 +20,265 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench_v22 as b22  # noqa: E402
+import bench_roofline as roof  # noqa: E402
 
-SCALAR_LUA = r"""
+LUA_SCRIPT = r"""
 local ffi = require("ffi")
-local N = tonumber(arg[1]) or 20000000
-local reps = tonumber(arg[2]) or 3
-local function spin(n)
-  local x = 1.0
-  for i = 0, n - 1 do x = x * 1.0000001 + 0.0000001 end
-  return x
-end
-spin(1000)
-local best = 1e30
-for r = 1, reps do
-  local t0 = os.clock()
-  local v = spin(N)
-  local dt = os.clock() - t0
-  if dt < best then best = dt end
-end
-print(best * 1e9 / N)
-"""
+local bit = require("bit")
+local mode = arg[1]
+local N = 65536
 
-ARRAY_LUA = r"""
-local ffi = require("ffi")
-local N = tonumber(arg[1]) or 65536
-local reps = tonumber(arg[2]) or 40
+ffi.cdef[[
+int QueryPerformanceCounter(long long *lpPerformanceCount);
+int QueryPerformanceFrequency(long long *lpFrequency);
+]]
+local qpf = ffi.new("long long[1]")
+local qpc = ffi.new("long long[1]")
+local have_qpc = ffi.C.QueryPerformanceFrequency(qpf) ~= 0 and qpf[0] > 0
+local freq = have_qpc and tonumber(qpf[0]) or 1
+local function now_sec()
+  if have_qpc then
+    ffi.C.QueryPerformanceCounter(qpc)
+    return tonumber(qpc[0]) / freq
+  end
+  return os.clock()
+end
+
+local function bench(fn, reps)
+  for i = 1, 2 do fn() end
+  local best = 1e30
+  for i = 1, reps do
+    local t0 = now_sec()
+    fn()
+    local dt = now_sec() - t0
+    if dt < best then best = dt end
+  end
+  return best
+end
+
 local a = ffi.new("double[?]", N)
 for i = 0, N - 1 do a[i] = (i + 1) * 0.5 end
-local function kernel(a, n, reps)
-  local s = 0.0
-  for r = 0, reps - 1 do
-    for i = 0, n - 1 do
-      s = s + a[i]
+local dst = ffi.new("double[?]", N)
+local f = ffi.new("float[?]", N)
+for i = 0, N - 1 do f[i] = (i + 1) * 0.5 end
+
+local sec, elems
+if mode == "scalar_f64" then
+  local iters = 20000000
+  local function spin(n)
+    local x = 1.0
+    for i = 0, n - 1 do x = x * 1.0000001 + 0.0000001 end
+    return x
+  end
+  sec = bench(function() return spin(iters) end, 3)
+  elems = iters
+elseif mode == "sum_f64" then
+  local reps = 400
+  local function kernel()
+    local s = 0.0
+    for r = 0, reps - 1 do
+      for i = 0, N - 1 do s = s + a[i] end
+    end
+    return s
+  end
+  sec = bench(kernel, 3)
+  elems = N * reps
+elseif mode == "dot_f64" then
+  local reps = 400
+  local function kernel()
+    local s = 0.0
+    for r = 0, reps - 1 do
+      for i = 0, N - 1 do s = s + a[i] * 1.5 end
+    end
+    return s
+  end
+  sec = bench(kernel, 3)
+  elems = N * reps
+elseif mode == "sum_f32" then
+  local reps = 400
+  local function kernel()
+    local s = 0.0
+    for r = 0, reps - 1 do
+      for i = 0, N - 1 do s = s + f[i] end
+    end
+    return s
+  end
+  sec = bench(kernel, 3)
+  elems = N * reps
+elseif mode == "map_f64" then
+  local reps = 400
+  local function kernel()
+    for r = 0, reps - 1 do
+      for i = 0, N - 1 do dst[i] = a[i] * 1.5 + 0.25 end
     end
   end
-  return s
+  sec = bench(kernel, 3)
+  elems = N * reps
+elseif mode == "branch_f64" then
+  local iters = 20000000
+  local function kernel(n)
+    local s = 0
+    for i = 0, n - 1 do
+      if bit.band(i, 3) == 0 then s = s + i else s = s + 1 end
+    end
+    return s
+  end
+  sec = bench(function() return kernel(iters) end, 3)
+  elems = iters
+elseif mode == "call_f64" then
+  local iters = 20000000
+  local function leaf(x, y) return x * 1.0000001 + y end
+  local function kernel(n)
+    local s = 1.0
+    for i = 0, n - 1 do s = leaf(s, 0.0000001) end
+    return s
+  end
+  sec = bench(function() return kernel(iters) end, 3)
+  elems = iters
+elseif mode == "matmul_f64" then
+  local n = 256
+  local A = ffi.new("double[?]", n * n)
+  local B = ffi.new("double[?]", n * n)
+  local C = ffi.new("double[?]", n * n)
+  for i = 0, n - 1 do
+    for j = 0, n - 1 do
+      local v = ((i + j) % 7) * 0.5 + 1.0
+      A[i * n + j] = v
+      B[i * n + j] = v
+    end
+  end
+  local function run()
+    for i = 0, n - 1 do
+      for j = 0, n - 1 do
+        local s = 0.0
+        for k = 0, n - 1 do s = s + A[i * n + k] * B[k * n + j] end
+        C[i * n + j] = s
+      end
+    end
+  end
+  sec = bench(run, 2)
+  elems = n * n * n
+else
+  io.stderr:write("unknown mode: " .. tostring(mode) .. "\n")
+  os.exit(2)
 end
-kernel(a, N, 1)
-local best = 1e30
-for r = 1, 3 do
-  local t0 = os.clock()
-  kernel(a, N, reps)
-  local dt = os.clock() - t0
-  if dt < best then best = dt end
-end
-print(best * 1e9 / (N * reps))
+print(string.format("%.9f", sec * 1e9 / elems))
 """
 
-NODE_SCRIPT = r"""
-const mode = process.argv[1];
-const N = 1 << 16;
-function bench(fn, reps) {
-  for (let i = 0; i < 2; i++) fn();
-  let best = Infinity;
-  for (let i = 0; i < reps; i++) {
-    const t0 = process.hrtime.bigint();
-    fn();
-    const t1 = process.hrtime.bigint();
-    const sec = Number(t1 - t0) / 1e9;
-    if (sec < best) best = sec;
-  }
-  return best;
-}
-if (mode === "scalar_f64") {
-  const iters = 20000000;
-  const sec = bench(() => { let x = 1.0; for (let i = 0; i < iters; i++) x = x * 1.0000001 + 0.0000001; return x; }, 3);
-  console.log(JSON.stringify({ ns: sec * 1e9 / iters }));
-} else {
-  const a = new Float64Array(N);
-  for (let i = 0; i < N; i++) a[i] = (i + 1) * 0.5;
-  const reps = 40;
-  const sec = bench(() => { let s = 0; for (let r = 0; r < reps; r++) for (let i = 0; i < N; i++) s += a[i]; return s; }, 3);
-  console.log(JSON.stringify({ ns: sec * 1e9 / (N * reps) }));
-}
-"""
+KERNELS = [
+    ("scalar_f64", "scalar_f64"),
+    ("sum_f64", "sum_f64"),
+    ("dot_f64", "dot_f64"),
+    ("sum_f32", "sum_f32"),
+    ("map_f64", "map_f64"),
+    ("branch_f64", "branch_f64"),
+    ("call_f64", "call_f64"),
+    ("matmul_f64", "matmul_f64"),
+]
 
 
 def _run(cmd, cwd=ROOT):
     return subprocess.run([str(c) for c in cmd], capture_output=True, cwd=cwd)
 
 
+def cosmic_sources(extra: str) -> dict[str, str]:
+    return {
+        "scalar_f64": b22.SCALAR_COS.format(mode="float64", extra=extra, iters=20000000),
+        "sum_f64": b22.ARRAY_COS.format(mode="float64", extra=extra, n=1 << 16, reps=40,
+                                        body="            set s = s + a[i]"),
+        "dot_f64": b22.ARRAY_COS.format(mode="float64", extra=extra, n=1 << 16, reps=40,
+                                        body="            set s = s + a[i] * 1.5"),
+        "sum_f32": b22.ARRAY_COS.format(mode="float32", extra=extra, n=1 << 16, reps=40,
+                                        body="            set s = s + a[i]"),
+        "map_f64": b22.ARRAY_COS.format(mode="float64", extra=extra, n=1 << 16, reps=40,
+                                        body="            set a[i] = a[i] * 1.5 + 0.25"),
+        "branch_f64": b22.BRANCH_COS.format(extra=extra, iters=20000000),
+        "call_f64": b22.CALL_COS.format(extra=extra, iters=20000000),
+        "matmul_f64": b22.MATMUL_COS.format(extra=extra, n=256),
+    }
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--luajit", default=None, help="path to luajit(.exe); default: search PATH")
+    ap.add_argument("--aot", action="store_true", help="also build and time AOT executables (--x64)")
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--optin", action="store_true")
     args = ap.parse_args(argv)
 
-    node = shutil.which("node")
-    luajit = shutil.which("luajit")
+    luajit = args.luajit or shutil.which("luajit")
     cosmic = ROOT / "native" / "build" / ("cosmic.exe" if sys.platform == "win32" else "cosmic")
     if not cosmic.is_file():
         print(f"missing {cosmic}", file=sys.stderr)
         return 2
     if not luajit:
-        out = {"skipped": True, "reason": "luajit not found on PATH", "v8_available": bool(node)}
+        out = {"skipped": True, "reason": "luajit not found (use --luajit PATH)"}
         if args.json:
             print(json.dumps(out, indent=2))
         else:
-            print("bench_vs_luajit: luajit not found on PATH; skipped")
-            print("target: numeric kernels <= 1.0x LuaJIT (about 0.5-1 ns/element for FFI arrays)")
+            print("bench_vs_luajit: luajit not found; pass --luajit <path> or add it to PATH")
         return 0
 
     results = {}
     with tempfile.TemporaryDirectory(prefix="bench_vs_luajit_") as td:
         tmp = Path(td)
-        lua_scalar = tmp / "scalar.lua"; lua_scalar.write_text(SCALAR_LUA, encoding="utf-8")
-        lua_array = tmp / "array.lua"; lua_array.write_text(ARRAY_LUA, encoding="utf-8")
-        r1 = _run([luajit, lua_scalar, "20000000", "3"])
-        r2 = _run([luajit, lua_array, str(1 << 16), "40"])
-        if r1.returncode != 0 or r2.returncode != 0:
-            print("bench_vs_luajit: luajit run failed:", r1.stderr.decode("utf-8", "replace"), r2.stderr.decode("utf-8", "replace"), file=sys.stderr)
-            return 1
-        results["scalar_f64"] = {"luajit": float(r1.stdout.decode().strip().splitlines()[-1])}
-        results["sum_f64"] = {"luajit": float(r2.stdout.decode().strip().splitlines()[-1])}
-        if node:
-            rv1 = _run([node, "-e", NODE_SCRIPT, "scalar_f64"])
-            rv2 = _run([node, "-e", NODE_SCRIPT, "sum_f64"])
-            results["scalar_f64"]["v8"] = json.loads(rv1.stdout.decode().strip())["ns"]
-            results["sum_f64"]["v8"] = json.loads(rv2.stdout.decode().strip())["ns"]
+        lua_src = tmp / "kernels.lua"
+        lua_src.write_text(LUA_SCRIPT, encoding="utf-8")
+        tsc_mhz, core_per_tsc = roof._tsc_info(cosmic, tmp)
+        core_ghz = tsc_mhz * core_per_tsc / 1000.0
+        default_src = cosmic_sources("")
+        optin_src = cosmic_sources("#%reassoc = on\n#%fma = on\n")
 
-    print(json.dumps(results, indent=2))
+        for name, mode in KERNELS:
+            r = _run([luajit, lua_src, mode])
+            if r.returncode != 0:
+                print(f"bench_vs_luajit: luajit failed on {mode}: "
+                      f"{r.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
+                return 1
+            lj_ns = float(r.stdout.decode().strip().splitlines()[-1])
+
+            row = {"luajit_ns": lj_ns, "core_ghz": core_ghz}
+            for label, text in (("jit_ns", default_src[name]), ("optin_ns", optin_src[name])):
+                src = tmp / f"{name}_{label}.cos"
+                src.write_text(text, encoding="utf-8")
+                ns, _ = b22._cosmic_measure(
+                    [cosmic, "run", src, "--no-cache", "--jit-threshold", "1", "-O2"],
+                    args.reps, tmp, cosmic)
+                row[label] = ns
+                if args.aot:
+                    exe = tmp / f"{name}_{label}.exe"
+                    r = _run([cosmic, "build", src, "--x64", "-O2", "-q", "-o", exe])
+                    if r.returncode != 0:
+                        print(f"bench_vs_luajit: AOT build failed for {name} ({label}): "
+                              f"{r.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
+                        return 1
+                    ans, _ = b22._cosmic_measure([exe], args.reps, tmp, cosmic)
+                    row[label.replace("_ns", "_aot_ns")] = ans
+            results[name] = row
+
+    if args.json:
+        print(json.dumps({"tsc_mhz": tsc_mhz, "core_per_tsc": core_per_tsc,
+                          "kernels": results}, indent=2))
+        return 0
+
+    print(f"tsc={tsc_mhz:.1f} MHz  core/tsc={core_per_tsc:.3f}  core={core_ghz:.2f} GHz")
+    keys = [("jit_ns", "jit"), ("optin_ns", "opt")]
+    if args.aot:
+        keys += [("jit_aot_ns", "aot"), ("optin_aot_ns", "aot+opt")]
+    print("ns/op:")
+    print(f"{'kernel':<11} {'lua':>9}" + "".join(f"{lbl:>10}" for _, lbl in keys) +
+          "".join(f"{lbl + '/lua':>10}" for _, lbl in keys))
+    for name, row in results.items():
+        lj = row["luajit_ns"]
+        print(f"{name:<11} {lj:>9.3f}" + "".join(f"{row[k]:>10.3f}" for k, _ in keys) +
+              "".join(f"{row[k] / lj:>9.2f}x" for k, _ in keys))
+    print("core cycles/op:")
+    print(f"{'kernel':<11} {'lua':>9}" + "".join(f"{lbl:>10}" for _, lbl in keys))
+    for name, row in results.items():
+        print(f"{name:<11} {row['luajit_ns'] * core_ghz:>9.2f}" +
+              "".join(f"{row[k] * core_ghz:>10.2f}" for k, _ in keys))
     return 0
 
 

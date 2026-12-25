@@ -4,6 +4,7 @@
 #include "x64.h"
 #include "x64_codegen.h"
 #include "x64_pe.h"
+#include "cpu.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,28 @@ static void build_mul_add_double(X64Buf *buf) {
     x64_ret(buf);
 }
 
+static void build_ymm_map(X64Buf *buf) {
+    /* void f(double *a) { for (int i = 0; i < 4; i++) a[i] = a[i] * 2.0 + 1.0; } */
+    uint64_t two_bits = 0, one_bits = 0;
+    double two = 2.0, one = 1.0;
+    memcpy(&two_bits, &two, sizeof(two_bits));
+    memcpy(&one_bits, &one, sizeof(one_bits));
+    x64_sub_ri(buf, X64_RSP, 32);
+    x64_mov_ri64(buf, X64_RAX, (int64_t)two_bits);
+    x64_mov_mr(buf, X64_RSP, 0, X64_RAX);
+    x64_mov_ri64(buf, X64_RAX, (int64_t)one_bits);
+    x64_mov_mr(buf, X64_RSP, 8, X64_RAX);
+    x64_vbroadcastsd_ym(buf, X64_XMM1, X64_RSP, 0);
+    x64_vbroadcastsd_ym(buf, X64_XMM2, X64_RSP, 8);
+    x64_vmovupd_ym(buf, X64_XMM0, X64_RCX, 0);
+    x64_vmulpd(buf, X64_XMM0, X64_XMM0, X64_XMM1);
+    x64_vaddpd(buf, X64_XMM0, X64_XMM0, X64_XMM2);
+    x64_vmovupd_my(buf, X64_RCX, 0, X64_XMM0);
+    x64_vzeroupper(buf);
+    x64_add_ri(buf, X64_RSP, 32);
+    x64_ret(buf);
+}
+
 static void build_alloca_probe(X64Buf *buf) {
     /* int64_t k(int64_t x) { volatile int64_t pad[8]; pad[0] = x; return pad[0] + 1; } */
     x64_push(buf, X64_RBP);
@@ -141,6 +164,22 @@ static void test_emitter(void) {
         VirtualFree(code, 0, MEM_RELEASE);
     }
     x64_free(&buf);
+
+    if (cosmic_cpu_host_tier() >= COSMIC_CPU_V2) {
+        x64_init(&buf);
+        build_ymm_map(&buf);
+        code = exec_alloc(&buf);
+        check(code != NULL, "ymm_map: code allocated");
+        if (code) {
+            double a[4] = { 1.0, -2.5, 0.0, 7.25 };
+            void (*fn)(double *) = (void (*)(double *))code;
+            fn(a);
+            check(a[0] == 3.0 && a[1] == -4.0 && a[2] == 1.0 && a[3] == 15.5,
+                  "ymm_map: 4 doubles *2+1");
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+        x64_free(&buf);
+    }
 #else
     x64_init(&buf);
     build_mul_add(&buf);

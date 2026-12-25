@@ -1,0 +1,202 @@
+{
+  "name": "cosmic-asm",
+  "displayName": "Cosmic ASM",
+  "description": "Language support for Cosmic ASM (.cos): diagnostics, completion, hover, go-to-definition, build/run commands and the .cgui form designer.",
+  "publisher": "huohong",
+  "license": "MIT",
+  "version": "22.2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Other"
+  ],
+  "keywords": [
+    "cosmic",
+    "cosmic asm",
+    "cbc2"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onLanguage:cosmic-asm",
+    "onLanguage:cosmic-cgui",
+    "onCommand:cosmic.openCguiDesigner"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "cosmic-asm",
+        "aliases": [
+          "Cosmic ASM",
+          "cosmic"
+        ],
+        "extensions": [
+          ".cos"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "cosmic-cgui",
+        "aliases": [
+          "Cosmic GUI"
+        ],
+        "extensions": [
+          ".cgui"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cosmic-asm",
+        "scopeName": "source.cosmic",
+        "path": "./syntaxes/cosmic-asm.tmLanguage.json"
+      },
+      {
+        "language": "cosmic-cgui",
+        "scopeName": "source.json.cgui",
+        "path": "./syntaxes/cgui.tmLanguage.json"
+      },
+      {
+        "scopeName": "cosmic.builtins.injection",
+        "path": "./syntaxes/builtins.tmLanguage.json",
+        "injectTo": [
+          "source.cosmic"
+        ]
+      }
+    ],
+    "snippets": [
+      {
+        "language": "cosmic-asm",
+        "path": "./snippets/cosmic.json"
+      }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": "*.cgui",
+        "url": "./schemas/cgui.schema.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "cosmic.runFile",
+        "title": "Cosmic: Run File"
+      },
+      {
+        "command": "cosmic.buildBytecode",
+        "title": "Cosmic: Build Bytecode (.cbc)"
+      },
+      {
+        "command": "cosmic.buildExe",
+        "title": "Cosmic: Build Native Executable"
+      },
+      {
+        "command": "cosmic.buildDll",
+        "title": "Cosmic: Build DLL"
+      },
+      {
+        "command": "cosmic.checkFile",
+        "title": "Cosmic: Check File"
+      },
+      {
+        "command": "cosmic.dumpBytecode",
+        "title": "Cosmic: Dump Bytecode"
+      },
+      {
+        "command": "cosmic.stop",
+        "title": "Cosmic: Stop Running Program"
+      },
+      {
+        "command": "cosmic.selectExecutable",
+        "title": "Cosmic: Select cosmic Executable"
+      },
+      {
+        "command": "cosmic.openCguiDesigner",
+        "title": "Cosmic: Open .cgui Designer"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "cosmic.openCguiDesigner",
+          "when": "editorLangId == cosmic-cgui"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "cosmic.runFile",
+          "when": "editorLangId == cosmic-asm",
+          "group": "cosmic@1"
+        },
+        {
+          "command": "cosmic.buildExe",
+          "when": "editorLangId == cosmic-asm",
+          "group": "cosmic@2"
+        },
+        {
+          "command": "cosmic.checkFile",
+          "when": "editorLangId == cosmic-asm",
+          "group": "cosmic@3"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "cosmic.runFile",
+          "when": "editorLangId == cosmic-asm",
+          "group": "navigation@9"
+        },
+        {
+          "command": "cosmic.openCguiDesigner",
+          "when": "editorLangId == cosmic-cgui",
+          "group": "navigation@9"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Cosmic ASM",
+      "properties": {
+        "cosmic.path": {
+          "type": "string",
+          "default": "cosmic",
+          "description": "Path to the cosmic executable (absolute, or on PATH)."
+        },
+        "cosmic.optLevel": {
+          "type": "string",
+          "enum": [
+            "-O0",
+            "-O1",
+            "-O2",
+            "-O3"
+          ],
+          "default": "-O2",
+          "description": "Optimisation level passed to cosmic."
+        },
+        "cosmic.strict": {
+          "type": "boolean",
+          "default": false,
+          "description": "Compile in strict mode (rejects unsafe/empty-value syntax)."
+        },
+        "cosmic.tolerant": {
+          "type": "boolean",
+          "default": false,
+          "description": "Compile in tolerant mode (warnings + fallback values)."
+        },
+        "cosmic.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run `cosmic check --json` on save and show diagnostics."
+        },
+        "cosmic.checkOnType": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also re-check (debounced) while typing."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

@@ -15,6 +15,8 @@ else()
   add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unused-function)
   if(WIN32)
     add_compile_options(-D__USE_MINGW_ANSI_STDIO=1)
+  endif()
+  if(WIN32 OR (UNIX AND NOT APPLE))
     add_compile_definitions(COSMIC_HAS_RT_BLOB)
   endif()
 endif()
@@ -43,29 +45,52 @@ file(GLOB BACK_SOURCES back/*.c)
 # ---------------------------------------------------------------------------
 set(RT_PAYLOAD_INC ${CMAKE_BINARY_DIR}/rt_payload.inc)
 set(RT_ABI_INC ${CMAKE_BINARY_DIR}/rt_abi.inc)
-if(WIN32)
+if(WIN32 OR (UNIX AND NOT APPLE))
   add_executable(embed_tool ${CMAKE_CURRENT_SOURCE_DIR}/installer/embed_tool.c ${COMMON_SOURCES})
   target_include_directories(embed_tool PRIVATE common)
 
-  add_executable(cosmicrt
-    rt/rt_exports.c rt/rt_jit_stubs.c
-    vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
-    arch/cpu.c
-    ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
-  target_include_directories(cosmicrt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/isa
-    ${CMAKE_CURRENT_SOURCE_DIR}/vm ${CMAKE_CURRENT_SOURCE_DIR}/gui ${CMAKE_CURRENT_SOURCE_DIR}/crypto
-    ${CMAKE_CURRENT_SOURCE_DIR}/arch)
-  target_compile_definitions(cosmicrt PRIVATE COSMIC_RT_BUILD)
-  target_compile_options(cosmicrt PRIVATE -fno-stack-protector -fno-asynchronous-unwind-tables -fno-ident)
-  target_link_options(cosmicrt PRIVATE
-    -nostartfiles
-    -static-libgcc
-    -Wl,-S
-    -Wl,--gc-sections
-    -Wl,--image-base,0x140400000
-    -Wl,--section-alignment,0x200000
-    -Wl,-e,cosmic_rt_entry_stub
-    -Wl,-Map=${CMAKE_BINARY_DIR}/cosmicrt.map)
+  if(WIN32)
+    add_executable(cosmicrt
+      rt/rt_exports.c rt/rt_jit_stubs.c
+      vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
+      arch/cpu.c arch/x64.c
+      ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
+    target_include_directories(cosmicrt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/isa
+      ${CMAKE_CURRENT_SOURCE_DIR}/vm ${CMAKE_CURRENT_SOURCE_DIR}/gui ${CMAKE_CURRENT_SOURCE_DIR}/crypto
+      ${CMAKE_CURRENT_SOURCE_DIR}/arch)
+    target_compile_definitions(cosmicrt PRIVATE COSMIC_RT_BUILD)
+    target_compile_options(cosmicrt PRIVATE -fno-stack-protector -fno-asynchronous-unwind-tables -fno-ident)
+    target_link_options(cosmicrt PRIVATE
+      -nostartfiles
+      -static-libgcc
+      -Wl,-S
+      -Wl,--gc-sections
+      -Wl,--image-base,0x140400000
+      -Wl,--section-alignment,0x200000
+      -Wl,-e,cosmic_rt_entry_stub
+      -Wl,-Map=${CMAKE_BINARY_DIR}/cosmicrt.map)
+  else()
+    # Linux x86-64: cosmicrt is a complete static non-PIE executable; the AOT
+    # compiler copies its PT_LOAD segments verbatim into the output ELF at the
+    # same virtual addresses and points the config slot at the generated code.
+    add_executable(cosmicrt
+      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_elf_main.c
+      vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
+      arch/cpu.c arch/x64.c
+      ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
+    target_include_directories(cosmicrt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/isa
+      ${CMAKE_CURRENT_SOURCE_DIR}/vm ${CMAKE_CURRENT_SOURCE_DIR}/gui ${CMAKE_CURRENT_SOURCE_DIR}/crypto
+      ${CMAKE_CURRENT_SOURCE_DIR}/arch)
+    target_compile_definitions(cosmicrt PRIVATE COSMIC_RT_BUILD COSMIC_RT_ELF)
+    target_compile_options(cosmicrt PRIVATE -fno-stack-protector -fno-ident)
+    target_link_libraries(cosmicrt PRIVATE m)
+    target_link_options(cosmicrt PRIVATE
+      -static
+      -no-pie
+      -Wl,-Ttext-segment=0x800000
+      -Wl,--gc-sections
+      -Wl,-Map=${CMAKE_BINARY_DIR}/cosmicrt.map)
+  endif()
 
   add_custom_command(
     OUTPUT ${RT_PAYLOAD_INC}

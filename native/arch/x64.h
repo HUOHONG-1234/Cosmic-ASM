@@ -135,6 +135,7 @@ void x64_xorpd(X64Buf *buf, int dst, int src);
 void x64_cvtsi2sd(X64Buf *buf, int xmm, int gpr);
 void x64_cvttsd2si(X64Buf *buf, int gpr, int xmm);
 /* move between a general register and the low 64 bits of an xmm register */
+void x64_movsxd_rr(X64Buf *buf, int dst, int src); /* movsxd r64, r/m32 */
 void x64_movq_xr(X64Buf *buf, int xmm, int gpr);
 void x64_movq_rx(X64Buf *buf, int gpr, int xmm);
 void x64_movq_xx(X64Buf *buf, int dst, int src); /* movq xmm, xmm (copies low 64 bits, zero-extends) */
@@ -236,6 +237,28 @@ void x64_vmovsd_xmi(X64Buf *buf, int dst, int base, int index, int scale_log, in
 void x64_vmovsd_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int src);
 void x64_vmovss_xmi(X64Buf *buf, int dst, int base, int index, int scale_log, int32_t disp);
 void x64_vmovss_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int src);
+
+/* ---------- v22.2: AVX2 256-bit packed double/float instructions ----------
+ * YMM registers use the same numbers as XMM (0..15); require tier >= v2
+ * (FMA forms additionally require v2a + allow_fma). Only YMM0..5 are meant to
+ * be used as scratch so the Windows non-volatile XMM6..15 stay untouched. */
+void x64_vmovupd_ym(X64Buf *buf, int ymm, int base, int32_t disp);
+void x64_vmovupd_my(X64Buf *buf, int base, int32_t disp, int ymm);
+void x64_vmovupd_ymr(X64Buf *buf, int ymm, int base, int index, int scale_log, int32_t disp);
+void x64_vmovupd_mry(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int ymm);
+void x64_vbroadcastsd_ym(X64Buf *buf, int ymm, int base, int32_t disp);
+void x64_vmulpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vaddpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vsubpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vmulpd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp);
+void x64_vaddpd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp);
+void x64_vfmadd213pd(X64Buf *buf, int dst, int mul, int add); /* dst = dst * mul + add */
+void x64_vfmadd231pd(X64Buf *buf, int dst, int src2, int src3); /* dst = src2 * src3 + dst */
+void x64_vfmadd213pd_m(X64Buf *buf, int dst, int mul, int base, int32_t disp);
+void x64_vaddps(X64Buf *buf, int dst, int src1, int src2); /* 8 x f32 */
+void x64_vextractf128(X64Buf *buf, int dst_xmm, int src_ymm, int imm8);
+void x64_vpermilpd(X64Buf *buf, int dst, int src1, int imm8);
+void x64_vzeroupper(X64Buf *buf);
 
 /* Win64 ABI helpers: stack alignment and outgoing-arg registers */
 #define X64_WIN64_SHADOW 32

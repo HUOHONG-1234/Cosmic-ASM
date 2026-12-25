@@ -78,4 +78,30 @@ int cosmic_compile_strict(void);
 double cosmic_compile_last_opt_ms(void);
 double cosmic_compile_last_serialize_ms(void);
 
+/* v22.2: `#export <fn> (TYPES) -> TYPE [as SYM]` declarations collected while
+ * compiling (used by `cosmic build --dll`; nothing is emitted into CBC2). */
+typedef struct {
+    char *name;        /* cosmic function name (lowercase) */
+    char *params;      /* uppercase comma-separated parameter types */
+    char *ret;         /* uppercase return type */
+    char *export_name; /* C symbol name (via `as`, else the function name) */
+    int line;
+} CosmicExport;
+
+typedef struct {
+    CosmicExport *v;
+    int n, cap;
+} FrontExports;
+
+void front_exports_free(FrontExports *ex);
+void front_exports_add(FrontExports *ex, const char *name, const char *params,
+                       const char *ret, const char *export_name, int line);
+
+/* v22.2 compile entry points that also collect #export declarations. */
+int cosmic_compile_source_exports(const char *source, const char *path,
+                                  unsigned char **out, size_t *outlen,
+                                  FrontDiag *diag, FrontExports *exports);
+int cosmic_compile_path_exports(const char *path, unsigned char **out, size_t *outlen,
+                                FrontDiag *diag, FrontExports *exports);
+
 #endif

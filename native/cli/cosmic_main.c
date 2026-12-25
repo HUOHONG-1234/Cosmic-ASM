@@ -202,7 +202,9 @@ static void print_cmd_help(const char *name, FILE *out) {
               "Options:\n"
               "  -o, --output PATH        output path (default: <source>.cbc or <source>.exe)\n"
               "  -O0|-O1|-O2|-O3|-O|--opt=N   optimisation level (default -O2; -O0 disables)\n"
-              "  --x64, --native          emit a native win-x64 executable\n"
+              "  --x64, --native          emit a native executable (win-x64 PE, or ELF on Linux)\n"
+              "  --dll                    emit a win-x64 DLL from #export declarations\n"
+              "                           (implies --x64; .cos sources only)\n"
               "  --target portable|host   bytecode target header (default portable)\n"
               "  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint (AOT emits v1 baseline + tier loop)\n"
               "  --strict                 enable strict mode (rejects unsafe/empty-value syntax)\n"
@@ -341,8 +343,10 @@ static void print_text_diag(FILE *out, const char *file, int line, const char *m
     fprintf(out, "%*s | %*s^\n", digits, "", (int)col, "");
 }
 
-static int print_error_result(FILE *out, int line, const char *msg) {
-    fprintf(out, "{\"diagnostics\":[{\"line\":%d,\"message\":", line > 0 ? line : 1);
+static int print_error_result(FILE *out, const char *file, int line, const char *msg) {
+    fputs("{\"diagnostics\":[{\"file\":", out);
+    json_write_escaped(out, file ? file : "");
+    fprintf(out, ",\"line\":%d,\"message\":", line > 0 ? line : 1);
     json_write_escaped(out, msg ? msg : "error");
     fputs(",\"severity\":\"error\"}]}\n", out);
     return 1;
@@ -512,6 +516,7 @@ static int run_bytecode_bytes(const unsigned char *data, size_t len) {
 static int cmd_build(int argc, char **argv) {
     const char *source = NULL, *output = NULL, *target = NULL;
     int native_x64 = 0;
+    int dll = 0;
     int quiet = 0;
     int opt = 2; /* v14: cosmic build defaults to -O2 */
     for (int i = 0; i < argc; i++) {
@@ -527,6 +532,9 @@ static int cmd_build(int argc, char **argv) {
         } else if (strncmp(a, "--output=", 9) == 0) {
             output = a + 9;
         } else if (strcmp(a, "--x64") == 0 || strcmp(a, "--native") == 0) {
+            native_x64 = 1;
+        } else if (strcmp(a, "--dll") == 0) {
+            dll = 1;
             native_x64 = 1;
         } else if (strncmp(a, "--target=", 9) == 0) {
             target = a + 9;
@@ -573,8 +581,13 @@ static int cmd_build(int argc, char **argv) {
     }
     unsigned char *bytes = NULL;
     size_t len = 0;
+    FrontExports exports = { 0 };
     size_t source_len = strlen(source);
     int input_is_cbc = source_len > 4 && str_ieq(source + source_len - 4, ".cbc");
+    if (dll && input_is_cbc) {
+        fprintf(stderr, "cosmic build: --dll requires a .cos source (#export declarations are not stored in bytecode)\n");
+        return 2;
+    }
     if (input_is_cbc) {
         size_t got = 0;
         char *data = read_file_text(source, &got);
@@ -605,12 +618,21 @@ static int cmd_build(int argc, char **argv) {
         cosmic_compile_set_strict(g_strict);
         cosmic_compile_set_tolerant(g_tolerant);
         cosmic_compile_set_cpu_tier(g_cpu_tier);
-        if (cosmic_compile_path(source, &bytes, &len, &diag) != 0) {
+        int crc = dll ? cosmic_compile_path_exports(source, &bytes, &len, &diag, &exports)
+                      : cosmic_compile_path(source, &bytes, &len, &diag);
+        if (crc != 0) {
             print_text_diag(stderr, source, diag.line ? diag.line : 1, diag.message ? diag.message : "compile error");
             front_diag_free(&diag);
+            front_exports_free(&exports);
             return 1;
         }
         front_diag_free(&diag);
+    }
+    if (dll && exports.n == 0) {
+        fprintf(stderr, "cosmic build: --dll found no #export declarations in %s\n", source);
+        free(bytes);
+        front_exports_free(&exports);
+        return 1;
     }
     char *default_out = NULL;
     if (!output) {
@@ -623,16 +645,41 @@ static int cmd_build(int argc, char **argv) {
             default_out = xmalloc(source_len + 2);
             memcpy(default_out, source, source_len - 4);
             strcpy(default_out + source_len - 4, ".exe");
+        } else if (native_x64 && !dll && source_len > 4 && str_ieq(source + source_len - 4, ".cos")) {
+#ifndef _WIN32
+            /* Linux: `cosmic build hello.cos --x64` -> `hello` (like cc) */
+            default_out = xmalloc(source_len + 4);
+            memcpy(default_out, source, source_len - 4);
+            default_out[source_len - 4] = 0;
+#else
+            default_out = xmalloc(source_len + 8);
+            snprintf(default_out, source_len + 8, "%s.exe", source);
+#endif
         } else {
             default_out = xmalloc(source_len + 8);
-            snprintf(default_out, source_len + 8, native_x64 ? "%s.exe" : "%s.cbc", source);
+            snprintf(default_out, source_len + 8, dll ? "%s.dll" : (native_x64 ? "%s.exe" : "%s.cbc"), source);
         }
         output = default_out;
     }
     if (native_x64) {
         AotError aot_error = { NULL, 0 };
-        int rc = x64_aot_compile(bytes, len, output, &aot_error);
+        AotExport *aexp = NULL;
+        if (dll) {
+            aexp = (AotExport *)xcalloc((size_t)exports.n, sizeof(AotExport));
+            for (int i = 0; i < exports.n; i++) {
+                aexp[i].name = exports.v[i].name;
+                aexp[i].params = exports.v[i].params;
+                aexp[i].ret = exports.v[i].ret;
+                aexp[i].export_name = exports.v[i].export_name;
+                aexp[i].line = exports.v[i].line;
+            }
+        }
+        int nexports = exports.n;
+        int rc = dll ? x64_aot_compile_ex(bytes, len, output, aexp, (size_t)nexports, &aot_error)
+                     : x64_aot_compile(bytes, len, output, &aot_error);
+        free(aexp);
         free(bytes);
+        front_exports_free(&exports);
         if (rc != 0) {
             fprintf(stderr, "error: %s", aot_error.message ? aot_error.message : "x64 backend failed");
             if (aot_error.message && aot_error.message[strlen(aot_error.message) - 1] != '\n') fprintf(stderr, "\n");
@@ -642,7 +689,10 @@ static int cmd_build(int argc, char **argv) {
             return 1;
         }
         aot_error_free(&aot_error);
-        if (!quiet) fprintf(stderr, "Generated x64 executable: %s\n", output);
+        if (!quiet) {
+            if (dll) fprintf(stderr, "Generated DLL: %s (%d export%s)\n", output, nexports, nexports == 1 ? "" : "s");
+            else fprintf(stderr, "Generated x64 executable: %s\n", output);
+        }
         free(default_out);
         return 0;
     }
@@ -737,7 +787,7 @@ static int cmd_check(int argc, char **argv) {
     cosmic_compile_set_tolerant(g_tolerant);
     int rc = cosmic_compile_path(source, &bytes, &len, &diag);
     if (rc != 0) {
-        if (json) print_error_result(stdout, diag.line, diag.message);
+        if (json) print_error_result(stdout, source, diag.line, diag.message);
         else print_text_diag(stderr, source, diag.line ? diag.line : 1, diag.message ? diag.message : "error");
         front_diag_free(&diag);
         return 1;

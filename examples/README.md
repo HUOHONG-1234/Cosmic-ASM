@@ -7,7 +7,8 @@
 ```
 cosmic run examples\demo.cos                    # 默认 -O2 + 混合 JIT
 cosmic build examples\demo.cos -o demo.cbc      # portable 字节码
-cosmic build --x64 examples\demo.cos -o demo.exe   # win-x64 原生 exe
+cosmic build --x64 examples\demo.cos -o demo.exe   # 原生 exe（win-x64 PE；Linux 上是 ELF）
+cosmic build examples\v22_dll.cos --dll -o v22.dll # DLL（#export，仅 win-x64）
 cosmic run examples\demo.cos --no-jit          # 关闭 JIT 对拍
 ```
 
@@ -249,6 +250,25 @@ AES-128(key=000102...0f, plaintext=00112233...ff) = 69c4e0d86a7b0430d8cdb78070b4
 | [`galgame_demo.cos`](./galgame_demo.cos) | 按需导入 `../lib/galgame.cos` 的 GalGame 演示：D2D 标题画面、对话、选项、转场、存读档与截图；无二进制素材 |
 
 `galgame_demo.cos` 在 Windows 上运行会打开 960×540 窗口（点击/Enter 推进对话与选项）；Linux 上 D2D/音频为 stub，逻辑与存档仍可运行。模块导入即 `gc_lazy(1)`，资源由 GalGame 模块资源表持有到 `gal_shutdown()`。并发 API（`task_*`/`chan_*`/`mutex_*`/`atomic_*`）见 [README-syntax.md](../README-syntax.md) v16 章。
+
+## v22.2：DLL 编写
+
+| 文件 | 内容 |
+|---|---|
+| [`v22_dll.cos`](./v22_dll.cos) | `#export` 声明 + `cosmic build --dll` 产出的 win-x64 DLL：INT / DOUBLE / INT32 / STR 导出与跨调用复用 VM |
+
+```asm
+#export add (INT, INT) -> INT
+#export scale (DOUBLE) -> DOUBLE as dll_scale
+```
+
+```
+cosmic build examples\v22_dll.cos --dll -o v22.dll
+```
+
+宿主侧（Python `ctypes` / C / C# 均可）直接按 C ABI 调 `add`、`dll_scale`；运行时错误不会
+崩溃，返回 0 并可用内置导出 `cosmic_dll_last_error()` 取消息。详见
+[README-syntax.md](../README-syntax.md) 的 v22.2 章。
 
 ## 写自己的示例
 

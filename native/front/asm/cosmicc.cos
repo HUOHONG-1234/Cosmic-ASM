@@ -5448,6 +5448,12 @@ function compile_hash_line(id, lineno)
     {
         return 0
     }
+    if (sstarts_ci(id, "export") == 1)
+    {
+        #% v22.2: DLL export declarations are collected by the C compiler; the
+        #% self-hosted compiler accepts and skips them (stage0 == stage1 bytes).
+        return 0
+    }
     if (sstarts_ci(id, "extern") == 1)
     {
         return compile_extern(id, lineno)

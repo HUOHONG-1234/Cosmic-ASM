@@ -1,10 +1,11 @@
 #ifndef COSMIC_X64_PE_H
 #define COSMIC_X64_PE_H
 
-/* Minimal PE32+ (win-x64) executable writer for the v12 native backend.
- * Only what a console exe needs: generated code + data sections, optional extra
- * sections copied from the fixed-RVA runtime image, an import directory and no
- * relocations (fixed image base, no DYNAMIC_BASE). */
+/* PE32+ (win-x64) executable / DLL writer for the native AOT backend.
+ * Exes: generated code + data sections, optional extra sections copied from the
+ * fixed-RVA runtime image, an import directory and no relocations (fixed image
+ * base, no DYNAMIC_BASE). DLLs (v22.2): IMAGE_FILE_DLL, an export directory
+ * and a .reloc section (base relocations) so the image loads at any base. */
 
 #include "cb.h"
 #include <stdint.h>
@@ -41,7 +42,29 @@ typedef struct {
     uint32_t stack_reserve;
     const PeSection *extra_sections;
     size_t nextra_sections;
+    /* v22.2: DLL output (all zero/false keeps the exact exe image) */
+    int is_dll;
+    uint32_t export_rva;  /* export directory inside .rdata (0 = none) */
+    uint32_t export_size;
+    const unsigned char *reloc; /* prebuilt .reloc section bytes */
+    size_t reloc_size;
 } PeImage;
+
+/* One DLL export: `name` is the exported symbol, `rva` its code address. */
+typedef struct {
+    const char *name;
+    uint32_t rva;
+} PeExport;
+
+/* Append an IMAGE_EXPORT_DIRECTORY (plus function/name/ordinal tables and the
+ * DLL/export name strings) to `out` at `rva_base`. Returns the directory RVA
+ * and byte size. `exports` are sorted by name internally. */
+int pe_build_exports(const PeExport *exports, size_t count, const char *dll_name,
+                     uint32_t rva_base, StrBuf *out,
+                     uint32_t *export_rva, uint32_t *export_size);
+
+/* Build a .reloc section (IMAGE_REL_BASED_DIR64) for every RVA in `rvas`. */
+int pe_build_reloc(const uint32_t *rvas, size_t count, StrBuf *out);
 
 /* RVA of the data section when the code section has `text_size` bytes. */
 uint32_t pe_rdata_rva(size_t text_size);

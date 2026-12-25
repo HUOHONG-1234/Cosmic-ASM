@@ -332,7 +332,7 @@ def main(argv=None) -> int:
             src = tmp / f"{name}.cos"
             src.write_text(src_text, encoding="utf-8")
             exe = None
-            if sys.platform == "win32":
+            if sys.platform == "win32" or sys.platform.startswith("linux"):
                 exe = tmp / f"{name}.exe"
                 r = _run([cosmic, "build", src, "--x64", "-O2", "-q", "-o", exe])
                 if r.returncode != 0:

@@ -91,7 +91,7 @@ def test_check_text_and_json_diagnostics(tmp_path):
     data = json.loads(rj.stdout)
     assert isinstance(data["diagnostics"], list) and len(data["diagnostics"]) == 1
     d = data["diagnostics"][0]
-    assert set(d) == {"line", "message", "severity"} and d["severity"] == "error"
+    assert set(d) == {"file", "line", "message", "severity"} and d["severity"] == "error"
     assert isinstance(d["line"], int) and isinstance(d["message"], str)
 
     good = _write(tmp_path, "good.cos", GOOD_SRC)

@@ -1,0 +1,127 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Cosmic ASM",
+  "scopeName": "source.cosmic",
+  "patterns": [
+    { "include": "#directive" },
+    { "include": "#comment" },
+    { "include": "#value-spec" },
+    { "include": "#string" },
+    { "include": "#number" },
+    { "include": "#operator" },
+    { "include": "#keyword" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "directive": {
+      "patterns": [
+        {
+          "name": "keyword.other.directive.cosmic",
+          "match": "^\\s*#%(?:[A-Za-z_][A-Za-z0-9_]*)?"
+        },
+        {
+          "name": "keyword.other.pragma.cosmic",
+          "match": "^\\s*#(?:include|link|extern|export|dll|math|asm|use|target|features|memory|maxlen|precision|namespace|strict|tolerant|reassoc|fma|on_oom|no)\\b"
+        }
+      ]
+    },
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.cosmic",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.line.number-sign.cosmic",
+          "match": "(?:^|\\s)#(?!#%|(?:include|link|extern|export|dll|math|asm|use|target|features|memory|maxlen|precision|namespace|strict|tolerant|reassoc|fma|on_oom|no)\\b).*$"
+        },
+        {
+          "name": "comment.block.cosmic",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "value-spec": {
+      "comment": "Evaluation mode specs such as {x} = {(in = up)} or push (<value>)",
+      "patterns": [
+        {
+          "name": "meta.brace.cosmic",
+          "begin": "\\{",
+          "end": "\\}",
+          "patterns": [
+            { "include": "#value-spec" },
+            { "include": "#string" },
+            { "include": "#number" },
+            { "name": "variable.other.cosmic", "match": "[A-Za-z_][A-Za-z0-9_]*" },
+            { "name": "keyword.operator.cosmic", "match": "[-+*/^%!=<>]+" }
+          ]
+        },
+        {
+          "name": "meta.angle.cosmic",
+          "begin": "<",
+          "end": ">",
+          "patterns": [
+            { "include": "#value-spec" },
+            { "include": "#string" },
+            { "name": "variable.other.cosmic", "match": "[A-Za-z_][A-Za-z0-9_]*" }
+          ]
+        }
+      ]
+    },
+    "string": {
+      "name": "string.quoted.double.cosmic",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.cosmic", "match": "\\\\." }
+      ]
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.cosmic",
+          "match": "\\b0[xX][0-9a-fA-F]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.cosmic",
+          "match": "\\b[0-9]+\\.[0-9]+(?:[eE][-+]?[0-9]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.cosmic",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "operator": {
+      "name": "keyword.operator.cosmic",
+      "match": "->|==|!=|<=|>=|[-+*/^%!=<>]=?"
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "name": "keyword.control.cosmic",
+          "match": "\\b(?:function|return|if|else|while|break|continue|goto|try|dog|stop|start|block|kill|exit)\\b"
+        },
+        {
+          "name": "keyword.declaration.cosmic",
+          "match": "\\b(?:var|let|set|record|operator|array|bytes|tape_create)\\b"
+        },
+        {
+          "name": "keyword.other.cosmic",
+          "match": "\\b(?:push|in|up|ok|call|print|math_run|jump|asm|dll|calldll|cdll|extern|export|link|gc|gc_pin|gc_unpin|gc_free|lock|unlock|sleep|ask|memory|father|proton|neutron|The_world|require_ok|tape_move|tape_read|tape_write)\\b"
+        },
+        {
+          "name": "constant.language.cosmic",
+          "match": "\\b(?:true|false|none|pi|e)\\b"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.separator.cosmic", "match": "[,;]" },
+        { "name": "punctuation.terminator.cosmic", "match": "\\." }
+      ]
+    }
+  }
+}

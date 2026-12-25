@@ -4,6 +4,15 @@
 
 v15 是 v10（Omega）之后原生工具链的集成收尾版本：把 v11–v14 的原生化、自举、优化器、密码学与严格模式完整打包，并新增 **CosmicSession 全栈嵌入 ABI** 与 **Linux（Debian / Arch x86_64）支持**。仓库只保留源码；预编译包以 GitHub Releases 附件为准，本地可用被 git 忽略的 `prebuilt/v15/` 暂存。
 
+## v22.2 — DLL 编写、导入 ABI、Linux ELF AOT 与 VS Code 插件
+
+- **DLL 编写**：新增 `#export <fn> (类型...) -> 类型 [as SYM]`（**不进 CBC2 字节码**）与 `cosmic build file.cos --dll`，产出可被 `LoadLibrary`/`ctypes` 装到任意基址的 win-x64 DLL。PE 写入器新增 `IMAGE_FILE_DLL`、导出目录与 `.reloc`（生成代码绝对地址 + 运行时镜像 DIR64）；运行时新增 `cosmic_rt_dll_*` ABI（建 VM / 压参 / 调用 / 取返回值与错误）；每个导出由自动生成的 C ABI thunk 包装，支持 INT/INT32/UINT32/BOOL/FLOAT(F64)/FLOAT32/STR/PTR/VOID，最多 8 参数；内置导出 `cosmic_dll_last_error()`；`--dll` + `.cbc` 被拒，仅 win-x64。
+- **DLL 导入 ABI 增强**：`#dll` / `calldll` / `cdll = come` 改为按 `#extern` 类型序列生成动态 ABI thunk（Windows x64 + Linux SysV），支持 int/float 混合、最多 12 个参数、`FLOAT32` 参数与返回、`INT32` 符号扩展 / `UINT32` 零扩展；缺库与错误消息保持原样。
+- **Linux x86-64 ELF AOT**：`cosmic build x.cos --x64` 在 Linux 产出静态 ELF64 `ET_EXEC`（不做 ARM、不做 `.so`）。`cosmicrt` 在 Linux 下链接为完整静态非 PIE 可执行文件（`-Ttext-segment=0x800000`，`rt_elf_main.c` 的 `main()` 读配置槽），`rt_image` 支持 ELF 段表，新 `x64_elf` 写入器按原 VA 搬入运行时段并加 `PT_GNU_STACK`；AOT 运行时调用按 SysV ABI（rdi/rsi/rdx/rcx/r8/r9）；Windows 产物逐字节不变。Linux 默认输出名 `hello.cos → hello`。
+- **优化追平**：AVX2 256 位发射器 + 默认开启的 4×double map 向量化、`#%reassoc` 下单/双精度归约向量化、`(i & 3) == 0` 菱形 4 相位展开（溢出 deopt 回块首）；`#%reassoc` 下新增三类闭式折叠——单循环仿射递推 `x=x*k+c`（含 `leaf(x,c)` 内联形式）→ `k^n` 平方乘、嵌套仿射 map → 仿射对 `(P,Q)` 二进制幂合成后单次 AVX2 pass、嵌套归约 → `reps*k*sum(a)` 一次求和；全部带非有限/越界/`n<=0` 回退，默认 IEEE 模式不受影响。`v22_emit_loop` 对含内部回边的区域直接放弃，JIT 在 `#%reassoc` 下可编译外层区域（`bench_vs_msvc --aot` 的 `msvc_aggr` 8 项全不输）。
+- **编辑器**：**不再分发 CosmicIDE（含 MSI）**；仓库新增 `editors/vscode/` 纯 JS VS Code 插件（语法高亮含 438 个内建注入、诊断、补全、悬停、跳转、符号/引用、运行/构建/检查/停止命令、`.cgui` 可视化设计器），`scripts/gen_vscode_data.py` 从 `builtins.c` 生成数据，`scripts/package_vscode.py` 无依赖打 `.vsix`。旧宿主仍可用 `cosmic/ide.h` 的 legacy ABI。
+- **测试**：`tests/test_v22_dll.py`（14 项，含把 Cosmic DLL 当 `calldll` 目标的往返）、`tests/test_v22_elf.py`（Linux 5 项，含 `.so` 混合 ABI 12 参数调用）、`tests/test_v22_loops.py`（Linux 也跑 AOT）、`editors/vscode/test/*.test.js`（15 项）；`cosmic check --json` 的每条诊断新增 `file` 字段。
+
 ## v22 — 乐观执行基础设施、CBC2 TYPES 与快速矩阵内核
 
 - **CBC2 TYPES（TYP1）**：`required_features` bit2；头部 80/84 改为 `types_off/types_size`（88..95 保留 0），TYP1 追加在 CODE 之后，CRC 覆盖全文件。提供确定性的 CFG 类型/纯度/内联/单写者分析器、TYP1 序列化与严格校验（错误前缀 `corrupt CBC2 types:`）。
@@ -101,7 +110,8 @@ v15 是 v10（Omega）之后原生工具链的集成收尾版本：把 v11–v14
 
 - **v14 起删除 Python 参考解释器与 C11 后端**：`cosmic_interpreter/`、Python 版 `cosp`/CLI/REPL/TUI 全部移除；不再提供 `--legacy-c` / `python -m cosmic_interpreter`。语义基准固定为原生 `-O0`（C stage0 与自举 stage1 逐字节一致）。
 - CBC1 字节码 portable 目标（`TARGET_PORTABLE`）可跨 win-x64 / linux-x64 使用；带 host target 标记的字节码只能在对应平台运行。
-- **AOT 平台限制**：`cosmic build --x64` 仍只生成 **win-x64 PE**；Linux 上会明确报不支持，不会生成可执行的 ELF。Linux 请使用 portable `.cbc` + `cosmic run` / JIT，或 `cosmic build --x64` 仅用于 win-x64。
+- **AOT 平台**：`cosmic build --x64` 在 Windows 生成 win-x64 PE（`--dll` 生成 DLL），在 Linux 生成 x86-64 ELF 可执行文件；ARM 与 Linux `.so` 导出不支持，`--dll` 仅 win-x64。
+- **CosmicIDE 不再分发**：v22.2 起仓库不再包含/发布 CosmicIDE 与它的 MSI，编辑器支持改由 `editors/vscode/` 的 VS Code 插件提供；`native/include/cosmic/ide.h` 的 legacy ABI 保持兼容。
 
 ## 下载与校验
 

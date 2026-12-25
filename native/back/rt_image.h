@@ -25,9 +25,14 @@ typedef struct {
     int nsections;
     uint32_t import_rva;
     uint32_t import_size;
+    /* v22.2: Linux x86-64 ELF images (sections are PT_LOAD segments; rva fields
+     * hold absolute virtual addresses and image_base is 0). */
+    int is_elf;
+    uint64_t entry; /* ELF e_entry (0 for PE) */
 } RtImage;
 
-/* Parse a PE32+ image embedded in memory. Returns 0 on success, -1 with *err set. */
+/* Parse a PE32+ or ELF64 x86-64 image embedded in memory. Returns 0 on success,
+ * -1 with *err set. */
 int rt_image_parse(const unsigned char *image, size_t size, RtImage *out, char **err);
 
 /* File bytes of a section (raw_size bytes); NULL when the section has no raw data. */

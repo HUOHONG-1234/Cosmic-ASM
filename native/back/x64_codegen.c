@@ -9,6 +9,7 @@
 #include "x64.h"
 #include "cpu.h"
 #include "x64_pe.h"
+#include "x64_elf.h"
 #include "rt_image.h"
 #include "rt_payload.h"
 #include "cb.h"
@@ -29,6 +30,23 @@
 
 #ifdef COSMIC_HAS_RT_BLOB
 #include "rt_abi.inc"
+#endif
+
+/* v22.2: the AOT backend emits a PE on Windows and an ELF on Linux. Both use
+ * the same instruction emitter; only the runtime-call register assignment, the
+ * image base arithmetic and the final image writer differ. */
+#ifdef _WIN32
+#define AOT_IMG_BASE PE_IMAGE_BASE
+#define AOT_ARG0 X64_RCX /* runtime call argument registers (int/pointer class) */
+#define AOT_ARG1 X64_RDX
+#define AOT_ARG2 X64_R8
+#define AOT_ARG3 X64_R9
+#else
+#define AOT_IMG_BASE 0ULL
+#define AOT_ARG0 X64_RDI
+#define AOT_ARG1 X64_RSI
+#define AOT_ARG2 X64_RDX
+#define AOT_ARG3 X64_RCX
 #endif
 
 static int fail(AotError *error, int line, const char *fmt, ...) {
@@ -59,6 +77,12 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     (void)output_path;
     if (error) { error->message = NULL; error->line = 0; }
     return fail(error, 0, "the x64 AOT backend is only available on win-x64");
+}
+int x64_aot_compile_ex(const unsigned char *bytecode, size_t len, const char *output_path,
+                       const AotExport *exports, size_t export_count, AotError *error) {
+    (void)bytecode; (void)len; (void)output_path; (void)exports; (void)export_count;
+    if (error) { error->message = NULL; error->line = 0; }
+    return fail(error, 0, "DLL output is only available on win-x64");
 }
 #else
 
@@ -254,7 +278,16 @@ static int aot_try_v22_loop(NumLoopCodegen *cg, const Bc *bc,
     size_t old_len = cg->b->len;
     size_t old_nlabels = cg->b->nlabels;
     size_t old_nfixups = cg->b->nfixups;
-    int emitted = v22_emit_loop(&env, start, end, cg, &max_depth);
+    int emitted = 0;
+    if (allow_reassoc) {
+        int md = 0;
+        /* a nested loop region is entered at its header, so the collapsed
+         * whole-loop form sees the same clean state as the interpreter */
+        emitted = v22_emit_nested_collapse(&env, start, end, cg, &md);
+        if (emitted) max_depth = md;
+    }
+    if (!emitted) emitted = v22_emit_loop(&env, start, end, cg, &max_depth);
+    if (getenv("COSMIC_V22_DEBUG")) fprintf(stderr, "[v22] region %u..%u emitted=%d\n", start, end, emitted);
     if (!emitted) {
         cg->b->len = old_len;
         cg->b->nlabels = old_nlabels;
@@ -333,36 +366,66 @@ enum {
     ABI_cosmic_rt_boot_begin,
     ABI_cosmic_rt_boot_first,
     ABI_cosmic_rt_boot_end,
+    ABI_cosmic_rt_dll_vm_new,
+    ABI_cosmic_rt_dll_push_int,
+    ABI_cosmic_rt_dll_push_u32,
+    ABI_cosmic_rt_dll_push_f64,
+    ABI_cosmic_rt_dll_push_f32,
+    ABI_cosmic_rt_dll_push_str,
+    ABI_cosmic_rt_dll_call_begin,
+    ABI_cosmic_rt_dll_pop_int,
+    ABI_cosmic_rt_dll_pop_u32,
+    ABI_cosmic_rt_dll_pop_f64,
+    ABI_cosmic_rt_dll_pop_f32,
+    ABI_cosmic_rt_dll_pop_str,
+    ABI_cosmic_rt_dll_last_error,
+    ABI_cosmic_rt_dll_clear_error,
+    ABI_cosmic_rt_dll_release,
     ABI_COUNT
 };
 
 static const uint32_t ABI_RVA[ABI_COUNT] = {
-    (uint32_t)(RT_ADDR_vm_exec_one - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_binary - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_logic - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_load_local - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_store_local - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_load_upval - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_store_upval - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_load_global - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_load_global_soft - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_store_global - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_delete_global - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_load_last - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_load_tape - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_set_last - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_set_last_status - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_set_last_none - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_match_status - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_call_begin - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_call_direct - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_vm_do_ret - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_cosmic_rt_vm_new - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_cosmic_rt_run - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_cosmic_rt_bad_pc - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_cosmic_rt_boot_begin - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_cosmic_rt_boot_first - PE_IMAGE_BASE),
-    (uint32_t)(RT_ADDR_cosmic_rt_boot_end - PE_IMAGE_BASE),
+    (uint32_t)(RT_ADDR_vm_exec_one - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_binary - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_logic - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_load_local - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_store_local - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_load_upval - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_store_upval - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_load_global - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_load_global_soft - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_store_global - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_delete_global - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_load_last - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_load_tape - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_set_last - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_set_last_status - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_set_last_none - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_match_status - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_call_begin - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_call_direct - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_vm_do_ret - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_vm_new - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_run - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_bad_pc - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_boot_begin - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_boot_first - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_boot_end - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_vm_new - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_push_int - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_push_u32 - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_push_f64 - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_push_f32 - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_push_str - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_call_begin - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_pop_int - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_pop_u32 - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_pop_f64 - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_pop_f32 - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_pop_str - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_last_error - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_clear_error - AOT_IMG_BASE),
+    (uint32_t)(RT_ADDR_cosmic_rt_dll_release - AOT_IMG_BASE),
 };
 
 /* ---------- 生成状态 ---------- */
@@ -502,7 +565,7 @@ static void prepare_call(Gen *g, uint32_t pc) {
     X64Buf *b = &g->code;
     x64_mov_mi64(b, X64_RBX, OFF_VM_PC, (int64_t)pc);
     emit_sync_sp(g);
-    x64_mov_rr(b, X64_RCX, X64_RBX);
+    x64_mov_rr(b, AOT_ARG0, X64_RBX);
 }
 
 static void finish_call(Gen *g) {
@@ -591,14 +654,14 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
         case OP_BITXOR: case OP_SHL: case OP_SHR: case OP_BITNOT:
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
             prepare_call(g, pc);
-            x64_mov_ri32(b, X64_RDX, (int32_t)in->op);
+            x64_mov_ri32(b, AOT_ARG1, (int32_t)in->op);
             emit_abi_call(g, ABI_vm_do_binary);
             finish_call(g);
             break;
         }
         case OP_AND: case OP_OR: case OP_NOT: {
             prepare_call(g, pc);
-            x64_mov_ri32(b, X64_RDX, (int32_t)in->op);
+            x64_mov_ri32(b, AOT_ARG1, (int32_t)in->op);
             emit_abi_call(g, ABI_vm_do_logic);
             finish_call(g);
             break;
@@ -617,7 +680,7 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
             else if (in->op == OP_LOAD_TAPE) abi = ABI_vm_do_load_tape;
             else if (in->op == OP_MATCH_STATUS) abi = ABI_vm_do_match_status;
             prepare_call(g, pc);
-            x64_mov_ri32(b, X64_RDX, (int32_t)in->a);
+            x64_mov_ri32(b, AOT_ARG1, (int32_t)in->a);
             emit_abi_call(g, abi);
             finish_call(g);
             break;
@@ -634,7 +697,7 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
             break;
         case OP_SET_LAST_STATUS:
             prepare_call(g, pc);
-            x64_mov_ri32(b, X64_RDX, (int32_t)in->a);
+            x64_mov_ri32(b, AOT_ARG1, (int32_t)in->a);
             emit_abi_call(g, ABI_vm_do_set_last_status);
             finish_call(g);
             break;
@@ -662,8 +725,8 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
                  * time; a tiny runtime helper builds the frame and jumps to the
                  * callee's compiled entry through the dispatch table. */
                 prepare_call(g, next_pc);
-                x64_mov_ri32(b, X64_RDX, (int32_t)direct_fi);
-                x64_mov_ri32(b, X64_R8, (int32_t)in->b);
+                x64_mov_ri32(b, AOT_ARG1, (int32_t)direct_fi);
+                x64_mov_ri32(b, AOT_ARG2, (int32_t)in->b);
                 emit_abi_call(g, ABI_vm_do_call_direct);
                 x64_test_rr32(b, X64_RAX, X64_RAX);
                 x64_jcc(b, X64_CC_S, fallback);
@@ -671,8 +734,8 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
                 x64_jmp(b, g->label_dispatch);
             } else {
                 prepare_call(g, next_pc);
-                x64_mov_ri32(b, X64_RDX, (int32_t)in->a);
-                x64_mov_ri32(b, X64_R8, (int32_t)in->b);
+                x64_mov_ri32(b, AOT_ARG1, (int32_t)in->a);
+                x64_mov_ri32(b, AOT_ARG2, (int32_t)in->b);
                 emit_abi_call(g, ABI_vm_do_call_begin);
                 x64_test_rr32(b, X64_RAX, X64_RAX);
                 x64_jcc(b, X64_CC_S, fallback);
@@ -703,7 +766,7 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
         }
         case OP_RET: case OP_RET_NONE: {
             prepare_call(g, next_pc);
-            x64_mov_ri32(b, X64_RDX, in->op == OP_RET ? 1 : 0);
+            x64_mov_ri32(b, AOT_ARG1, in->op == OP_RET ? 1 : 0);
             emit_abi_call(g, ABI_vm_do_ret);
             finish_call(g);
             x64_jmp(b, g->label_dispatch);
@@ -777,9 +840,218 @@ static void emit_instruction(Gen *g, const Insn *in, uint32_t pc, const int *lab
     }
 }
 
+/* ---------- v22.2: DLL export wrappers ---------- */
+
+enum { EXP_VOID = 0, EXP_INT, EXP_I32, EXP_U32, EXP_F64, EXP_F32, EXP_STR };
+
+static int aot_export_kind(const char *t) {
+    if (!t) return -1;
+    if (str_ieq(t, "VOID")) return EXP_VOID;
+    if (str_ieq(t, "DOUBLE") || str_ieq(t, "FLOAT")) return EXP_F64;
+    if (str_ieq(t, "FLOAT32") || str_ieq(t, "F32")) return EXP_F32;
+    if (str_ieq(t, "INT32") || str_ieq(t, "I32")) return EXP_I32;
+    if (str_ieq(t, "UINT32") || str_ieq(t, "U32") || str_ieq(t, "BOOL")) return EXP_U32;
+    if (str_ieq(t, "INT") || str_ieq(t, "INT64") || str_ieq(t, "I64") ||
+        str_ieq(t, "UINT") || str_ieq(t, "UINT64") || str_ieq(t, "U64") ||
+        str_ieq(t, "PTR") || str_ieq(t, "PTR64")) return EXP_INT;
+    if (str_ieq(t, "STR") || str_ieq(t, "LPCSTR")) return EXP_STR;
+    return -1;
+}
+
+static int aot_parse_params(const char *params, int *kinds, int max) {
+    int n = 0;
+    const char *p = params ? params : "";
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != ',') p++;
+        const char *e = p;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
+        if (e > s) {
+            char tm[32];
+            size_t len = (size_t)(e - s);
+            if (len >= sizeof(tm) || n >= max) return -1;
+            memcpy(tm, s, len);
+            tm[len] = 0;
+            int k = aot_export_kind(tm);
+            if (k < 0 || k == EXP_VOID) return -1;
+            kinds[n++] = k;
+        }
+        if (*p == ',') p++;
+    }
+    return n;
+}
+
+/* Emit one Windows x64 C ABI wrapper for an exported Cosmic function.
+ *
+ * Frame (rsp-relative, 296 bytes after pushing 8 non-volatile GPRs):
+ *   0..63    outgoing args / shadow space + 5th argument slot
+ *   64..223  saved XMM6..XMM15
+ *   224..287 spilled incoming arguments (up to 8, canonical 64-bit / double)
+ *   288..295 exit_code storage */
+static int emit_dll_wrapper(Gen *g, const Bc *bc, const AotExport *e, uint32_t vm_slot_off,
+                            AotError *error) {
+    int fi = -1;
+    for (int i = 0; i < bc->nfuncs; i++) {
+        const char *fn = const_text(bc, bc->funcs[i].name_off);
+        if (fn && str_ieq(fn, e->name)) { fi = i; break; }
+    }
+    if (fi < 0) return fail(error, e->line, "dll export: unknown function '%s'", e->name);
+    int pkind[8];
+    int argc = aot_parse_params(e->params, pkind, 8);
+    if (argc < 0) return fail(error, e->line, "dll export: bad parameter list for '%s'", e->name);
+    if (argc > 8) return fail(error, e->line, "dll export: '%s' has more than 8 parameters", e->name);
+    if ((int)bc->funcs[fi].argc != argc)
+        return fail(error, e->line, "dll export: '%s' takes %u argument(s), signature has %d",
+                    e->name, bc->funcs[fi].argc, argc);
+    int rkind = aot_export_kind(e->ret);
+    if (rkind < 0) return fail(error, e->line, "dll export: unknown return type '%s'", e->ret);
+
+    X64Buf *b = &g->code;
+    static const int ireg[4] = { X64_RCX, X64_RDX, X64_R8, X64_R9 };
+    x64_push(b, X64_RBP);
+    x64_push(b, X64_RBX);
+    x64_push(b, X64_RSI);
+    x64_push(b, X64_RDI);
+    x64_push(b, X64_R12);
+    x64_push(b, X64_R13);
+    x64_push(b, X64_R14);
+    x64_push(b, X64_R15);
+    x64_sub_ri(b, X64_RSP, 296);
+    for (int r = 6; r <= 15; r++) x64_movdqu_store(b, X64_RSP, 64 + (r - 6) * 16, r);
+
+    for (int i = 0; i < argc; i++) {
+        uint32_t spill = (uint32_t)(224 + i * 8);
+        int isflt = (pkind[i] == EXP_F64 || pkind[i] == EXP_F32);
+        if (i < 4) {
+            if (isflt) {
+                int xr = X64_XMM0 + i;
+                if (pkind[i] == EXP_F32) x64_cvtss2sd(b, xr, xr);
+                x64_movsd_mx(b, X64_RSP, (int32_t)spill, xr);
+            } else {
+                x64_mov_mr(b, X64_RSP, (int32_t)spill, ireg[i]);
+            }
+        } else {
+            int32_t stack_off = (int32_t)(400 + (i - 4) * 8);
+            if (isflt) {
+                if (pkind[i] == EXP_F64) {
+                    x64_movsd_xm(b, X64_XMM7, X64_RSP, stack_off);
+                } else {
+                    x64_movss_xm(b, X64_XMM7, X64_RSP, stack_off);
+                    x64_cvtss2sd(b, X64_XMM7, X64_XMM7);
+                }
+                x64_movsd_mx(b, X64_RSP, (int32_t)spill, X64_XMM7);
+            } else {
+                x64_mov_rm(b, X64_RAX, X64_RSP, stack_off);
+                x64_mov_mr(b, X64_RSP, (int32_t)spill, X64_RAX);
+            }
+        }
+    }
+
+    emit_abi_call(g, ABI_cosmic_rt_dll_clear_error);
+
+    /* vm = *(rdata + vm_slot); lazily created on the first call */
+    int fail_lbl = x64_new_label(b);
+    int have_vm = x64_new_label(b);
+    emit_abs(g, X64_RAX, FIX_RDATA, vm_slot_off);
+    x64_mov_rm(b, X64_RAX, X64_RAX, 0);
+    x64_test_rr(b, X64_RAX, X64_RAX);
+    x64_jcc(b, X64_CC_NE, have_vm);
+    emit_abs(g, X64_RCX, FIX_RDATA, g->rdata_cbc_off);
+    x64_mov_ri32(b, X64_RDX, (int32_t)bc->len);
+    emit_abi_call(g, ABI_cosmic_rt_dll_vm_new);
+    x64_test_rr(b, X64_RAX, X64_RAX);
+    x64_jcc(b, X64_CC_E, fail_lbl);
+    emit_abs(g, X64_RCX, FIX_RDATA, vm_slot_off);
+    x64_mov_mr(b, X64_RCX, 0, X64_RAX);
+    x64_bind(b, have_vm);
+    x64_mov_rr(b, X64_R12, X64_RAX);
+
+    for (int i = 0; i < argc; i++) {
+        x64_mov_rr(b, X64_RCX, X64_R12);
+        int32_t spill = (int32_t)(224 + i * 8);
+        if (pkind[i] == EXP_F64 || pkind[i] == EXP_F32) {
+            x64_movsd_xm(b, X64_XMM1, X64_RSP, spill);
+            emit_abi_call(g, pkind[i] == EXP_F64 ? ABI_cosmic_rt_dll_push_f64
+                                                 : ABI_cosmic_rt_dll_push_f32);
+        } else if (pkind[i] == EXP_U32) {
+            x64_mov_rm32(b, X64_RDX, X64_RSP, spill);
+            emit_abi_call(g, ABI_cosmic_rt_dll_push_u32);
+        } else if (pkind[i] == EXP_STR) {
+            x64_mov_rm(b, X64_RDX, X64_RSP, spill);
+            emit_abi_call(g, ABI_cosmic_rt_dll_push_str);
+        } else if (pkind[i] == EXP_I32) {
+            x64_mov_rm32(b, X64_RDX, X64_RSP, spill);
+            x64_movsxd_rr(b, X64_RDX, X64_RDX);
+            emit_abi_call(g, ABI_cosmic_rt_dll_push_int);
+        } else {
+            x64_mov_rm(b, X64_RDX, X64_RSP, spill);
+            emit_abi_call(g, ABI_cosmic_rt_dll_push_int);
+        }
+    }
+
+    x64_mov_rr(b, X64_RCX, X64_R12);
+    x64_mov_ri32(b, X64_RDX, fi);
+    x64_mov_ri32(b, X64_R8, argc);
+    emit_abi_call(g, ABI_cosmic_rt_dll_call_begin);
+    x64_test_rr(b, X64_RAX, X64_RAX);
+    x64_jcc(b, X64_CC_NE, fail_lbl);
+
+    x64_mov_rr(b, X64_RCX, X64_R12);
+    emit_abs(g, X64_RDX, FIX_ENTRY, 0);
+    emit_abs(g, X64_R8, FIX_RDATA, g->rdata_pcmap_off);
+    emit_abs(g, X64_R9, FIX_ENTRY, 0);
+    x64_lea(b, X64_RAX, X64_RSP, 288);
+    x64_mov_mr(b, X64_RSP, 32, X64_RAX);
+    emit_abi_call(g, ABI_cosmic_rt_run);
+    x64_test_rr(b, X64_RAX, X64_RAX);
+    x64_jcc(b, X64_CC_NE, fail_lbl);
+
+    if (rkind == EXP_VOID) {
+        x64_mov_ri32(b, X64_RAX, 0);
+    } else if (rkind == EXP_F64 || rkind == EXP_F32) {
+        x64_mov_rr(b, X64_RCX, X64_R12);
+        x64_mov_ri32(b, X64_RDX, 0);
+        emit_abi_call(g, ABI_cosmic_rt_dll_pop_f64);
+        if (rkind == EXP_F32) x64_cvtsd2ss(b, X64_XMM0, X64_XMM0);
+    } else if (rkind == EXP_STR) {
+        x64_mov_rr(b, X64_RCX, X64_R12);
+        x64_mov_ri32(b, X64_RDX, 0);
+        emit_abi_call(g, ABI_cosmic_rt_dll_pop_str);
+    } else if (rkind == EXP_U32) {
+        x64_mov_rr(b, X64_RCX, X64_R12);
+        x64_mov_ri32(b, X64_RDX, 0);
+        emit_abi_call(g, ABI_cosmic_rt_dll_pop_u32);
+    } else {
+        x64_mov_rr(b, X64_RCX, X64_R12);
+        x64_mov_ri32(b, X64_RDX, 0);
+        emit_abi_call(g, ABI_cosmic_rt_dll_pop_int);
+    }
+    int done_lbl = x64_new_label(b);
+    x64_jmp(b, done_lbl);
+    x64_bind(b, fail_lbl);
+    x64_mov_ri32(b, X64_RAX, 0);
+    x64_vxorps(b, X64_XMM0, X64_XMM0, X64_XMM0);
+    x64_bind(b, done_lbl);
+    for (int r = 6; r <= 15; r++) x64_movdqu_load(b, r, X64_RSP, 64 + (r - 6) * 16);
+    x64_add_ri(b, X64_RSP, 296);
+    x64_pop(b, X64_R15);
+    x64_pop(b, X64_R14);
+    x64_pop(b, X64_R13);
+    x64_pop(b, X64_R12);
+    x64_pop(b, X64_RDI);
+    x64_pop(b, X64_RSI);
+    x64_pop(b, X64_RBX);
+    x64_pop(b, X64_RBP);
+    x64_ret(b);
+    return 0;
+}
+
 /* ---------- 入口 ---------- */
 
-int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *output_path, AotError *error) {
+static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const char *output_path,
+                                const AotExport *exports, size_t export_count, AotError *error) {
     if (error) { error->message = NULL; error->line = 0; }
     size_t rt_size = 0;
     const unsigned char *rt_blob = cosmic_rt_image(&rt_size);
@@ -791,15 +1063,23 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         free(rt_err);
         return rc;
     }
+#ifdef _WIN32
+    if (rt.is_elf) return fail(error, 0, "internal: runtime image is not a PE32+ image");
     if (rt.image_base < PE_IMAGE_BASE) return fail(error, 0, "internal: runtime image base is too low");
     uint32_t shift = (uint32_t)(rt.image_base - PE_IMAGE_BASE);
     if (shift < 0x400000u || (shift % 0x200000u) != 0)
         return fail(error, 0, "internal: runtime image base must be at least 4 MB above 0x140000000");
+#else
+    if (!rt.is_elf) return fail(error, 0, "internal: runtime image is not a Linux ELF image");
+    if (export_count > 0) return fail(error, 0, "DLL output is only available on win-x64");
+    uint32_t shift = 0;
+#endif
 
     /* 运行时镜像在输出里的 section 会整体平移 shift 字节（绝对地址不变，因为它们
      * 是按 0x140400000 基址烘焙的）；但导入描述符 / ILT / IAT 里存的是 RVA，需要 +shift。 */
     unsigned char *rt_fixed = (unsigned char *)xmalloc(rt_size);
     memcpy(rt_fixed, rt_blob, rt_size);
+#ifdef _WIN32
     {
         size_t avail = 0;
         const unsigned char *rows0 = rt_image_rva_bytes(&rt, rt.import_rva, &avail);
@@ -836,6 +1116,7 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
             }
         }
     }
+#endif
     rt.image = rt_fixed;
 
     Bc bc;
@@ -867,7 +1148,9 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     g.label_dispatch = x64_new_label(&g.code);
     g.label_epilogue = x64_new_label(&g.code);
     g.label_badpc = x64_new_label(&g.code);
+#ifdef _WIN32
     size_t iat_exit = import_add(&g, "kernel32.dll", "ExitProcess");
+#endif
 
     /* rdata 布局先定：cbc 字节码紧跟在开头，pc_map 紧随其后（4 字节对齐） */
     g.rdata_cbc_off = 0;
@@ -877,6 +1160,7 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
 
     X64Buf *b = &g.code;
 
+#ifdef _WIN32
     /* ---- 入口桩（RVA 0x1000）：建 Vm、跑 cosmic_entry、ExitProcess ---- */
     x64_sub_ri(b, X64_RSP, 56);
     emit_abi_call(&g, ABI_cosmic_rt_boot_begin);
@@ -906,6 +1190,9 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     x64_mov_rm(b, X64_RAX, X64_RAX, 0);
     x64_call_reg(b, X64_RAX);
     x64_int3(b);
+#endif
+    /* On Linux the runtime's own crt main() calls cosmic_rt_run, so
+     * cosmic_entry is the first thing in .text and needs no PE entry stub. */
 
     /* ---- cosmic_entry 序言 ---- */
     g.code_origin_off = g.code.len;
@@ -915,7 +1202,7 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     x64_push(b, X64_R14);
     x64_push(b, X64_R15);
     x64_sub_ri(b, X64_RSP, 48);
-    x64_mov_rr(b, X64_RBX, X64_RCX);
+    x64_mov_rr(b, X64_RBX, AOT_ARG0);
     emit_abi_call(&g, ABI_cosmic_rt_boot_first);
 
     /* ---- dispatch ---- */
@@ -935,8 +1222,8 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     x64_jmp_reg(b, X64_RAX);
 
     x64_bind(b, g.label_badpc);
-    x64_mov_rr(b, X64_RCX, X64_RBX);
-    x64_mov_rm32(b, X64_RDX, X64_RBX, OFF_VM_PC);
+    x64_mov_rr(b, AOT_ARG0, X64_RBX);
+    x64_mov_rm32(b, AOT_ARG1, X64_RBX, OFF_VM_PC);
     emit_abi_call(&g, ABI_cosmic_rt_bad_pc);
     x64_jmp(b, g.label_epilogue);
 
@@ -993,7 +1280,9 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
                         int nested = 0;
                         for (int k = 0; k < nloops; ++k)
                             if (loops[k].start_pc >= start && loops[k].end_pc <= end) nested = 1;
-                        if (!nested) {
+                        /* with reassociation the outer loop can still be compiled as
+                         * one collapsed blob (repeated inner map / reduction) */
+                        if (!nested || (bc.flags & CBC_FLAG_REASSOC)) {
                             memset(&nl, 0, sizeof(nl));
                             nl.start_pc = start;
                             nl.end_pc = end;
@@ -1158,7 +1447,30 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         x64_jmp(b, g.label_dispatch);
     }
 
+    /* ---- v22.2: DLL wrappers + export table ---- */
+    uint32_t vm_slot_off = 0;
+    uint32_t *wrapper_offs = NULL;
+    uint32_t dll_entry_off = 0;
+    if (export_count > 0) {
+        if (export_count > 4096) return fail(error, 0, "too many DLL exports");
+        /* vm slot sits right after the pc_map, aligned to 8 (see rdata assembly below) */
+        vm_slot_off = (g.rdata_pcmap_off + bc.code_len * 4u + 7u) & ~7u;
+        wrapper_offs = (uint32_t *)xcalloc(export_count, sizeof(uint32_t));
+        for (size_t i = 0; i < export_count; i++) {
+            wrapper_offs[i] = (uint32_t)g.code.len;
+            if (emit_dll_wrapper(&g, &bc, &exports[i], vm_slot_off, error) != 0) {
+                free(wrapper_offs);
+                return -1;
+            }
+        }
+        /* DllMain stub: return TRUE for every reason (runtime init is lazy). */
+        dll_entry_off = (uint32_t)g.code.len;
+        x64_mov_ri32(&g.code, X64_RAX, 1);
+        x64_ret(&g.code);
+    }
+
     if (x64_resolve(&g.code) != 0) {
+        free(wrapper_offs);
         return fail(error, 0, "internal: unresolved machine code labels");
     }
 
@@ -1169,7 +1481,12 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         sb_add(&g.rdata, (const char *)raw, 4);
     }
     while (g.rdata.len % 8 != 0) sb_addc(&g.rdata, 0);
+    if (export_count > 0) {
+        /* 8-byte vm pointer slot patched at run time by the export wrappers */
+        for (int k = 0; k < 8; ++k) sb_addc(&g.rdata, 0);
+    }
 
+#ifdef _WIN32
     /* 运行时镜像的导入描述符行（去掉结尾的全零行） */
     const unsigned char *extra_rows = NULL;
     size_t extra_row_count = 0;
@@ -1189,16 +1506,24 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         extra_rows = rows;
         extra_row_count = count;
     }
+#endif
 
     /* ---- 确定固定 RVA 布局 ----
      * Windows 加载器要求 section 链在 2 MB 粒度上连续。运行时镜像以 0x140400000 为基址
      * 链接（比真实基址高 4 MB），所以它的 section 在输出镜像里整体平移 4 MB，正好给我们
      * 的 .text / .rdata 各留出一个 2 MB 槽位：
      *   0x200000 = 我们的 .text，0x400000 = 我们的 .rdata，0x600000 起是运行时镜像。 */
+#ifdef _WIN32
     uint32_t blob_first = rt_image_first_rva(&rt) + shift;
     if (blob_first < 0x600000u) return fail(error, 0, "internal: runtime image leaves no room for generated code");
     uint32_t text_rva = blob_first - 0x400000u;
     uint32_t rdata_rva = blob_first - 0x200000u;
+#else
+    uint32_t text_rva = 0x400000u;
+    uint32_t rdata_rva = 0x600000u;
+    if (rt_image_first_rva(&rt) < 0x800000u)
+        return fail(error, 0, "internal: runtime image leaves no room for generated code");
+#endif
     if (g.code.len >= 0x200000u)
         return fail(error, 0, "generated machine code is too large (%zu bytes; the fixed layout allows under 2 MB)",
                     g.code.len);
@@ -1206,8 +1531,10 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         return fail(error, 0, "generated data is too large (%zu bytes; the fixed layout allows under 2 MB)",
                     g.rdata.len);
 
-    uint32_t *iat_rvas = (uint32_t *)xcalloc(g.nimports ? g.nimports : 1, sizeof(uint32_t));
+    uint32_t *iat_rvas = NULL;
+#ifdef _WIN32
     uint32_t import_rva = 0, import_size = 0;
+    iat_rvas = (uint32_t *)xcalloc(g.nimports ? g.nimports : 1, sizeof(uint32_t));
     uint32_t imports_start_rva = rdata_rva + (uint32_t)g.rdata.len;
     /* 注意：即使我们自己的导入只有 ExitProcess，也必须和 blob 的描述符一起做成一张表 */
     if (pe_build_imports(g.imports, g.nimports, extra_rows, extra_row_count,
@@ -1217,21 +1544,93 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     }
     if (g.rdata.len >= 0x200000u)
         return fail(error, 0, "generated data plus import tables is too large for the fixed layout");
+#endif
+
+    uint32_t export_rva = 0, export_size = 0;
+    if (export_count > 0) {
+        const char *base = output_path;
+        for (const char *p = output_path; *p; ++p) {
+            if (*p == '\\' || *p == '/') base = p + 1;
+        }
+        PeExport *pex = (PeExport *)xcalloc(export_count + 1, sizeof(PeExport));
+        for (size_t i = 0; i < export_count; ++i) {
+            if (strcmp(exports[i].export_name, "cosmic_dll_last_error") == 0) {
+                free(pex);
+                return fail(error, exports[i].line, "dll export: 'cosmic_dll_last_error' is a reserved symbol");
+            }
+            pex[i].name = exports[i].export_name;
+            pex[i].rva = text_rva + wrapper_offs[i];
+        }
+        /* built-in helper so hosts can read the last call's error message */
+        pex[export_count].name = "cosmic_dll_last_error";
+        pex[export_count].rva = ABI_RVA[ABI_cosmic_rt_dll_last_error];
+        if (pe_build_exports(pex, export_count + 1, base, rdata_rva,
+                             &g.rdata, &export_rva, &export_size) != 0) {
+            free(pex);
+            return fail(error, 0, "internal: export table layout failed");
+        }
+        free(pex);
+        if (g.rdata.len >= 0x200000u)
+            return fail(error, 0, "generated data plus export table is too large for the fixed layout");
+    }
 
     /* ---- 回填绝对地址 ---- */
-    uint64_t entry_address = PE_IMAGE_BASE + text_rva + (uint64_t)g.code_origin_off;
+    uint64_t entry_address = AOT_IMG_BASE + text_rva + (uint64_t)g.code_origin_off;
     for (size_t i = 0; i < g.nfixes; ++i) {
         AbsFix *fix = &g.fixes[i];
         uint64_t address = 0;
-        if (fix->kind == FIX_RDATA) address = PE_IMAGE_BASE + rdata_rva + fix->index;
-        else if (fix->kind == FIX_ABI) address = PE_IMAGE_BASE + ABI_RVA[fix->index];
-        else if (fix->kind == FIX_TEXT) address = PE_IMAGE_BASE + text_rva + fix->index;
+        if (fix->kind == FIX_RDATA) address = AOT_IMG_BASE + rdata_rva + fix->index;
+        else if (fix->kind == FIX_ABI) address = AOT_IMG_BASE + ABI_RVA[fix->index];
+        else if (fix->kind == FIX_TEXT) address = AOT_IMG_BASE + text_rva + fix->index;
         else if (fix->kind == FIX_ENTRY) address = entry_address;
-        else if (fix->kind == FIX_IAT) address = PE_IMAGE_BASE + iat_rvas[fix->index];
+        else if (fix->kind == FIX_IAT) address = AOT_IMG_BASE + (iat_rvas ? iat_rvas[fix->index] : 0);
         unsigned char *slot = g.code.code + fix->imm_offset;
         for (int k = 0; k < 8; ++k) slot[k] = (unsigned char)((address >> (8 * k)) & 0xFF);
     }
 
+    /* ---- DLL 基址重定位表：生成代码里的绝对地址 + 运行时镜像 .reloc 条目 ---- */
+    StrBuf reloc = {0};
+    if (export_count > 0) {
+        size_t cap = g.nfixes + 256, nrvas = 0;
+        uint32_t *rvas = (uint32_t *)xcalloc(cap ? cap : 1, sizeof(uint32_t));
+        for (size_t i = 0; i < g.nfixes; ++i) {
+            rvas[nrvas++] = text_rva + g.fixes[i].imm_offset;
+        }
+        for (int si = 0; si < rt.nsections; ++si) {
+            const RtSection *s = &rt.sections[si];
+            if (strncmp(s->name, ".reloc", 6) != 0) continue;
+            const unsigned char *raw = rt_image_section_raw(&rt, si);
+            if (!raw) continue;
+            size_t off = 0;
+            while (off + 8 <= s->raw_size) {
+                uint32_t page = rd_u32(raw + off);
+                uint32_t block = rd_u32(raw + off + 4);
+                if (block < 8 || off + block > s->raw_size) break;
+                for (uint32_t e = off + 8; e + 2 <= off + block; e += 2) {
+                    uint16_t ent = (uint16_t)(raw[e] | (raw[e + 1] << 8));
+                    if ((ent >> 12) != 10) continue; /* IMAGE_REL_BASED_DIR64 */
+                    if (nrvas == cap) {
+                        cap *= 2;
+                        uint32_t *nr = (uint32_t *)realloc(rvas, cap * sizeof(uint32_t));
+                        if (!nr) { free(rvas); return fail(error, 0, "out of memory building relocations"); }
+                        rvas = nr;
+                    }
+                    rvas[nrvas++] = page + (uint32_t)(ent & 0xFFF) + shift;
+                }
+                off += block;
+            }
+        }
+        if (nrvas > 0) {
+            if (pe_build_reloc(rvas, nrvas, &reloc) != 0) {
+                free(rvas);
+                sb_free(&reloc);
+                return fail(error, 0, "internal: relocation table layout failed");
+            }
+        }
+        free(rvas);
+    }
+
+#ifdef _WIN32
     /* ---- 把运行时镜像的 section 搬进输出 PE（整体平移 shift，基址相同 ⇒ 无需重定位） ---- */
     PeSection *extra = (PeSection *)xcalloc((size_t)(rt.nsections ? rt.nsections : 1), sizeof(PeSection));
     size_t nextra = 0;
@@ -1255,12 +1654,21 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
     image.rdata_size = g.rdata.len;
     image.text_rva = text_rva;
     image.rdata_rva = rdata_rva;
-    image.entry_rva = text_rva;
+    image.entry_rva = export_count > 0 ? text_rva + dll_entry_off : text_rva;
     image.import_rva = import_rva;
     image.import_size = import_size;
     image.stack_reserve = 32u * 1024u * 1024u;
     image.extra_sections = extra;
     image.nextra_sections = nextra;
+    if (export_count > 0) {
+        image.is_dll = 1;
+        image.export_rva = export_rva;
+        image.export_size = export_size;
+        if (reloc.len > 0) {
+            image.reloc = (const unsigned char *)reloc.data;
+            image.reloc_size = reloc.len;
+        }
+    }
 
     char *pe_err = NULL;
     int rc = pe_write(output_path, &image, &pe_err);
@@ -1268,10 +1676,67 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         rc = fail(error, 0, "%s", pe_err ? pe_err : "cannot write the executable");
         free(pe_err);
     }
-
     free(extra);
+#else
+    /* ---- Linux: patch the runtime image's config slot, then emit an ELF64 ----
+     * The runtime is a static non-PIE executable whose main() reads the config
+     * slot below and calls cosmic_rt_run with the generated entry points. */
+    int rc = 0;
+    {
+        uint64_t cfg_addr = (uint64_t)RT_ADDR_cosmic_rt_elf_config;
+        unsigned char *slot = rt_image_patch_ptr(&rt, rt_fixed, (uint32_t)cfg_addr);
+        if (!slot) {
+            rc = fail(error, 0, "internal: runtime image has no ELF config slot");
+        } else {
+            uint64_t words[8];
+            words[0] = 0x434F534D49434C46ULL; /* "COSMICLF" */
+            words[1] = (uint64_t)text_rva + (uint64_t)g.code_origin_off;
+            words[2] = (uint64_t)rdata_rva + (uint64_t)g.rdata_cbc_off;
+            words[3] = (uint64_t)len;
+            words[4] = (uint64_t)rdata_rva + (uint64_t)g.rdata_pcmap_off;
+            words[5] = (uint64_t)text_rva;
+            words[6] = (uint64_t)rdata_rva;
+            words[7] = 0;
+            for (int k = 0; k < 8; ++k) {
+                uint64_t v = words[k];
+                for (int b = 0; b < 8; ++b) slot[k * 8 + b] = (unsigned char)((v >> (8 * b)) & 0xFF);
+            }
+            ElfSegment *segs = (ElfSegment *)xcalloc((size_t)(rt.nsections ? rt.nsections : 1),
+                                                     sizeof(ElfSegment));
+            for (int i = 0; i < rt.nsections; ++i) {
+                const RtSection *s = &rt.sections[i];
+                segs[i].va = s->rva;
+                segs[i].memsz = s->vsize;
+                segs[i].file_off = s->raw_off;
+                segs[i].filesz = s->raw_size;
+                segs[i].flags = s->chars;
+            }
+            ElfImage elf;
+            memset(&elf, 0, sizeof(elf));
+            elf.text = g.code.code;
+            elf.text_size = g.code.len;
+            elf.rdata = (const unsigned char *)g.rdata.data;
+            elf.rdata_size = g.rdata.len;
+            elf.text_va = text_rva;
+            elf.rdata_va = rdata_rva;
+            elf.entry = rt.entry;
+            elf.rt_image = rt_fixed;
+            elf.rt_segments = segs;
+            elf.rt_nsegments = rt.nsections;
+            char *elf_err = NULL;
+            if (elf_write(output_path, &elf, &elf_err) != 0) {
+                rc = fail(error, 0, "%s", elf_err ? elf_err : "cannot write the executable");
+                free(elf_err);
+            }
+            free(segs);
+        }
+    }
+#endif
+
     free(iat_rvas);
     free(rt_fixed);
+    free(wrapper_offs);
+    sb_free(&reloc);
     if (loops) {
         for (int k = 0; k < nloops; ++k) numloop_free(&loops[k]);
         free(loops);
@@ -1293,6 +1758,17 @@ int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *outpu
         free(bc.texts);
     }
     return rc;
+}
+
+int x64_aot_compile(const unsigned char *bytecode, size_t len, const char *output_path, AotError *error) {
+    return x64_aot_compile_impl(bytecode, len, output_path, NULL, 0, error);
+}
+
+int x64_aot_compile_ex(const unsigned char *bytecode, size_t len, const char *output_path,
+                       const AotExport *exports, size_t export_count, AotError *error) {
+    if (!exports || export_count == 0)
+        return fail(error, 0, "DLL output requires at least one #export declaration");
+    return x64_aot_compile_impl(bytecode, len, output_path, exports, export_count, error);
 }
 #endif
 

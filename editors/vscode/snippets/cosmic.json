@@ -1,0 +1,68 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": ["function ${1:name}(${2:args})", "{", "    ${3:return 0}", "}"],
+    "description": "Cosmic function definition"
+  },
+  "While loop": {
+    "prefix": "while",
+    "body": ["while (${1:cond})", "{", "    ${2:body}", "}"],
+    "description": "Structured while loop"
+  },
+  "Let + set": {
+    "prefix": "let",
+    "body": ["let ${1:name} = ${2:0}"],
+    "description": "Local variable declaration"
+  },
+  "Value eval idiom": {
+    "prefix": "eval",
+    "body": ["${1:call} = (${2:math})", "if up = (ok) goto (push ({${3:result}} = {(in = up)}))"],
+    "description": "Classic evaluation idiom: run, then bind the value on success"
+  },
+  "Math run (int64)": {
+    "prefix": "mrun",
+    "body": ["math_run ${1:x} + ${2:1} = ? -int64", "if up = (ok) goto (push ({${3:r}} = {(in = up)}))"],
+    "description": "Integer expression via the `call = (math)` tape"
+  },
+  "Float64 mode": {
+    "prefix": "#%math",
+    "body": ["#%math = float64"],
+    "description": "Compile the whole file with float64 math"
+  },
+  "Conditional jump": {
+    "prefix": "if",
+    "body": ["if ${1:cond} = (ok) goto (${2:done})"],
+    "description": "Conditional goto via the status tape"
+  },
+  "DLL + extern": {
+    "prefix": "dll",
+    "body": [
+      "#dll",
+      "#extern ${1:fn} (${2:INT}) -> ${3:INT} as ${4:ExportName}",
+      "#link ${5:kernel32}",
+      "calldll = (${5:kernel32})",
+      "cdll = come (${5:kernel32}) (${1:fn})"
+    ],
+    "description": "Load a shared library and declare an extern"
+  },
+  "Export for DLL build": {
+    "prefix": "export",
+    "body": ["#export ${1:fn} (${2:INT, INT}) -> ${3:INT}"],
+    "description": "#export declaration (cosmic build --dll)"
+  },
+  "Record": {
+    "prefix": "record",
+    "body": ["record ${1:Name}", "{", "    ${2:field} = ${3:0}", "}"],
+    "description": "Record (struct) declaration"
+  },
+  "Matrix identity": {
+    "prefix": "mat",
+    "body": ["array ${1:A} = matrix_identity(${2:4})"],
+    "description": "Allocate an identity matrix"
+  },
+  "Include": {
+    "prefix": "#%include",
+    "body": ["#%include \"${1:path}\""],
+    "description": "Include another source file at compile time"
+  }
+}

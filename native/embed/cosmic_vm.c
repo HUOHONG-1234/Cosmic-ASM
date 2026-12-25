@@ -54,6 +54,8 @@ struct CosmicVm {
     int tolerant_override;   /* COSMIC_OPT_TOLERANT: -1 = header flag, 0/1 override */
     int no_warnings;         /* COSMIC_OPT_NO_WARNINGS */
     volatile int stop_requested; /* set by cosmic_vm_request_stop (cross-thread) */
+    int prog_argc;               /* cosmic_vm_set_args: args_count() / args_at(i) */
+    char **prog_argv;
     CosmicHooks hooks;
     HostFn *hostfns;
     size_t nhostfns, hostfns_cap;
@@ -262,6 +264,8 @@ static void cv_apply_vm_settings(CosmicVm *cvm) {
     if (cvm->tolerant_override >= 0) vm->tolerant = cvm->tolerant_override ? 1 : 0;
     vm_set_no_warnings(vm, cvm->no_warnings);
     vm_jit_configure(vm, cvm->jit, cvm->jit_threshold, 0);
+    vm->prog_argc = cvm->prog_argc;
+    vm->prog_argv = (const char *const *)cvm->prog_argv;
     vm->host.userdata = cvm;
     vm->host.write = cvm->hooks.write ? hook_write : NULL;
     vm->host.read_line = cvm->hooks.read_line ? hook_read_line : NULL;
@@ -310,6 +314,8 @@ void cosmic_vm_free(CosmicVm *cvm) {
     if (!cvm) return;
     if (cvm->vm) vm_free(cvm->vm);
     free(cvm->bytecode);
+    for (int i = 0; i < cvm->prog_argc; i++) free(cvm->prog_argv[i]);
+    free(cvm->prog_argv);
     for (size_t i = 0; i < cvm->nhostfns; i++) free(cvm->hostfns[i].name);
     free(cvm->hostfns);
     free(cvm);
@@ -401,6 +407,22 @@ int cosmic_vm_run(CosmicVm *cvm, int *exit_code) {
     }
     cvm->exit_code = ec;
     if (exit_code) *exit_code = ec;
+    return COSMIC_OK;
+}
+
+int cosmic_vm_set_args(CosmicVm *cvm, int argc, const char *const *argv) {
+    if (!cvm || argc < 0) return COSMIC_ERR_INVALID_ARG;
+    for (int i = 0; i < cvm->prog_argc; i++) free(cvm->prog_argv[i]);
+    free(cvm->prog_argv);
+    cvm->prog_argc = 0;
+    cvm->prog_argv = NULL;
+    if (argc > 0) {
+        cvm->prog_argv = (char **)xcalloc((size_t)argc, sizeof(char *));
+        for (int i = 0; i < argc; i++)
+            cvm->prog_argv[i] = xstrdup(argv && argv[i] ? argv[i] : "");
+        cvm->prog_argc = argc;
+    }
+    cv_apply_vm_settings(cvm);
     return COSMIC_OK;
 }
 

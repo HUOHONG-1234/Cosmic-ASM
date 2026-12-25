@@ -526,7 +526,15 @@ static int jit_compile_v22_numeric(Vm *vm, JitRegion *region) {
     cg.allow_fma = vm->fma_allowed;
     cg.allow_reassoc = vm->reassoc_allowed;
     int max_depth = 0;
-    int emitted = v22_emit_loop(&env, start, end, &cg, &max_depth);
+    int emitted = 0;
+    if (vm->reassoc_allowed) {
+        int md = 0;
+        /* the region is entered at its header, so the collapsed whole-loop
+         * form sees the same clean state as the interpreter does */
+        emitted = v22_emit_nested_collapse(&env, start, end, &cg, &md);
+        if (emitted) max_depth = md;
+    }
+    if (!emitted) emitted = v22_emit_loop(&env, start, end, &cg, &max_depth);
     free(fv);
     if (!emitted) { x64_free(&buf); return 0; }
     x64_bind(&buf, l_exit_dispatch);
@@ -1286,7 +1294,9 @@ JitRegion *vm_jit_backedge(Vm *vm, uint32_t target, uint32_t latch_pc_after) {
     }
     if (region->compiled == 0 &&
         jit_region_has_nested_backedge(vm, region->start_pc, region->end_pc)) {
-        region->compiled = -1;
+        /* with reassociation the outer loop itself can be compiled as one
+         * collapsed blob, so let it take the normal hot path */
+        if (!vm->reassoc_allowed) region->compiled = -1;
     }
     if (region->compiled == 0) {
         region->hot_count++;

@@ -138,6 +138,9 @@ COSMIC_VM_API int cosmic_vm_load_file(CosmicVm *vm, const char *path);
 COSMIC_VM_API int cosmic_vm_reset(CosmicVm *vm);
 /* Run the loaded program's entry point. *exit_code (optional) gets `exit N`. */
 COSMIC_VM_API int cosmic_vm_run(CosmicVm *vm, int *exit_code);
+/* v22.1: program arguments seen by `args_count()` / `args_at(i)`. The strings are
+ * copied; argc 0 (or NULL argv) clears them. Kept across cosmic_vm_reset(). */
+COSMIC_VM_API int cosmic_vm_set_args(CosmicVm *vm, int argc, const char *const *argv);
 /* Ask a running interpreter to stop cooperatively from another thread.
  * The next loop/call/sleep check makes cosmic_vm_run return COSMIC_ERR_STOPPED.
  * Stop checks live in the interpreter; embedders that enable the x64 loop JIT

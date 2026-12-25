@@ -71,6 +71,7 @@ dist/
 artifacts/
 prebuilt/
 native/build/
+native/build-linux/
 *.zip
 *.tar.gz
 *.msi

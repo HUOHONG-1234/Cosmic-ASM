@@ -49,7 +49,7 @@ def test_json_diagnostic_structure_and_escaping(tmp_path):
     data = json.loads(r.stdout)
     assert list(data) == ["diagnostics"]
     d = data["diagnostics"][0]
-    assert set(d) == {"line", "message", "severity"}
+    assert set(d) == {"file", "line", "message", "severity"}
     assert d["line"] == 1 and d["severity"] == "error"
     assert "\\" in d["message"]
     assert r.stderr == ""

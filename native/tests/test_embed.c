@@ -728,6 +728,48 @@ static void test_value_roundtrip(void) {
     CHECK(strcmp(cosmic_status_string(COSMIC_ERR_RUNTIME), "runtime error") == 0);
 }
 
+static void test_set_args(void) {
+    size_t len = 0;
+    unsigned char *bc = compile_src("print(args_count())\nprint(args_at(0))\n", &len);
+    if (!bc) return;
+    CosmicVm *vm = cosmic_vm_new();
+    Cap *cap = (Cap *)calloc(1, sizeof(Cap));
+    CosmicHooks hooks = { cap, cap_write, NULL, NULL };
+    cosmic_vm_set_hooks(vm, &hooks);
+    const char *argv[] = { "first", "second" };
+    CHECK(cosmic_vm_set_args(vm, 2, argv) == COSMIC_OK);
+    CHECK(cosmic_vm_set_args(vm, -1, argv) == COSMIC_ERR_INVALID_ARG);
+    CHECK(cosmic_vm_load(vm, bc, len) == COSMIC_OK);
+    CHECK(cosmic_vm_run(vm, NULL) == COSMIC_OK);
+    CHECK(strcmp(cap->buf, "2\nfirst\n") == 0);
+
+    /* reset keeps the arguments */
+    CHECK(cosmic_vm_reset(vm) == COSMIC_OK);
+    cap->len = 0;
+    cap->buf[0] = 0;
+    CHECK(cosmic_vm_run(vm, NULL) == COSMIC_OK);
+    CHECK(strcmp(cap->buf, "2\nfirst\n") == 0);
+    cosmic_vm_free(vm);
+    free(cap);
+    free(bc);
+
+    /* clearing arguments: args_count() becomes 0 */
+    unsigned char *bc2 = compile_src("print(args_count())\n", &len);
+    if (!bc2) return;
+    vm = cosmic_vm_new();
+    cap = (Cap *)calloc(1, sizeof(Cap));
+    hooks.userdata = cap; /* the hook struct was built for the previous capture buffer */
+    cosmic_vm_set_hooks(vm, &hooks);
+    cosmic_vm_set_args(vm, 2, argv);
+    CHECK(cosmic_vm_set_args(vm, 0, NULL) == COSMIC_OK);
+    CHECK(cosmic_vm_load(vm, bc2, len) == COSMIC_OK);
+    CHECK(cosmic_vm_run(vm, NULL) == COSMIC_OK);
+    CHECK(strcmp(cap->buf, "0\n") == 0);
+    cosmic_vm_free(vm);
+    free(cap);
+    free(bc2);
+}
+
 int main(void) {
     test_value_roundtrip();
     test_run_with_output_hook();
@@ -743,6 +785,7 @@ int main(void) {
     test_exec_hook_and_policy();
     test_strict_mode_option();
     test_portable_bytecode();
+    test_set_args();
     if (failures == 0) printf("test_embed: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

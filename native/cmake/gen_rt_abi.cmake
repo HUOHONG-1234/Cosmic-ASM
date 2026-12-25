@@ -35,6 +35,22 @@ set(wanted
   vm_do_call_begin
   vm_do_call_direct
   vm_do_ret
+  cosmic_rt_dll_vm_new
+  cosmic_rt_dll_push_int
+  cosmic_rt_dll_push_u32
+  cosmic_rt_dll_push_f64
+  cosmic_rt_dll_push_f32
+  cosmic_rt_dll_push_str
+  cosmic_rt_dll_call_begin
+  cosmic_rt_dll_pop_int
+  cosmic_rt_dll_pop_u32
+  cosmic_rt_dll_pop_f64
+  cosmic_rt_dll_pop_f32
+  cosmic_rt_dll_pop_str
+  cosmic_rt_dll_last_error
+  cosmic_rt_dll_clear_error
+  cosmic_rt_dll_release
+  cosmic_rt_elf_config
 )
 
 file(STRINGS "${RTMAP}" map_lines)

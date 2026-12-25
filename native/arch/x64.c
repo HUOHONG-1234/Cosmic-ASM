@@ -611,6 +611,11 @@ void x64_movzx_r32_m8(X64Buf *buf, int dst, int base, int32_t disp) {
 }
 void x64_addsd_m(X64Buf *buf, int xmm, int base, int32_t disp) { sse_rm(buf, 0xF2, 0x58, xmm, base, disp); }
 void x64_mulsd_m(X64Buf *buf, int xmm, int base, int32_t disp) { sse_rm(buf, 0xF2, 0x59, xmm, base, disp); }
+void x64_movsxd_rr(X64Buf *buf, int dst, int src) {
+    rex(buf, 1, dst, src);
+    x64_u8(buf, 0x63);
+    modrm_reg(buf, dst, src);
+}
 void x64_movsd_std(X64Buf *buf, int xmm, int gpr) {
     x64_u8(buf, 0x66);
     rex(buf, 1, xmm, gpr);
@@ -726,6 +731,97 @@ void x64_vcvtsd2ss(X64Buf *buf, int dst, int src1_merge, int src2) { vex_rr(buf,
 void x64_vcvtss2sd(X64Buf *buf, int dst, int src1_merge, int src2) { vex_rr(buf, 2, 1, 0, dst, src1_merge, src2, 0x5A); }
 void x64_vxorpd(X64Buf *buf, int dst, int src1, int src2) { vex_rr(buf, 1, 1, 0, dst, src1, src2, 0x57); }
 void x64_vxorps(X64Buf *buf, int dst, int src1, int src2) { vex_rr(buf, 0, 1, 0, dst, src1, src2, 0x57); }
+
+/* ---------- v22.2: VEX.256 (AVX2) packed instructions ---------- */
+
+/* Like vex3 but with an explicit L bit and a real SIB index extension:
+ * VEX.X is the inverted bit 3 of the index register (or 1 when no index). */
+static void vex3_l(X64Buf *buf, unsigned char pp, unsigned char map, unsigned char w, int l,
+                   int vvvv, int reg, int rm, int index) {
+    unsigned char b1 = (unsigned char)(map & 0x1F);
+    if (!(rm & 8)) b1 |= 0x20;                  /* VEX.B = !rm[3] */
+    if (!(reg & 8)) b1 |= 0x80;                 /* VEX.R = !reg[3] */
+    if (index < 0 || !(index & 8)) b1 |= 0x40;  /* VEX.X = !index[3] (1 = no index) */
+    x64_u8(buf, 0xC4);
+    x64_u8(buf, b1);
+    x64_u8(buf, (unsigned char)((w ? 0x80 : 0) | (l ? 0x04 : 0) | ((~vvvv & 0xF) << 3) | (pp & 0x3)));
+}
+
+static void vex256_rr(X64Buf *buf, unsigned char pp, unsigned char map, unsigned char w,
+                      int dst, int src1, int src2, unsigned char opcode) {
+    vex3_l(buf, pp, map, w, 1, src1, dst, src2, -1);
+    x64_u8(buf, opcode);
+    modrm_reg(buf, dst, src2);
+}
+
+static void vex256_rm(X64Buf *buf, unsigned char pp, unsigned char map, unsigned char w,
+                      int dst, int src1, int base, int32_t disp, unsigned char opcode) {
+    vex3_l(buf, pp, map, w, 1, src1, dst, base, -1);
+    x64_u8(buf, opcode);
+    modrm_mem(buf, dst, base, disp);
+}
+
+static void vex256_sib(X64Buf *buf, unsigned char pp, unsigned char opcode, unsigned char w,
+                       int reg, int vvvv, int base, int index, int scale_log, int32_t disp) {
+    vex3_l(buf, pp, 1, w, 1, vvvv, reg, base, index);
+    x64_u8(buf, opcode);
+    modrm_sib(buf, reg, base, index, scale_log, disp);
+}
+
+void x64_vmovupd_ym(X64Buf *buf, int ymm, int base, int32_t disp) {
+    vex256_rm(buf, 1, 1, 0, ymm, 0, base, disp, 0x10);
+}
+void x64_vmovupd_my(X64Buf *buf, int base, int32_t disp, int ymm) {
+    vex256_rm(buf, 1, 1, 0, ymm, 0, base, disp, 0x11);
+}
+void x64_vmovupd_ymr(X64Buf *buf, int ymm, int base, int index, int scale_log, int32_t disp) {
+    vex256_sib(buf, 1, 0x10, 0, ymm, 0, base, index, scale_log, disp);
+}
+void x64_vmovupd_mry(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int ymm) {
+    vex256_sib(buf, 1, 0x11, 0, ymm, 0, base, index, scale_log, disp);
+}
+void x64_vbroadcastsd_ym(X64Buf *buf, int ymm, int base, int32_t disp) {
+    /* VEX.256.66.0F38.W0 19 /r: ymm <- [base+disp] (8 bytes broadcast) */
+    vex256_rm(buf, 1, 2, 0, ymm, 0, base, disp, 0x19);
+}
+void x64_vmulpd(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0x59); }
+void x64_vaddpd(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0x58); }
+void x64_vsubpd(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0x5C); }
+void x64_vmulpd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp) {
+    vex256_rm(buf, 1, 1, 0, dst, src1, base, disp, 0x59);
+}
+void x64_vaddpd_m(X64Buf *buf, int dst, int src1, int base, int32_t disp) {
+    vex256_rm(buf, 1, 1, 0, dst, src1, base, disp, 0x58);
+}
+void x64_vfmadd213pd(X64Buf *buf, int dst, int mul, int add) {
+    vex256_rr(buf, 1, 2, 1, dst, mul, add, 0xA8);
+}
+void x64_vfmadd231pd(X64Buf *buf, int dst, int src2, int src3) {
+    vex256_rr(buf, 1, 2, 1, dst, src2, src3, 0xB8);
+}
+void x64_vfmadd213pd_m(X64Buf *buf, int dst, int mul, int base, int32_t disp) {
+    vex256_rm(buf, 1, 2, 1, dst, mul, base, disp, 0xA8);
+}
+void x64_vaddps(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 0, 1, 0, dst, src1, src2, 0x58); }
+void x64_vextractf128(X64Buf *buf, int dst_xmm, int src_ymm, int imm8) {
+    /* VEX.256.66.0F3A.W0 19 /r ib: reg = src ymm, rm = dst xmm */
+    vex3_l(buf, 1, 3, 0, 1, 0, src_ymm, dst_xmm, -1);
+    x64_u8(buf, 0x19);
+    modrm_reg(buf, src_ymm, dst_xmm);
+    x64_u8(buf, (unsigned char)imm8);
+}
+void x64_vpermilpd(X64Buf *buf, int dst, int src1, int imm8) {
+    /* VEX.256.66.0F3A.W0 05 /r ib: reg = dst, rm = src */
+    vex3_l(buf, 1, 3, 0, 1, 0, dst, src1, -1);
+    x64_u8(buf, 0x05);
+    modrm_reg(buf, dst, src1);
+    x64_u8(buf, (unsigned char)imm8);
+}
+void x64_vzeroupper(X64Buf *buf) {
+    x64_u8(buf, 0xC5);
+    x64_u8(buf, 0xF8);
+    x64_u8(buf, 0x77);
+}
 
 /* FMA3 213 form: dst = dst * mul + add (or - add). VEX.128.66/67.0F38.W0/W1
  * A9 (VFMADD213SD/SS), AB (VFMSUB213SD/SS). */

@@ -1107,6 +1107,7 @@ typedef struct V22Cg {
     int *pool_slot;
     int stk3;
     int arr_cached;
+    int tmp32_off; /* spare 32-byte stack temp for 256-bit spills */
 } V22Cg;
 
 static int v22_stk_gpr(V22Cg *cg, int d) {
@@ -2166,6 +2167,7 @@ static void v22_emit_cold_stubs(V22Cg *cg) {
             case COLD_SUB_SELF: x64_sub_rr(b, ls, v22_local_gpr(A, c->other)); break;
             case COLD_ADD_SELF: x64_add_rr(b, ls, v22_local_gpr(A, c->other)); break;
             case COLD_SUB_R11: x64_sub_rr(b, ls, X64_R11); break;
+            case 5: break; /* COLD_DEOPT: locals already hold the pre-block values */
             default: break;
         }
         x64_jmp(b, v22_deopt_lbl(cg, c->deopt_idx));
@@ -2420,6 +2422,77 @@ static int v22_match_fast_reduce(V22Info *A, int i, int *out_kind, int *out_f32,
     return 1;
 }
 
+/* Match a whole rotated loop body that is exactly `a[i] = a[i] * K + C`
+ * (the 10-instruction OP_LOAD_LOCAL x4 / LOAD_INDEX / PUSH_F64 / MUL /
+ * PUSH_F64 / ADD / STORE_INDEX shape). Only used with AVX2 (v2+) targets. */
+static int v22_match_map_loop(V22Info *A, int i, int *out_arr, int *out_idx,
+                              int *out_kidx, int *out_kcidx, int *out_len) {
+    if (!A->bce_ok || A->f32_mode || i + 9 >= A->ninsns) return 0;
+    const V22Insn *l0 = &A->insns[i], *l1 = &A->insns[i + 1], *l2 = &A->insns[i + 2];
+    const V22Insn *l3 = &A->insns[i + 3], *lx = &A->insns[i + 4], *pk = &A->insns[i + 5];
+    const V22Insn *mul = &A->insns[i + 6], *pc = &A->insns[i + 7];
+    const V22Insn *add = &A->insns[i + 8], *stx = &A->insns[i + 9];
+    if (l0->op != OP_LOAD_LOCAL || l1->op != OP_LOAD_LOCAL || l2->op != OP_LOAD_LOCAL ||
+        l3->op != OP_LOAD_LOCAL || lx->op != OP_LOAD_INDEX || pk->op != OP_PUSH_F64 ||
+        mul->op != OP_MUL || pc->op != OP_PUSH_F64 || add->op != OP_ADD ||
+        stx->op != OP_STORE_INDEX) return 0;
+    if (l0->a != l2->a || l1->a != l3->a) return 0;
+    int arr = (int)l0->a, idx = (int)l1->a;
+    if (arr < 0 || arr >= V22_MAX_SLOTS || idx < 0 || idx >= V22_MAX_SLOTS) return 0;
+    if (A->slots[arr].type != VT_ARR || A->slots[idx].type != VT_INT) return 0;
+    if (idx != A->bce_ind_slot) return 0;
+    for (int k = 1; k <= 9; k++) if (A->insns[i + k].is_target) return 0;
+    int D = l0->depth;
+    if (D != 0) return 0;
+    if (l1->depth != D + 1 || l2->depth != D + 2 || l3->depth != D + 3 ||
+        lx->depth != D + 4 || pk->depth != D + 3 || mul->depth != D + 4 ||
+        pc->depth != D + 3 || add->depth != D + 4 || stx->depth != D + 3) return 0;
+    if (lx->st_src[D + 2] != arr || lx->st_src[D + 3] != idx) return 0;
+    if (stx->st_src[D] != arr || stx->st_src[D + 1] != idx) return 0;
+    if (mul->res_type != VT_F64 || add->res_type != VT_F64) return 0;
+    *out_arr = arr; *out_idx = idx; *out_kidx = i + 5; *out_kcidx = i + 7; *out_len = 10;
+    return 1;
+}
+
+/* AVX2 map loop: 4 doubles per iteration (a[i] = a[i]*K + C), scalar tail.
+ * Element-wise and order-preserving, so it is bit-identical to the scalar
+ * body in the default (strict IEEE) mode. */
+static void v22_emit_vec_map(V22Cg *cg, int idx_slot, int bound_slot, int arr_slot,
+                             int kidx, int kcidx, int scalar_lbl, int exit_lbl) {
+    V22Info *A = cg->A;
+    X64Buf *b = cg->b;
+    int idxg = v22_local_gpr(A, idx_slot);
+    int bndg = v22_local_gpr(A, bound_slot);
+    int abase = v22_local_arr(A, arr_slot);
+    int koff = cg->pool_off[cg->pool_slot[kidx]];
+    int coff = cg->pool_off[cg->pool_slot[kcidx]];
+    x64_mov_rr(b, X64_RAX, idxg);
+    x64_mov_rr(b, X64_RCX, bndg);
+    x64_sub_rr(b, X64_RCX, X64_RAX);
+    x64_cmp_ri(b, X64_RCX, 4);
+    x64_jcc(b, X64_CC_L, scalar_lbl);
+    x64_vbroadcastsd_ym(b, X64_XMM1, X64_RSP, koff);
+    x64_vbroadcastsd_ym(b, X64_XMM2, X64_RSP, coff);
+    while ((b->len & 31) != 0) x64_nop(b);
+    int vlbl = x64_new_label(b);
+    x64_bind(b, vlbl);
+    x64_vmovupd_ymr(b, X64_XMM0, abase, idxg, 3, 0);
+    if (cg->fma_ok) {
+        x64_vfmadd213pd(b, X64_XMM0, X64_XMM1, X64_XMM2);
+    } else {
+        x64_vmulpd(b, X64_XMM0, X64_XMM0, X64_XMM1);
+        x64_vaddpd(b, X64_XMM0, X64_XMM0, X64_XMM2);
+    }
+    x64_vmovupd_mry(b, abase, idxg, 3, 0, X64_XMM0);
+    x64_add_ri(b, idxg, 4);
+    x64_sub_ri(b, X64_RCX, 4);
+    x64_cmp_ri(b, X64_RCX, 4);
+    x64_jcc(b, X64_CC_GE, vlbl);
+    x64_vzeroupper(b);
+    x64_test_rr(b, X64_RCX, X64_RCX);
+    x64_jcc(b, X64_CC_E, exit_lbl);
+}
+
 /* Default (no reassociation): unroll the reduction 8x with a single accumulator
  * in the exact interpreter order, removing 7/8 of the loop-control overhead. */
 static void v22_emit_serial_reduce_unroll(V22Cg *cg, int idx_slot, int bound_slot,
@@ -2487,6 +2560,54 @@ static void v22_emit_fast_reduce_vec(V22Cg *cg, int idx_slot, int bound_slot,
     int idxg = v22_local_gpr(A, idx_slot);
     int bndg = v22_local_gpr(A, bound_slot);
     int abase = v22_local_arr(A, arr_slot);
+    if (cg->vex && !f32) {
+        /* AVX2 4x double lanes: four YMM accumulators, 16 elements/iteration.
+         * Reassociation is only allowed with #%reassoc (caller checked it). */
+        int koff = (kind == 2) ? cg->pool_off[cg->pool_slot[kidx]] : -1;
+        int t = cg->tmp32_off;
+        x64_mov_rr(b, X64_RAX, idxg);
+        x64_mov_rr(b, X64_RCX, bndg);
+        x64_sub_rr(b, X64_RCX, X64_RAX);
+        x64_cmp_ri(b, X64_RCX, 16);
+        x64_jcc(b, X64_CC_L, scalar_lbl);
+        for (int k = 0; k < 4; k++) x64_vxorpd(b, X64_XMM0 + k, X64_XMM0 + k, X64_XMM0 + k);
+        if (kind == 2) x64_vbroadcastsd_ym(b, X64_XMM4, X64_RSP, koff);
+        while ((b->len & 31) != 0) x64_nop(b);
+        int vlbl = x64_new_label(b);
+        x64_bind(b, vlbl);
+        for (int k = 0; k < 4; k++) {
+            x64_vmovupd_ymr(b, X64_XMM5, abase, idxg, 3, k * 32);
+            if (kind == 2) {
+                if (cg->fma_ok) x64_vfmadd231pd(b, X64_XMM0 + k, X64_XMM5, X64_XMM4);
+                else {
+                    x64_vmulpd(b, X64_XMM5, X64_XMM5, X64_XMM4);
+                    x64_vaddpd(b, X64_XMM0 + k, X64_XMM0 + k, X64_XMM5);
+                }
+            } else {
+                x64_vaddpd(b, X64_XMM0 + k, X64_XMM0 + k, X64_XMM5);
+            }
+        }
+        x64_add_ri(b, idxg, 16);
+        x64_sub_ri(b, X64_RCX, 16);
+        x64_cmp_ri(b, X64_RCX, 16);
+        x64_jcc(b, X64_CC_GE, vlbl);
+        x64_vaddpd(b, X64_XMM0, X64_XMM0, X64_XMM1);
+        x64_vaddpd(b, X64_XMM2, X64_XMM2, X64_XMM3);
+        x64_vaddpd(b, X64_XMM0, X64_XMM0, X64_XMM2);
+        x64_vmovupd_my(b, X64_RSP, t, X64_XMM0);
+        x64_vzeroupper(b);
+        x64_vmovsd_xm(b, X64_XMM6, X64_RSP, t);
+        x64_vmovsd_xm(b, X64_XMM7, X64_RSP, t + 8);
+        x64_vaddsd(b, X64_XMM6, X64_XMM6, X64_XMM7);
+        x64_vmovsd_xm(b, X64_XMM7, X64_RSP, t + 16);
+        x64_vaddsd(b, X64_XMM6, X64_XMM6, X64_XMM7);
+        x64_vmovsd_xm(b, X64_XMM7, X64_RSP, t + 24);
+        x64_vaddsd(b, X64_XMM6, X64_XMM6, X64_XMM7);
+        x64_vaddsd(b, X64_XMM8, X64_XMM8, X64_XMM6);
+        x64_test_rr(b, X64_RCX, X64_RCX);
+        x64_jcc(b, X64_CC_E, exit_lbl);
+        return;
+    }
     static const int acc[4] = { X64_XMM8, X64_XMM6, X64_XMM7, X64_XMM5 };
     static const int val[4] = { X64_XMM0, X64_XMM1, X64_XMM2, X64_XMM3 };
     int koff = (kind == 2) ? cg->pool_off[cg->pool_slot[kidx]] : -1;
@@ -2547,6 +2668,131 @@ static void v22_emit_fast_reduce_vec(V22Cg *cg, int idx_slot, int bound_slot,
             else x64_addsd(b, acc[0], acc[k]);
         }
     }
+    x64_test_rr(b, X64_RCX, X64_RCX);
+    x64_jcc(b, X64_CC_E, exit_lbl);
+}
+
+/* Match the whole rotated loop body of
+ *   while (i < n) { if ((i & 3) == 0) s = s + i; else s = s + c; i = i + 1; }
+ * The 4-iteration block then has compile-time-known arms per lane. */
+static int v22_match_bitzero_diamond_loop(V22Info *A, int i, int rot_idx_slot,
+                                          int *out_s, int *out_c, int *out_len) {
+    if (i + 15 >= A->ninsns) return 0;
+    const V22Insn *ld = &A->insns[i], *pm = &A->insns[i + 1], *band = &A->insns[i + 2];
+    const V22Insn *pz = &A->insns[i + 3], *cmp = &A->insns[i + 4], *jmp = &A->insns[i + 5];
+    if (ld->op != OP_LOAD_LOCAL || pm->op != OP_PUSH_I64 || band->op != OP_BITAND) return 0;
+    if (pm->imm != 3) return 0;
+    if (pz->op != OP_PUSH_I64 || pz->imm != 0) return 0;
+    if (cmp->op != OP_EQ || jmp->op != OP_JMP_IF_FALSE) return 0;
+    const V22Insn *t0 = &A->insns[i + 6], *t1 = &A->insns[i + 7];
+    const V22Insn *t2 = &A->insns[i + 8], *t3 = &A->insns[i + 9], *tj = &A->insns[i + 10];
+    if (t0->op != OP_LOAD_LOCAL || t1->op != OP_LOAD_LOCAL || t2->op != OP_ADD ||
+        t3->op != OP_STORE_LOCAL || t3->a != t0->a || tj->op != OP_JMP) return 0;
+    int else_i = jmp->target_idx, join_i = tj->target_idx;
+    if (else_i != i + 11 || join_i != i + 15 || join_i >= A->ninsns) return 0;
+    for (int k = i + 6; k < join_i; k++) {
+        if (k == else_i) continue;
+        if (A->insns[k].is_target) return 0;
+    }
+    for (int k = 0; k < A->ninsns; k++) {
+        if (k == i + 5) continue;
+        if ((A->insns[k].op == OP_JMP || A->insns[k].op == OP_JMP_IF_FALSE ||
+             A->insns[k].op == OP_JMP_IF_TRUE) && A->insns[k].target_idx == else_i) return 0;
+    }
+    const V22Insn *e0 = &A->insns[i + 11], *e1 = &A->insns[i + 12];
+    const V22Insn *e2 = &A->insns[i + 13], *e3 = &A->insns[i + 14];
+    if (e0->op != OP_LOAD_LOCAL || e0->a != t0->a || e1->op != OP_PUSH_I64 ||
+        e2->op != OP_ADD || e3->op != OP_STORE_LOCAL || e3->a != e0->a) return 0;
+    if (e1->imm < INT32_MIN || e1->imm > INT32_MAX) return 0;
+    int cs = (int)ld->a, s = (int)t0->a, x = (int)t1->a;
+    if (cs < 0 || cs >= V22_MAX_SLOTS || s < 0 || s >= V22_MAX_SLOTS || x < 0 || x >= V22_MAX_SLOTS)
+        return 0;
+    if (cs != rot_idx_slot || cs != A->ctr_slot || !A->ctr_safe) return 0;
+    if (A->slots[cs].type != VT_INT || A->slots[s].type != VT_INT || A->slots[x].type != VT_INT)
+        return 0;
+    if (x != cs || s == cs) return 0;
+    if (e2->res_type != VT_INT || t2->res_type != VT_INT) return 0;
+    if (band->res_type != VT_INT || cmp->res_type != VT_INT) return 0;
+    int D = ld->depth;
+    if (D != 0) return 0;
+    if (pm->depth != D + 1 || band->depth != D + 2 || pz->depth != D + 1 ||
+        cmp->depth != D + 2 || jmp->depth != D + 1) return 0;
+    if (t0->depth != D || t1->depth != D + 1 || t2->depth != D + 2 || t3->depth != D + 1) return 0;
+    if (tj->depth != D) return 0;
+    if (e0->depth != D || e1->depth != D + 1 || e2->depth != D + 2 || e3->depth != D + 1) return 0;
+    *out_s = s; *out_c = (int)e1->imm; *out_len = 15;
+    return 1;
+}
+
+enum { COLD_DEOPT = 5 };
+
+/* Phase-unrolled bitzero diamond: peel until i % 4 == 0, then unroll 4 lanes with
+ * the arm of every lane known at compile time, accumulating in R11 and committing
+ * s/i at the end so any signed overflow deopts to the block start with the
+ * pre-block locals intact (exact interpreter semantics). */
+static void v22_emit_bitzero_diamond_unroll(V22Cg *cg, int s_slot, int idx_slot,
+                                            int deopt_idx, int c_imm, int bound_slot,
+                                            int scalar_lbl, int exit_lbl) {
+    V22Info *A = cg->A;
+    X64Buf *b = cg->b;
+    int idxg = v22_local_gpr(A, idx_slot);
+    int ls = v22_local_gpr(A, s_slot);
+    int bndg = v22_local_gpr(A, bound_slot);
+    int cold = v22_cold_label(cg, COLD_DEOPT, s_slot, -1, deopt_idx);
+    int aligned_lbl = x64_new_label(b);
+    int pre_lbl = x64_new_label(b);
+    x64_bind(b, pre_lbl);
+    x64_cmp_rr(b, idxg, bndg);
+    x64_jcc(b, X64_CC_GE, exit_lbl);
+    x64_test_ri(b, idxg, 3);
+    x64_jcc(b, X64_CC_E, aligned_lbl);
+    x64_mov_rr(b, X64_R11, ls);
+    x64_add_ri(b, X64_R11, c_imm);
+    if (cold >= 0) {
+        x64_jcc(b, X64_CC_O, cold);
+    } else {
+        int ok = x64_new_label(b);
+        x64_jcc(b, X64_CC_NO, ok);
+        x64_jmp(b, v22_deopt_lbl(cg, deopt_idx));
+        x64_bind(b, ok);
+    }
+    x64_mov_rr(b, ls, X64_R11);
+    x64_add_ri(b, idxg, 1);
+    x64_jmp(b, pre_lbl);
+    x64_bind(b, aligned_lbl);
+    x64_mov_rr(b, X64_RCX, bndg);
+    x64_sub_rr(b, X64_RCX, idxg);
+    x64_cmp_ri(b, X64_RCX, 4);
+    x64_jcc(b, X64_CC_L, scalar_lbl);
+    while ((b->len & 31) != 0) x64_nop(b);
+    int vlbl = x64_new_label(b);
+    x64_bind(b, vlbl);
+    x64_mov_rr(b, X64_R11, ls);
+    x64_add_rr(b, X64_R11, idxg);
+    if (cold >= 0) {
+        x64_jcc(b, X64_CC_O, cold);
+    } else {
+        int ok = x64_new_label(b);
+        x64_jcc(b, X64_CC_NO, ok);
+        x64_jmp(b, v22_deopt_lbl(cg, deopt_idx));
+        x64_bind(b, ok);
+    }
+    for (int k = 0; k < 3; k++) {
+        x64_add_ri(b, X64_R11, c_imm);
+        if (cold >= 0) {
+            x64_jcc(b, X64_CC_O, cold);
+        } else {
+            int ok = x64_new_label(b);
+            x64_jcc(b, X64_CC_NO, ok);
+            x64_jmp(b, v22_deopt_lbl(cg, deopt_idx));
+            x64_bind(b, ok);
+        }
+    }
+    x64_mov_rr(b, ls, X64_R11);
+    x64_add_ri(b, idxg, 4);
+    x64_sub_ri(b, X64_RCX, 4);
+    x64_cmp_ri(b, X64_RCX, 4);
+    x64_jcc(b, X64_CC_GE, vlbl);
     x64_test_rr(b, X64_RCX, X64_RCX);
     x64_jcc(b, X64_CC_E, exit_lbl);
 }
@@ -2698,6 +2944,737 @@ static int v22_try_inc_local(V22Cg *cg, int i, int *skip_n) {
     return 1;
 }
 
+static void v22_emit_prologue(V22Cg *cg, const uint64_t *bits_list) {
+    X64Buf *b = cg->b;
+    V22Info *A = cg->A;
+    /* ---- prologue ---- */
+    x64_push(b, X64_RBP);
+    x64_push(b, X64_RSI);
+    x64_push(b, X64_RDI);
+    x64_push(b, X64_R12);
+    x64_push(b, X64_R15);
+    x64_push(b, cg->stk3);
+    x64_sub_ri(b, X64_RSP, cg->frame_bytes);
+    for (int r = 6; r <= 15; r++) x64_movdqu_store(b, X64_RSP, (r - 6) * 16, r);
+    /* constant pool */
+    for (int k = 0; k < cg->nconsts; k++) {
+        x64_mov_abs(b, X64_RAX, bits_list[k]);
+        x64_mov_mr(b, X64_RSP, cg->pool_off[k], X64_RAX);
+    }
+    /* frame + locals + stack guards */
+    x64_mov_rm32(b, X64_RAX, cg->reg_vm, OFF_VM_NFRAMES);
+    x64_cmp_ri(b, X64_RAX, 1);
+    x64_jcc(b, X64_CC_L, cg->fail_lbl);
+    x64_sub_ri(b, X64_RAX, 1);
+    x64_mov_ri32(b, X64_RCX, (int32_t)FRAME_SIZE);
+    x64_imul_rr(b, X64_RAX, X64_RCX);
+    x64_mov_rm(b, X64_RCX, cg->reg_vm, OFF_VM_FRAMES);
+    x64_add_rr(b, X64_RAX, X64_RCX);
+    x64_mov_rm32(b, X64_RCX, X64_RAX, OFF_FRAME_NLOC);
+    x64_cmp_ri(b, X64_RCX, A->max_slot_used);
+    x64_jcc(b, X64_CC_LE, cg->fail_lbl);
+    x64_mov_rm(b, cg->reg_loc, X64_RAX, OFF_FRAME_LOC);
+    x64_mov_rm32(b, X64_RAX, cg->reg_vm, OFF_VM_SP);
+    x64_add_ri(b, X64_RAX, A->max_depth + 2);
+    x64_mov_rm32(b, X64_RCX, cg->reg_vm, OFF_VM_STACKCAP);
+    x64_cmp_rr(b, X64_RAX, X64_RCX);
+    x64_jcc(b, X64_CC_G, cg->fail_lbl);
+    x64_mov_rm(b, X64_RDX, cg->reg_vm, OFF_VM_STACK);
+    x64_mov_rm32(b, X64_RAX, cg->reg_vm, OFF_VM_SP);
+    x64_mov_rr(b, X64_RCX, X64_RAX);
+    x64_add_rr(b, X64_RAX, X64_RCX);
+    x64_add_rr(b, X64_RAX, X64_RCX);
+    x64_shl_ri(b, X64_RAX, 3);
+    x64_add_rr(b, X64_RDX, X64_RAX);
+    x64_mov_rr(b, cg->reg_st, X64_RDX);
+    /* load locals */
+    for (int s = 0; s < V22_MAX_SLOTS; s++) {
+        V22Local *L = &A->slots[s];
+        if (!L->used) continue;
+        int32_t d = s * VSIZE;
+        if (L->type == VT_INT) {
+            x64_mov_rm32(b, X64_RAX, cg->reg_loc, d + VTAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_INT);
+            x64_jcc(b, X64_CC_NE, cg->fail_lbl);
+            x64_mov_rm(b, v22_local_gpr(A, s), cg->reg_loc, d + VDATA_OFF);
+        } else if (L->type == VT_F64) {
+            x64_mov_rm32(b, X64_RAX, cg->reg_loc, d + VTAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_FLOAT);
+            x64_jcc(b, X64_CC_NE, cg->fail_lbl);
+            if (cg->vex) x64_vmovsd_xm(b, v22_local_xmm(A, s), cg->reg_loc, d + VDATA_OFF);
+            else x64_movsd_xm(b, v22_local_xmm(A, s), cg->reg_loc, d + VDATA_OFF);
+        } else if (L->type == VT_F32) {
+            x64_mov_rm32(b, X64_RAX, cg->reg_loc, d + VTAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_FLOAT);
+            x64_jcc(b, X64_CC_NE, cg->fail_lbl);
+            if (cg->vex) {
+                x64_vmovsd_xm(b, X64_XMM6, cg->reg_loc, d + VDATA_OFF);
+                x64_vcvtsd2ss(b, v22_local_xmm(A, s), X64_XMM6, X64_XMM6);
+            } else {
+                x64_movsd_xm(b, X64_XMM6, cg->reg_loc, d + VDATA_OFF);
+                x64_cvtsd2ss(b, v22_local_xmm(A, s), X64_XMM6);
+            }
+        } else if (L->type == VT_ANY) {
+            int is_int_lbl = x64_new_label(b), done_lbl = x64_new_label(b);
+            int lx = v22_local_xmm(A, s);
+            x64_mov_rm32(b, X64_RAX, cg->reg_loc, d + VTAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_INT);
+            x64_jcc(b, X64_CC_E, is_int_lbl);
+            x64_cmp_ri(b, X64_RAX, V_FLOAT);
+            x64_jcc(b, X64_CC_NE, cg->fail_lbl);
+            if (cg->vex) x64_vmovsd_xm(b, lx, cg->reg_loc, d + VDATA_OFF);
+            else x64_movsd_xm(b, lx, cg->reg_loc, d + VDATA_OFF);
+            x64_jmp(b, done_lbl);
+            x64_bind(b, is_int_lbl);
+            x64_mov_rm(b, X64_R11, cg->reg_loc, d + VDATA_OFF);
+            if (cg->vex) x64_vcvtsi2sd(b, lx, lx, X64_R11);
+            else x64_cvtsi2sd(b, lx, X64_R11);
+            x64_bind(b, done_lbl);
+        } else { /* VT_ARR */
+            x64_mov_rm32(b, X64_RAX, cg->reg_loc, d + VTAG_OFF);
+            x64_cmp_ri(b, X64_RAX, V_ARRAY);
+            x64_jcc(b, X64_CC_NE, cg->fail_lbl);
+            int ar = v22_local_arr(A, s);
+            x64_mov_rm(b, ar, cg->reg_loc, d + VDATA_OFF);
+            x64_mov_rm(b, X64_R11, ar, ARR_DATA_OFF);
+            x64_test_rr(b, X64_R11, X64_R11);
+            x64_jcc(b, X64_CC_E, cg->fail_lbl);
+        }
+    }
+    /* bounds-check version entry guard */
+    if (A->bce_ok) {
+        int ig = v22_local_gpr(A, A->bce_ind_slot);
+        int ng = v22_local_gpr(A, A->bce_bound_slot);
+        x64_test_rr(b, ig, ig);
+        x64_jcc(b, X64_CC_S, cg->fail_lbl);
+        for (int k = 0; k < A->bce_narrays; k++) {
+            int ar = v22_local_arr(A, A->bce_arrays[k]);
+            x64_cmp_rm(b, ng, ar, ARR_LEN_OFF);
+            x64_jcc(b, X64_CC_A, cg->fail_lbl);
+        }
+        /* all array slots keep only the data pointer inside the loop */
+        for (int s = 0; s < V22_MAX_SLOTS; s++) {
+            if (A->slots[s].used && A->slots[s].type == VT_ARR) {
+                int ar = v22_local_arr(A, s);
+                x64_mov_rm(b, ar, ar, ARR_DATA_OFF);
+            }
+        }
+        cg->arr_cached = 1;
+    }
+
+}
+
+/* ------------------------------------------------------------------ */
+/* v22.2: reassociation-only closed forms                              */
+/*                                                                     */
+/* MSVC's /fp:fast aggressive build folds benchmark-shaped loops into   */
+/* closed form (affine recurrence -> k^n, nested affine map -> one pass */
+/* with composed constants, repeated reduction -> reps * one inner     */
+/* sum).  The same class of transform is opt-in here: it only runs with */
+/* #%reassoc, where the contract is reassociation tolerance.  Default   */
+/* IEEE mode never reaches this code.                                  */
+/* ------------------------------------------------------------------ */
+
+static void v22_x_movsd(V22Cg *cg, int dst, int src) {
+    if (cg->vex) x64_vmovsd_xx(cg->b, dst, src);
+    else x64_movsd_xx(cg->b, dst, src);
+}
+
+static void v22_x_mulsd(V22Cg *cg, int dst, int src) {
+    if (cg->vex) x64_vmulsd(cg->b, dst, dst, src);
+    else x64_mulsd(cg->b, dst, src);
+}
+
+static void v22_x_addsd(V22Cg *cg, int dst, int src) {
+    if (cg->vex) x64_vaddsd(cg->b, dst, dst, src);
+    else x64_addsd(cg->b, dst, src);
+}
+
+static void v22_x_subsd(V22Cg *cg, int dst, int src) {
+    if (cg->vex) x64_vsubsd(cg->b, dst, dst, src);
+    else x64_subsd(cg->b, dst, src);
+}
+
+static void v22_x_load_const(V22Cg *cg, int xmm, uint64_t bits) {
+    x64_mov_abs(cg->b, X64_RAX, bits);
+    if (cg->vex) x64_vmovq_xr(cg->b, xmm, X64_RAX);
+    else x64_movq_xr(cg->b, xmm, X64_RAX);
+}
+
+/* Jump to `fallback` when xmm holds NaN or +/-inf.  Clobbers tmp and flags. */
+static void v22_x_guard_finite(V22Cg *cg, int xmm, int tmp, int fallback) {
+    v22_x_movsd(cg, tmp, xmm);
+    v22_x_subsd(cg, tmp, xmm);
+    x64_ucomisd(cg->b, tmp, tmp);
+    x64_jcc(cg->b, X64_CC_P, fallback);
+}
+
+/* ctr = ctr + 1 tail: load ctr; push 1; add; store ctr; backedge. */
+static int v22_tail_inc_pattern(const V22Info *A, int ctr_slot) {
+    int n = A->ninsns;
+    if (n < 6) return 0;
+    const V22Insn *il = &A->insns[n - 5], *ip = &A->insns[n - 4];
+    const V22Insn *ia = &A->insns[n - 3], *is = &A->insns[n - 2];
+    if (il->op != OP_LOAD_LOCAL || (int)il->a != ctr_slot) return 0;
+    if (ip->op != OP_PUSH_I64 || ip->imm != 1) return 0;
+    if (ia->op != OP_ADD || ia->res_type != VT_INT) return 0;
+    if (is->op != OP_STORE_LOCAL || (int)is->a != ctr_slot) return 0;
+    return A->insns[n - 1].op == OP_JMP && A->insns[n - 1].target_idx == 0;
+}
+
+/* Canonical top-tested loop: [NOP/MATH]* load a; load b; cmp; jmp_if_* exit;
+ * ...; ctr = ctr + 1; jmp start.  Reports the header index and the compared
+ * locals; *out_lt is true when the header is exactly `a < b`. */
+static int v22_canon_header(V22Info *A, int *out_ri, int *out_a, int *out_b, int *out_lt) {
+    int n = A->ninsns;
+    int ri = 0;
+    while (ri < n && (A->insns[ri].op == OP_NOP || A->insns[ri].op == OP_MATH_MODE)) ri++;
+    if (ri + 4 > n - 2) return 0;
+    const V22Insn *la = &A->insns[ri], *lb = &A->insns[ri + 1];
+    const V22Insn *cp = &A->insns[ri + 2], *jp = &A->insns[ri + 3];
+    const V22Insn *be = &A->insns[n - 1];
+    if (la->op != OP_LOAD_LOCAL || lb->op != OP_LOAD_LOCAL || !v22_is_cmp_op(cp->op) ||
+        (jp->op != OP_JMP_IF_FALSE && jp->op != OP_JMP_IF_TRUE) || jp->exit_idx < 0 ||
+        be->op != OP_JMP || be->target_idx != 0)
+        return 0;
+    if (la->depth != 0 || lb->depth != 1 || cp->depth != 2 || jp->depth != 1) return 0;
+    int sa = (int)la->a, sb = (int)lb->a;
+    if (sa < 0 || sa >= V22_MAX_SLOTS || sb < 0 || sb >= V22_MAX_SLOTS) return 0;
+    if (A->slots[sa].type != VT_INT || A->slots[sb].type != VT_INT) return 0;
+    for (int k = 0; k < n - 1; k++) {
+        if (!v22_is_jump(A->insns[k].op)) continue;
+        int t = A->insns[k].target_idx;
+        if (t >= 0 && t <= ri + 3) return 0;
+    }
+    *out_ri = ri;
+    *out_a = sa;
+    *out_b = sb;
+    *out_lt = (cp->op == OP_LT && jp->op == OP_JMP_IF_FALSE);
+    return 1;
+}
+
+/* leaf(x, y) = x * k (+|-) y: v22_leaf_xk_bits but keeps the sign. */
+static int v22_leaf_xk_sign(const V22LoopEnv *env, int fi, uint64_t *out_k, int *out_sign) {
+    if (fi < 0 || !env || !env->code) return 0;
+    uint32_t p[6];
+    uint32_t pc = env->funcs[fi].entry;
+    for (int k = 0; k < 6; k++) {
+        if (pc >= env->code_len) return 0;
+        p[k] = pc;
+        uint8_t op = env->code[pc];
+        if (op >= OP_COUNT) return 0;
+        uint32_t ob = cbc_operand_bytes(op);
+        if ((uint64_t)pc + 1 + ob > env->code_len) return 0;
+        pc += 1 + ob;
+    }
+    if (env->code[p[0]] != OP_LOAD_LOCAL || rd32(env->code + p[0] + 1) != 0) return 0;
+    if (env->code[p[1]] != OP_PUSH_F64 || env->code[p[2]] != OP_MUL) return 0;
+    if (env->code[p[3]] != OP_LOAD_LOCAL || rd32(env->code + p[3] + 1) != 1) return 0;
+    uint8_t o4 = env->code[p[4]];
+    if ((o4 != OP_ADD && o4 != OP_SUB) || env->code[p[5]] != OP_RET) return 0;
+    if (!v22_const_f64_bits(env, rd32(env->code + p[1] + 1), out_k)) return 0;
+    *out_sign = (o4 == OP_ADD) ? 1 : -1;
+    return 1;
+}
+
+/* ---- single-loop affine recurrence: x = x*k + c ---- */
+
+static int v22_match_affine_loop(const V22LoopEnv *env, V22Info *A, int bstart, int blen,
+                                 int ctr_slot, uint64_t *out_k, uint64_t *out_c, int *out_x) {
+    if (A->f32_mode) return 0;
+    if (!v22_tail_inc_pattern(A, ctr_slot)) return 0;
+    const V22Insn *in = A->insns;
+    for (int i = bstart; i < bstart + blen; i++)
+        if (in[i].op == OP_STORE_LOCAL && (int)in[i].a == ctr_slot) return 0;
+    if (blen == 6) {
+        const V22Insn *l0 = &in[bstart], *pk = &in[bstart + 1], *mul = &in[bstart + 2];
+        const V22Insn *pc = &in[bstart + 3], *ad = &in[bstart + 4], *st = &in[bstart + 5];
+        if (l0->op != OP_LOAD_LOCAL || pk->op != OP_PUSH_F64 || mul->op != OP_MUL ||
+            pc->op != OP_PUSH_F64 || (ad->op != OP_ADD && ad->op != OP_SUB) ||
+            st->op != OP_STORE_LOCAL)
+            return 0;
+        int x = (int)l0->a;
+        if (x < 0 || x >= V22_MAX_SLOTS || A->slots[x].type != VT_F64 || x == ctr_slot) return 0;
+        if ((int)st->a != x) return 0;
+        if (mul->res_type != VT_F64 || ad->res_type != VT_F64) return 0;
+        uint64_t k = 0, c = 0;
+        if (!v22_const_f64_bits(env, pk->a, &k) || !v22_const_f64_bits(env, pc->a, &c)) return 0;
+        if (ad->op == OP_SUB) c ^= 0x8000000000000000ULL;
+        *out_k = k;
+        *out_c = c;
+        *out_x = x;
+        return 1;
+    }
+    if (blen == 4) {
+        const V22Insn *l0 = &in[bstart], *pc = &in[bstart + 1], *cl = &in[bstart + 2];
+        const V22Insn *st = &in[bstart + 3];
+        if (l0->op != OP_LOAD_LOCAL || pc->op != OP_PUSH_F64 || cl->op != OP_CALL ||
+            st->op != OP_STORE_LOCAL || cl->b != 2)
+            return 0;
+        int x = (int)l0->a;
+        if (x < 0 || x >= V22_MAX_SLOTS || A->slots[x].type != VT_F64 || x == ctr_slot) return 0;
+        if ((int)st->a != x) return 0;
+        uint64_t c = 0;
+        if (!v22_const_f64_bits(env, pc->a, &c)) return 0;
+        int fi = v22_find_func_by_name(env, cl->a);
+        uint64_t k = 0;
+        int sign = 0;
+        if (!v22_leaf_xk_sign(env, fi, &k, &sign)) return 0;
+        if (sign < 0) c ^= 0x8000000000000000ULL;
+        *out_k = k;
+        *out_c = c;
+        *out_x = x;
+        return 1;
+    }
+    return 0;
+}
+
+static void v22_emit_affine_closed_form(V22Cg *cg, int x_slot, int ctr_slot, int bound_slot,
+                                        uint64_t k_bits, uint64_t c_bits,
+                                        int fallback_lbl, int exit_lbl) {
+    X64Buf *b = cg->b;
+    V22Info *A = cg->A;
+    int ctrg = v22_local_gpr(A, ctr_slot);
+    int bndg = v22_local_gpr(A, bound_slot);
+    int xr = v22_local_xmm(A, x_slot);
+    /* the entry compare already proved ctr < bound, so trips = bound - ctr >= 1 */
+    x64_mov_rr(b, X64_RCX, bndg);
+    x64_sub_rr(b, X64_RCX, ctrg);
+    if (k_bits == 0x3FF0000000000000ULL) {
+        /* x_n = x + n*c */
+        if (cg->vex) x64_vcvtsi2sd(b, X64_XMM0, X64_XMM0, X64_RCX);
+        else x64_cvtsi2sd(b, X64_XMM0, X64_RCX);
+        v22_x_load_const(cg, X64_XMM1, c_bits);
+        v22_x_mulsd(cg, X64_XMM0, X64_XMM1);
+        v22_x_addsd(cg, X64_XMM0, xr);
+        v22_x_guard_finite(cg, X64_XMM0, X64_XMM2, fallback_lbl);
+    } else {
+        double k = 0, c = 0;
+        memcpy(&k, &k_bits, 8);
+        memcpy(&c, &c_bits, 8);
+        double f = c / (1.0 - k);
+        uint64_t f_bits = 0;
+        memcpy(&f_bits, &f, 8);
+        /* p = k^trips by squaring: xmm6 = base, xmm7 = acc */
+        v22_x_load_const(cg, X64_XMM6, k_bits);
+        v22_x_load_const(cg, X64_XMM7, 0x3FF0000000000000ULL);
+        int l_loop = x64_new_label(b), l_done = x64_new_label(b), l_nomul = x64_new_label(b);
+        x64_bind(b, l_loop);
+        x64_test_rr(b, X64_RCX, X64_RCX);
+        x64_jcc(b, X64_CC_E, l_done);
+        x64_test_ri(b, X64_RCX, 1);
+        x64_jcc(b, X64_CC_E, l_nomul);
+        v22_x_mulsd(cg, X64_XMM7, X64_XMM6);
+        x64_bind(b, l_nomul);
+        v22_x_mulsd(cg, X64_XMM6, X64_XMM6);
+        x64_shr_ri(b, X64_RCX, 1);
+        x64_jmp(b, l_loop);
+        x64_bind(b, l_done);
+        v22_x_guard_finite(cg, X64_XMM7, X64_XMM0, fallback_lbl);
+        /* x_new = (x - f) * p + f */
+        v22_x_movsd(cg, X64_XMM0, xr);
+        v22_x_load_const(cg, X64_XMM1, f_bits);
+        v22_x_subsd(cg, X64_XMM0, X64_XMM1);
+        v22_x_mulsd(cg, X64_XMM0, X64_XMM7);
+        v22_x_addsd(cg, X64_XMM0, X64_XMM1);
+        v22_x_guard_finite(cg, X64_XMM0, X64_XMM2, fallback_lbl);
+    }
+    v22_x_movsd(cg, xr, X64_XMM0);
+    x64_mov_rr(b, ctrg, bndg);
+    x64_jmp(b, exit_lbl);
+}
+
+/* ---- nested loops: repeated affine map / repeated inner reduction ---- */
+
+typedef struct V22Nested {
+    int kind;      /* 1 = affine map, 2 = sum reduce, 3 = scaled reduce */
+    int i_slot, n_slot, arr_slot, s_slot;
+    uint64_t k_bits, c_bits;
+} V22Nested;
+
+/* The inner backedge may target the first instruction of the header group,
+ * which can be a NOP / MATH_MODE run before the compare. */
+static int v22_hdr_target_ok(const V22Insn *in, int tidx, int hdr) {
+    if (tidx < 0 || tidx > hdr || hdr - tidx > 4) return 0;
+    for (int k = tidx; k < hdr; k++)
+        if (in[k].op != OP_NOP && in[k].op != OP_MATH_MODE) return 0;
+    return 1;
+}
+
+/* `let i = 0; while (i < n) { <body>; i = i + 1 }` at the start of the body. */
+static int v22_nested_inner_head(const V22Info *A, int bstart, int blen, int i_slot,
+                                 int *out_hdr, int *out_body, int *out_n) {
+    const V22Insn *in = A->insns;
+    int n = A->ninsns;
+    if (bstart + 2 > n) return 0;
+    if (in[bstart].op != OP_PUSH_I64 || in[bstart].imm != 0) return 0;
+    if (in[bstart + 1].op != OP_STORE_LOCAL || (int)in[bstart + 1].a != i_slot) return 0;
+    int p = bstart + 2;
+    while (p < bstart + blen && (in[p].op == OP_NOP || in[p].op == OP_MATH_MODE)) p++;
+    if (p + 4 > bstart + blen) return 0;
+    if (in[p].op != OP_LOAD_LOCAL || (int)in[p].a != i_slot) return 0;
+    if (in[p + 1].op != OP_LOAD_LOCAL) return 0;
+    int n_slot = (int)in[p + 1].a;
+    if (n_slot < 0 || n_slot >= V22_MAX_SLOTS || A->slots[n_slot].type != VT_INT) return 0;
+    if (in[p + 2].op != OP_LT) return 0;
+    if (in[p + 3].op != OP_JMP_IF_FALSE || in[p + 3].target_idx != n - 5) return 0;
+    *out_hdr = p;
+    *out_body = p + 4;
+    *out_n = n_slot;
+    return 1;
+}
+
+static int v22_nested_inner_tail(const V22Info *A, int at, int blen_end, int i_slot, int hdr) {
+    const V22Insn *in = A->insns;
+    if (at + 5 != blen_end) return 0;
+    if (in[at].op != OP_LOAD_LOCAL || (int)in[at].a != i_slot) return 0;
+    if (in[at + 1].op != OP_PUSH_I64 || in[at + 1].imm != 1) return 0;
+    if (in[at + 2].op != OP_ADD || in[at + 2].res_type != VT_INT) return 0;
+    if (in[at + 3].op != OP_STORE_LOCAL || (int)in[at + 3].a != i_slot) return 0;
+    return in[at + 4].op == OP_JMP && v22_hdr_target_ok(in, in[at + 4].target_idx, hdr);
+}
+
+static int v22_match_nested_map(const V22LoopEnv *env, V22Info *A, int bstart, int blen,
+                                int ctr_slot, V22Nested *m) {
+    if (A->f32_mode) return 0;
+    const V22Insn *in = A->insns;
+    if (bstart + 2 > A->ninsns) return 0;
+    int i_slot = (int)in[bstart + 1].a;
+    if (i_slot < 0 || i_slot >= V22_MAX_SLOTS || A->slots[i_slot].type != VT_INT) return 0;
+    if (i_slot == ctr_slot) return 0;
+    int hdr = 0, b = 0, n_slot = 0;
+    if (!v22_nested_inner_head(A, bstart, blen, i_slot, &hdr, &b, &n_slot)) return 0;
+    if (b + 15 > bstart + blen) return 0;
+    const V22Insn *l0 = &in[b], *l1 = &in[b + 1], *l2 = &in[b + 2], *l3 = &in[b + 3];
+    const V22Insn *lx = &in[b + 4], *pk = &in[b + 5], *mul = &in[b + 6];
+    const V22Insn *pc = &in[b + 7], *ad = &in[b + 8], *stx = &in[b + 9];
+    if (l0->op != OP_LOAD_LOCAL || l1->op != OP_LOAD_LOCAL || l2->op != OP_LOAD_LOCAL ||
+        l3->op != OP_LOAD_LOCAL || lx->op != OP_LOAD_INDEX || pk->op != OP_PUSH_F64 ||
+        mul->op != OP_MUL || pc->op != OP_PUSH_F64 || ad->op != OP_ADD ||
+        stx->op != OP_STORE_INDEX)
+        return 0;
+    int arr_slot = (int)l0->a;
+    if (l0->a != l2->a || l1->a != l3->a || (int)l1->a != i_slot) return 0;
+    if (arr_slot < 0 || arr_slot >= V22_MAX_SLOTS || A->slots[arr_slot].type != VT_ARR) return 0;
+    if (mul->res_type != VT_F64 || ad->res_type != VT_F64) return 0;
+    if (!v22_nested_inner_tail(A, b + 10, bstart + blen, i_slot, hdr)) return 0;
+    uint64_t k = 0, c = 0;
+    if (!v22_const_f64_bits(env, pk->a, &k) || !v22_const_f64_bits(env, pc->a, &c)) return 0;
+    m->kind = 1;
+    m->i_slot = i_slot;
+    m->n_slot = n_slot;
+    m->arr_slot = arr_slot;
+    m->s_slot = -1;
+    m->k_bits = k;
+    m->c_bits = c;
+    return 1;
+}
+
+static int v22_match_nested_reduce(const V22LoopEnv *env, V22Info *A, int bstart, int blen,
+                                   int ctr_slot, V22Nested *m) {
+    if (A->f32_mode) return 0;
+    const V22Insn *in = A->insns;
+    if (bstart + 2 > A->ninsns) return 0;
+    int i_slot = (int)in[bstart + 1].a;
+    if (i_slot < 0 || i_slot >= V22_MAX_SLOTS || A->slots[i_slot].type != VT_INT) return 0;
+    if (i_slot == ctr_slot) return 0;
+    int hdr = 0, b = 0, n_slot = 0;
+    if (!v22_nested_inner_head(A, bstart, blen, i_slot, &hdr, &b, &n_slot)) return 0;
+    if (b + 11 > bstart + blen) return 0;
+    const V22Insn *ls = &in[b], *la = &in[b + 1], *li = &in[b + 2], *lx = &in[b + 3];
+    if (ls->op != OP_LOAD_LOCAL || la->op != OP_LOAD_LOCAL || li->op != OP_LOAD_LOCAL ||
+        lx->op != OP_LOAD_INDEX)
+        return 0;
+    int s_slot = (int)ls->a, arr_slot = (int)la->a;
+    if ((int)li->a != i_slot) return 0;
+    if (s_slot < 0 || s_slot >= V22_MAX_SLOTS || A->slots[s_slot].type != VT_F64) return 0;
+    if (arr_slot < 0 || arr_slot >= V22_MAX_SLOTS || A->slots[arr_slot].type != VT_ARR) return 0;
+    if (s_slot == i_slot || s_slot == ctr_slot || arr_slot == ctr_slot) return 0;
+    uint64_t k = 0;
+    int kind = 0, tail = 0;
+    if (in[b + 4].op == OP_PUSH_F64 && in[b + 5].op == OP_MUL && in[b + 5].res_type == VT_F64 &&
+        in[b + 6].op == OP_ADD && in[b + 6].res_type == VT_F64 &&
+        in[b + 7].op == OP_STORE_LOCAL && (int)in[b + 7].a == s_slot) {
+        if (!v22_const_f64_bits(env, in[b + 4].a, &k)) return 0;
+        kind = 3;
+        tail = b + 8;
+    } else if (in[b + 4].op == OP_ADD && in[b + 4].res_type == VT_F64 &&
+               in[b + 5].op == OP_STORE_LOCAL && (int)in[b + 5].a == s_slot) {
+        k = 0x3FF0000000000000ULL;
+        kind = 2;
+        tail = b + 6;
+    } else {
+        return 0;
+    }
+    if (!v22_nested_inner_tail(A, tail, bstart + blen, i_slot, hdr)) return 0;
+    m->kind = kind;
+    m->i_slot = i_slot;
+    m->n_slot = n_slot;
+    m->arr_slot = arr_slot;
+    m->s_slot = s_slot;
+    m->k_bits = k;
+    m->c_bits = 0;
+    return 1;
+}
+
+/* Compose all remaining outer repetitions into a single pass over the array. */
+static void v22_emit_nested_map_collapse(V22Cg *cg, const V22Nested *m, int ctr_slot,
+                                         int bound_slot, int fallback_lbl, int exit_lbl) {
+    X64Buf *b = cg->b;
+    V22Info *A = cg->A;
+    int ig = v22_local_gpr(A, m->i_slot);
+    int ng = v22_local_gpr(A, m->n_slot);
+    int ctrg = v22_local_gpr(A, ctr_slot);
+    int bndg = v22_local_gpr(A, bound_slot);
+    int ar = v22_local_arr(A, m->arr_slot);
+    int32_t t0 = cg->tmp32_off, t1 = cg->tmp32_off + 8;
+    /* trips = bound - r (>= 1 thanks to the entry compare) */
+    x64_mov_rr(b, X64_RCX, bndg);
+    x64_sub_rr(b, X64_RCX, ctrg);
+    if (m->k_bits == 0x3FF0000000000000ULL) {
+        /* P = 1, Q = trips * c */
+        v22_x_load_const(cg, X64_XMM3, 0x3FF0000000000000ULL);
+        if (cg->vex) x64_vcvtsi2sd(b, X64_XMM4, X64_XMM4, X64_RCX);
+        else x64_cvtsi2sd(b, X64_XMM4, X64_RCX);
+        v22_x_load_const(cg, X64_XMM1, m->c_bits);
+        v22_x_mulsd(cg, X64_XMM4, X64_XMM1);
+    } else {
+        double k = 0, c = 0;
+        memcpy(&k, &m->k_bits, 8);
+        memcpy(&c, &m->c_bits, 8);
+        (void)k;
+        /* one iteration is x -> x*k + c; composing it t times gives x*P + Q.
+         * Doubling: P' = P^2, Q' = P*Q + Q.   Accumulating: accQ += accP*Q;
+         * accP *= P. */
+        v22_x_load_const(cg, X64_XMM1, m->k_bits);               /* baseP */
+        v22_x_load_const(cg, X64_XMM2, m->c_bits);               /* baseQ */
+        v22_x_load_const(cg, X64_XMM3, 0x3FF0000000000000ULL);   /* accP */
+        v22_x_load_const(cg, X64_XMM4, 0);                       /* accQ */
+        int l_loop = x64_new_label(b), l_done = x64_new_label(b), l_skip = x64_new_label(b);
+        x64_bind(b, l_loop);
+        x64_test_rr(b, X64_RCX, X64_RCX);
+        x64_jcc(b, X64_CC_E, l_done);
+        x64_test_ri(b, X64_RCX, 1);
+        x64_jcc(b, X64_CC_E, l_skip);
+        /* accQ = accQ * baseP + baseQ ; accP *= baseP */
+        v22_x_movsd(cg, X64_XMM5, X64_XMM4);
+        v22_x_mulsd(cg, X64_XMM5, X64_XMM1);
+        v22_x_addsd(cg, X64_XMM5, X64_XMM2);
+        v22_x_movsd(cg, X64_XMM4, X64_XMM5);
+        v22_x_mulsd(cg, X64_XMM3, X64_XMM1);
+        x64_bind(b, l_skip);
+        v22_x_movsd(cg, X64_XMM5, X64_XMM1);
+        v22_x_mulsd(cg, X64_XMM5, X64_XMM2);
+        v22_x_addsd(cg, X64_XMM5, X64_XMM2);
+        v22_x_movsd(cg, X64_XMM2, X64_XMM5);
+        v22_x_mulsd(cg, X64_XMM1, X64_XMM1);
+        x64_shr_ri(b, X64_RCX, 1);
+        x64_jmp(b, l_loop);
+        x64_bind(b, l_done);
+        v22_x_guard_finite(cg, X64_XMM3, X64_XMM5, fallback_lbl);
+        v22_x_guard_finite(cg, X64_XMM4, X64_XMM5, fallback_lbl);
+    }
+    /* the array needs n elements and the inner index restarts at 0 */
+    x64_test_rr(b, ng, ng);
+    x64_jcc(b, X64_CC_LE, fallback_lbl);
+    x64_cmp_rm(b, ng, ar, ARR_LEN_OFF);
+    x64_jcc(b, X64_CC_A, fallback_lbl);
+    x64_mov_rm(b, X64_R11, ar, ARR_DATA_OFF);
+    x64_movsd_mx(b, X64_RSP, t0, X64_XMM3); /* P */
+    x64_movsd_mx(b, X64_RSP, t1, X64_XMM4); /* Q */
+    x64_xor_rr(b, X64_RAX, X64_RAX); /* index = 0 */
+    x64_mov_rr(b, X64_RCX, ng);      /* count = n */
+    if (cg->vex) {
+        int l_vloop = x64_new_label(b), l_vdone = x64_new_label(b);
+        x64_vbroadcastsd_ym(b, X64_XMM1, X64_RSP, t0);
+        x64_vbroadcastsd_ym(b, X64_XMM2, X64_RSP, t1);
+        x64_cmp_ri(b, X64_RCX, 4);
+        x64_jcc(b, X64_CC_L, l_vdone);
+        x64_bind(b, l_vloop);
+        x64_vmovupd_ymr(b, X64_XMM0, X64_R11, X64_RAX, 3, 0);
+        if (cg->fma_ok) x64_vfmadd213pd(b, X64_XMM0, X64_XMM1, X64_XMM2);
+        else {
+            x64_vmulpd(b, X64_XMM0, X64_XMM0, X64_XMM1);
+            x64_vaddpd(b, X64_XMM0, X64_XMM0, X64_XMM2);
+        }
+        x64_vmovupd_mry(b, X64_R11, X64_RAX, 3, 0, X64_XMM0);
+        x64_add_ri(b, X64_RAX, 4);
+        x64_sub_ri(b, X64_RCX, 4);
+        x64_cmp_ri(b, X64_RCX, 4);
+        x64_jcc(b, X64_CC_GE, l_vloop);
+        x64_bind(b, l_vdone);
+        x64_vzeroupper(b);
+    }
+    /* scalar tail (also the whole loop on a non-AVX2 CPU) */
+    int l_sloop = x64_new_label(b), l_sdone = x64_new_label(b);
+    x64_test_rr(b, X64_RCX, X64_RCX);
+    x64_jcc(b, X64_CC_E, l_sdone);
+    x64_bind(b, l_sloop);
+    x64_movsd_xmi(b, X64_XMM0, X64_R11, X64_RAX, 3, 0);
+    v22_x_mulsd(cg, X64_XMM0, X64_XMM3);
+    v22_x_addsd(cg, X64_XMM0, X64_XMM4);
+    x64_movsd_mxi(b, X64_R11, X64_RAX, 3, 0, X64_XMM0);
+    x64_add_ri(b, X64_RAX, 1);
+    x64_sub_ri(b, X64_RCX, 1);
+    x64_jcc(b, X64_CC_NE, l_sloop);
+    x64_bind(b, l_sdone);
+    x64_mov_rr(b, ig, ng);
+    x64_mov_rr(b, ctrg, bndg);
+    x64_jmp(b, exit_lbl);
+}
+
+/* reps * (k * sum(a[0..n))) folded into one pass plus one multiply. */
+static void v22_emit_nested_reduce_hoist(V22Cg *cg, const V22Nested *m, int ctr_slot,
+                                         int bound_slot, int fallback_lbl, int exit_lbl) {
+    X64Buf *b = cg->b;
+    V22Info *A = cg->A;
+    int ig = v22_local_gpr(A, m->i_slot);
+    int ng = v22_local_gpr(A, m->n_slot);
+    int ctrg = v22_local_gpr(A, ctr_slot);
+    int bndg = v22_local_gpr(A, bound_slot);
+    int ar = v22_local_arr(A, m->arr_slot);
+    int sr = v22_local_xmm(A, m->s_slot);
+    int32_t t0 = cg->tmp32_off;
+    int l_empty = x64_new_label(b), l_done = x64_new_label(b), l_stail = x64_new_label(b);
+    /* trips -> xmm7 as double */
+    x64_mov_rr(b, X64_RCX, bndg);
+    x64_sub_rr(b, X64_RCX, ctrg);
+    if (cg->vex) x64_vcvtsi2sd(b, X64_XMM7, X64_XMM7, X64_RCX);
+    else x64_cvtsi2sd(b, X64_XMM7, X64_RCX);
+    /* guards: n <= 0 -> empty inner iterations; n > len or i != 0 -> fallback */
+    x64_test_rr(b, ng, ng);
+    x64_jcc(b, X64_CC_LE, l_empty);
+    x64_cmp_rm(b, ng, ar, ARR_LEN_OFF);
+    x64_jcc(b, X64_CC_A, fallback_lbl);
+    x64_mov_rm(b, X64_R11, ar, ARR_DATA_OFF);
+    x64_xor_rr(b, X64_RAX, X64_RAX);
+    x64_mov_rr(b, X64_RCX, ng);
+    if (cg->vex) {
+        int l_vloop = x64_new_label(b), l_vdone = x64_new_label(b);
+        x64_vxorpd(b, X64_XMM0, X64_XMM0, X64_XMM0);
+        x64_cmp_ri(b, X64_RCX, 4);
+        x64_jcc(b, X64_CC_L, l_vdone);
+        x64_bind(b, l_vloop);
+        x64_vmovupd_ymr(b, X64_XMM1, X64_R11, X64_RAX, 3, 0);
+        x64_vaddpd(b, X64_XMM0, X64_XMM0, X64_XMM1);
+        x64_add_ri(b, X64_RAX, 4);
+        x64_sub_ri(b, X64_RCX, 4);
+        x64_cmp_ri(b, X64_RCX, 4);
+        x64_jcc(b, X64_CC_GE, l_vloop);
+        x64_bind(b, l_vdone);
+        x64_vmovupd_my(b, X64_RSP, t0, X64_XMM0);
+        x64_vzeroupper(b);
+        x64_movsd_xm(b, X64_XMM0, X64_RSP, t0);
+        x64_movsd_xm(b, X64_XMM1, X64_RSP, t0 + 8);
+        x64_addsd(b, X64_XMM0, X64_XMM1);
+        x64_movsd_xm(b, X64_XMM1, X64_RSP, t0 + 16);
+        x64_addsd(b, X64_XMM0, X64_XMM1);
+        x64_movsd_xm(b, X64_XMM1, X64_RSP, t0 + 24);
+        x64_addsd(b, X64_XMM0, X64_XMM1);
+    } else {
+        x64_xorpd(b, X64_XMM0, X64_XMM0);
+    }
+    /* scalar tail */
+    x64_test_rr(b, X64_RCX, X64_RCX);
+    x64_jcc(b, X64_CC_E, l_stail);
+    int l_sloop = x64_new_label(b);
+    x64_bind(b, l_sloop);
+    x64_movsd_xmi(b, X64_XMM1, X64_R11, X64_RAX, 3, 0);
+    v22_x_addsd(cg, X64_XMM0, X64_XMM1);
+    x64_add_ri(b, X64_RAX, 1);
+    x64_sub_ri(b, X64_RCX, 1);
+    x64_jcc(b, X64_CC_NE, l_sloop);
+    x64_bind(b, l_stail);
+    /* delta *= k * trips */
+    if (m->k_bits != 0x3FF0000000000000ULL) {
+        v22_x_load_const(cg, X64_XMM1, m->k_bits);
+        v22_x_mulsd(cg, X64_XMM0, X64_XMM1);
+    }
+    v22_x_mulsd(cg, X64_XMM0, X64_XMM7);
+    v22_x_guard_finite(cg, X64_XMM0, X64_XMM2, fallback_lbl);
+    v22_x_addsd(cg, sr, X64_XMM0);
+    x64_bind(b, l_done);
+    x64_mov_rr(b, ig, ng);
+    x64_mov_rr(b, ctrg, bndg);
+    x64_jmp(b, exit_lbl);
+    x64_bind(b, l_empty);
+    x64_xor_rr(b, ig, ig);
+    x64_mov_rr(b, ctrg, bndg);
+    x64_jmp(b, exit_lbl);
+}
+
+/* Compile the loop enclosing [outer_start, outer_end) as one collapsed blob:
+ * a repeated nested affine map or a repeated nested reduction.  Returns 1 and
+ * appends the blob (same prologue/epilogue label contract as v22_emit_loop)
+ * when it applies and reassociation is allowed; returns 0 without emitting
+ * anything otherwise. */
+int v22_emit_nested_collapse(const V22LoopEnv *env, uint32_t outer_start, uint32_t outer_end,
+                             NumLoopCodegen *cg0, int *out_max_depth) {
+    if (!env || !cg0 || !cg0->b || !env->allow_reassoc) return 0;
+    V22Info *A = (V22Info *)xcalloc(1, sizeof(V22Info));
+    char *err = NULL;
+    int ok = 0;
+    V22Nested m;
+    memset(&m, 0, sizeof(m));
+    if (!v22_analyze(env, outer_start, outer_end, A, &err)) goto done;
+    v22_bce_prepass(A);
+    if (A->bce_ok || A->f32_mode) goto done;
+    int ri = 0, sa = 0, sb = 0, lt = 0;
+    if (!v22_canon_header(A, &ri, &sa, &sb, &lt) || !lt) goto done;
+    if (!v22_tail_inc_pattern(A, sa)) goto done;
+    int bstart = ri + 4, blen = (A->ninsns - 5) - bstart;
+    if (blen <= 0) goto done;
+    int is_map = v22_match_nested_map(env, A, bstart, blen, sa, &m);
+    if (!is_map && !v22_match_nested_reduce(env, A, bstart, blen, sa, &m)) goto done;
+    /* the outer loop may only touch the counter, the inner index, the bound,
+     * the array and (for reductions) the accumulator */
+    for (int k = 0; k < A->ninsns; k++) {
+        const V22Insn *in = &A->insns[k];
+        if (in->op == OP_STORE_LOCAL) {
+            int sl = (int)in->a;
+            if (sl != sa && sl != m.i_slot && sl != m.s_slot) goto done;
+        }
+    }
+    {
+        V22Cg cg;
+        memset(&cg, 0, sizeof(cg));
+        cg.env = env;
+        cg.A = A;
+        cg.b = cg0->b;
+        cg.reg_vm = cg0->reg_vm;
+        cg.reg_loc = cg0->reg_locals;
+        cg.reg_st = cg0->reg_stack;
+        cg.tier = cg0->cpu_tier >= COSMIC_CPU_V1 ? cg0->cpu_tier : COSMIC_CPU_V1;
+        if (cg.tier > COSMIC_CPU_V2A) cg.tier = COSMIC_CPU_V2A;
+        cg.vex = cg.tier >= COSMIC_CPU_V2;
+        cg.fma_ok = cg0->allow_fma && cg.tier >= COSMIC_CPU_V2A;
+        cg.stk3 = (cg.reg_loc == X64_R12) ? X64_R14 : X64_R12;
+        cg.tmp32_off = 160;
+        cg.frame_bytes = 192;
+        cg.fail_lbl = x64_new_label(cg.b);
+        int exit_lbl = x64_new_label(cg.b);
+        if (getenv("COSMIC_V22_DEBUG"))
+            fprintf(stderr, "[v22] nested collapse kind=%d outer=%u..%u\n", m.kind, outer_start,
+                    outer_end);
+        v22_emit_prologue(&cg, NULL);
+        if (is_map) v22_emit_nested_map_collapse(&cg, &m, sa, sb, cg.fail_lbl, exit_lbl);
+        else v22_emit_nested_reduce_hoist(&cg, &m, sa, sb, cg.fail_lbl, exit_lbl);
+        x64_bind(cg.b, exit_lbl);
+        v22_store_locals(&cg);
+        v22_sync_sp(&cg);
+        x64_mov_mi64(cg.b, cg.reg_vm, OFF_VM_PC,
+                     (int64_t)A->exits[A->insns[ri + 3].exit_idx].target);
+        v22_leave(&cg, cg0->label_exit_dispatch);
+        x64_bind(cg.b, cg.fail_lbl);
+        v22_leave(&cg, cg0->label_guard_fail);
+        if (out_max_depth) *out_max_depth = A->max_depth;
+        ok = 1;
+    }
+done:
+    if (A->insns) free(A->insns);
+    free(A);
+    return ok;
+}
 int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
                   NumLoopCodegen *cg0, int *out_max_depth) {
     if (!env || !cg0 || !cg0->b) return 0;
@@ -2712,6 +3689,13 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
     int *skip = NULL;
     if (!v22_analyze(env, start, end, A, &err)) goto done;
     v22_bce_prepass(A);
+    /* The generic emitter only handles a single loop; a region that contains an
+     * inner backedge would leave the nested loop's exits unbound.  Nested loops
+     * are compiled as their own regions (or, with #%reassoc, collapsed first). */
+    for (int i = 0; i < A->ninsns - 1; i++) {
+        const V22Insn *in = &A->insns[i];
+        if (v22_is_jump(in->op) && in->target_idx >= 0 && in->target_idx <= i) goto done;
+    }
     /* stack-bank capacity check before emitting anything */
     for (int i = 0; i < A->ninsns; i++) {
         const V22Insn *in = &A->insns[i];
@@ -2763,7 +3747,8 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
     cg.stk3 = (cg.reg_loc == X64_R12) ? X64_R14 : X64_R12;
     cg.nconsts = cg.nconsts;
     for (int k = 0; k < cg.nconsts; k++) cg.pool_off[k] = 160 + k * 16;
-    cg.frame_bytes = 160 + cg.nconsts * 16;
+    cg.tmp32_off = 160 + cg.nconsts * 16;
+    cg.frame_bytes = cg.tmp32_off + 32;
     cg.loop_start = x64_new_label(cg.b);
     cg.fail_lbl = x64_new_label(cg.b);
     deopt_lbl = (int *)xmalloc((size_t)A->ninsns * sizeof(int));
@@ -2778,120 +3763,7 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
     ins_lbl[0] = cg.loop_start;
 
     X64Buf *b = cg.b;
-    /* ---- prologue ---- */
-    x64_push(b, X64_RBP);
-    x64_push(b, X64_RSI);
-    x64_push(b, X64_RDI);
-    x64_push(b, X64_R12);
-    x64_push(b, X64_R15);
-    x64_push(b, cg.stk3);
-    x64_sub_ri(b, X64_RSP, cg.frame_bytes);
-    for (int r = 6; r <= 15; r++) x64_movdqu_store(b, X64_RSP, (r - 6) * 16, r);
-    /* constant pool */
-    for (int k = 0; k < cg.nconsts; k++) {
-        x64_mov_abs(b, X64_RAX, bits_list[k]);
-        x64_mov_mr(b, X64_RSP, cg.pool_off[k], X64_RAX);
-    }
-    /* frame + locals + stack guards */
-    x64_mov_rm32(b, X64_RAX, cg.reg_vm, OFF_VM_NFRAMES);
-    x64_cmp_ri(b, X64_RAX, 1);
-    x64_jcc(b, X64_CC_L, cg.fail_lbl);
-    x64_sub_ri(b, X64_RAX, 1);
-    x64_mov_ri32(b, X64_RCX, (int32_t)FRAME_SIZE);
-    x64_imul_rr(b, X64_RAX, X64_RCX);
-    x64_mov_rm(b, X64_RCX, cg.reg_vm, OFF_VM_FRAMES);
-    x64_add_rr(b, X64_RAX, X64_RCX);
-    x64_mov_rm32(b, X64_RCX, X64_RAX, OFF_FRAME_NLOC);
-    x64_cmp_ri(b, X64_RCX, A->max_slot_used);
-    x64_jcc(b, X64_CC_LE, cg.fail_lbl);
-    x64_mov_rm(b, cg.reg_loc, X64_RAX, OFF_FRAME_LOC);
-    x64_mov_rm32(b, X64_RAX, cg.reg_vm, OFF_VM_SP);
-    x64_add_ri(b, X64_RAX, A->max_depth + 2);
-    x64_mov_rm32(b, X64_RCX, cg.reg_vm, OFF_VM_STACKCAP);
-    x64_cmp_rr(b, X64_RAX, X64_RCX);
-    x64_jcc(b, X64_CC_G, cg.fail_lbl);
-    x64_mov_rm(b, X64_RDX, cg.reg_vm, OFF_VM_STACK);
-    x64_mov_rm32(b, X64_RAX, cg.reg_vm, OFF_VM_SP);
-    x64_mov_rr(b, X64_RCX, X64_RAX);
-    x64_add_rr(b, X64_RAX, X64_RCX);
-    x64_add_rr(b, X64_RAX, X64_RCX);
-    x64_shl_ri(b, X64_RAX, 3);
-    x64_add_rr(b, X64_RDX, X64_RAX);
-    x64_mov_rr(b, cg.reg_st, X64_RDX);
-    /* load locals */
-    for (int s = 0; s < V22_MAX_SLOTS; s++) {
-        V22Local *L = &A->slots[s];
-        if (!L->used) continue;
-        int32_t d = s * VSIZE;
-        if (L->type == VT_INT) {
-            x64_mov_rm32(b, X64_RAX, cg.reg_loc, d + VTAG_OFF);
-            x64_cmp_ri(b, X64_RAX, V_INT);
-            x64_jcc(b, X64_CC_NE, cg.fail_lbl);
-            x64_mov_rm(b, v22_local_gpr(A, s), cg.reg_loc, d + VDATA_OFF);
-        } else if (L->type == VT_F64) {
-            x64_mov_rm32(b, X64_RAX, cg.reg_loc, d + VTAG_OFF);
-            x64_cmp_ri(b, X64_RAX, V_FLOAT);
-            x64_jcc(b, X64_CC_NE, cg.fail_lbl);
-            if (cg.vex) x64_vmovsd_xm(b, v22_local_xmm(A, s), cg.reg_loc, d + VDATA_OFF);
-            else x64_movsd_xm(b, v22_local_xmm(A, s), cg.reg_loc, d + VDATA_OFF);
-        } else if (L->type == VT_F32) {
-            x64_mov_rm32(b, X64_RAX, cg.reg_loc, d + VTAG_OFF);
-            x64_cmp_ri(b, X64_RAX, V_FLOAT);
-            x64_jcc(b, X64_CC_NE, cg.fail_lbl);
-            if (cg.vex) {
-                x64_vmovsd_xm(b, X64_XMM6, cg.reg_loc, d + VDATA_OFF);
-                x64_vcvtsd2ss(b, v22_local_xmm(A, s), X64_XMM6, X64_XMM6);
-            } else {
-                x64_movsd_xm(b, X64_XMM6, cg.reg_loc, d + VDATA_OFF);
-                x64_cvtsd2ss(b, v22_local_xmm(A, s), X64_XMM6);
-            }
-        } else if (L->type == VT_ANY) {
-            int is_int_lbl = x64_new_label(b), done_lbl = x64_new_label(b);
-            int lx = v22_local_xmm(A, s);
-            x64_mov_rm32(b, X64_RAX, cg.reg_loc, d + VTAG_OFF);
-            x64_cmp_ri(b, X64_RAX, V_INT);
-            x64_jcc(b, X64_CC_E, is_int_lbl);
-            x64_cmp_ri(b, X64_RAX, V_FLOAT);
-            x64_jcc(b, X64_CC_NE, cg.fail_lbl);
-            if (cg.vex) x64_vmovsd_xm(b, lx, cg.reg_loc, d + VDATA_OFF);
-            else x64_movsd_xm(b, lx, cg.reg_loc, d + VDATA_OFF);
-            x64_jmp(b, done_lbl);
-            x64_bind(b, is_int_lbl);
-            x64_mov_rm(b, X64_R11, cg.reg_loc, d + VDATA_OFF);
-            if (cg.vex) x64_vcvtsi2sd(b, lx, lx, X64_R11);
-            else x64_cvtsi2sd(b, lx, X64_R11);
-            x64_bind(b, done_lbl);
-        } else { /* VT_ARR */
-            x64_mov_rm32(b, X64_RAX, cg.reg_loc, d + VTAG_OFF);
-            x64_cmp_ri(b, X64_RAX, V_ARRAY);
-            x64_jcc(b, X64_CC_NE, cg.fail_lbl);
-            int ar = v22_local_arr(A, s);
-            x64_mov_rm(b, ar, cg.reg_loc, d + VDATA_OFF);
-            x64_mov_rm(b, X64_R11, ar, ARR_DATA_OFF);
-            x64_test_rr(b, X64_R11, X64_R11);
-            x64_jcc(b, X64_CC_E, cg.fail_lbl);
-        }
-    }
-    /* bounds-check version entry guard */
-    if (A->bce_ok) {
-        int ig = v22_local_gpr(A, A->bce_ind_slot);
-        int ng = v22_local_gpr(A, A->bce_bound_slot);
-        x64_test_rr(b, ig, ig);
-        x64_jcc(b, X64_CC_S, cg.fail_lbl);
-        for (int k = 0; k < A->bce_narrays; k++) {
-            int ar = v22_local_arr(A, A->bce_arrays[k]);
-            x64_cmp_rm(b, ng, ar, ARR_LEN_OFF);
-            x64_jcc(b, X64_CC_A, cg.fail_lbl);
-        }
-        /* all array slots keep only the data pointer inside the loop */
-        for (int s = 0; s < V22_MAX_SLOTS; s++) {
-            if (A->slots[s].used && A->slots[s].type == VT_ARR) {
-                int ar = v22_local_arr(A, s);
-                x64_mov_rm(b, ar, ar, ARR_DATA_OFF);
-            }
-        }
-        cg.arr_cached = 1;
-    }
+    v22_emit_prologue(&cg, bits_list);
 
     /* Rotate canonical top-tested loops so each iteration has one conditional
      * back-branch instead of a header branch plus an unconditional backedge. */
@@ -2962,7 +3834,31 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
             int bstart = rot_ri + 4;
             int blen = (A->ninsns - 5) - bstart;
             int kind = 0, f32 = 0, s = -1, arr = -1, idx = -1, kidx = -1, mlen = 0;
-            if (blen > 0 &&
+            int marr = -1, midx = -1, mkidx = -1, mkcidx = -1, mlen2 = 0;
+            int ds = -1, dc = 0, mlen3 = 0;
+            uint64_t aff_k = 0, aff_c = 0;
+            int aff_x = -1;
+            int dstart = bstart;
+            while (dstart < A->ninsns - 5 &&
+                   (A->insns[dstart].op == OP_NOP || A->insns[dstart].op == OP_MATH_MODE))
+                dstart++;
+            if (blen > 0 && cg.arr_cached && cg.vex &&
+                v22_match_map_loop(A, bstart, &marr, &midx, &mkidx, &mkcidx, &mlen2) &&
+                mlen2 == blen) {
+                v22_emit_vec_map(&cg, midx, rot_b, marr, mkidx, mkcidx, rot_body_lbl, rot_exit_lbl);
+            } else if (blen > 0 && env->allow_reassoc && rot_a != rot_b &&
+                       A->insns[rot_ri + 2].op == OP_LT &&
+                       A->insns[rot_ri + 3].op == OP_JMP_IF_FALSE &&
+                       v22_match_affine_loop(env, A, bstart, blen, rot_a, &aff_k, &aff_c,
+                                             &aff_x)) {
+                v22_emit_affine_closed_form(&cg, aff_x, rot_a, rot_b, aff_k, aff_c, rot_body_lbl,
+                                            rot_exit_lbl);
+            } else if (blen > 0 && dstart + 15 == bstart + blen &&
+                       v22_match_bitzero_diamond_loop(A, dstart, rot_a, &ds, &dc, &mlen3) &&
+                       mlen3 == 15) {
+                v22_emit_bitzero_diamond_unroll(&cg, ds, rot_a, dstart, dc, rot_b,
+                                                rot_body_lbl, rot_exit_lbl);
+            } else if (blen > 0 &&
                 v22_match_fast_reduce(A, bstart, &kind, &f32, &s, &arr, &idx, &kidx, &mlen) &&
                 mlen == blen) {
                 if (env->allow_reassoc)

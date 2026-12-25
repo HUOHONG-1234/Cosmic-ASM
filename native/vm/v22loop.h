@@ -47,4 +47,13 @@ typedef struct V22LoopEnv {
 int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
                   NumLoopCodegen *cg, int *out_max_depth);
 
+/* v22.2 reassociation-only closed forms.  Given an inner loop, look for the
+ * enclosing loop and, when it is a repeated inner affine map or a repeated
+ * inner reduction, emit one blob for the whole outer loop (same prologue /
+ * epilogue label contract).  Returns 1 when emitted, 0 with no code emitted
+ * otherwise (unsupported shape, nested bounds check, or reassoc disabled). */
+int v22_emit_nested_collapse(const V22LoopEnv *env, uint32_t outer_start, uint32_t outer_end,
+                             NumLoopCodegen *cg, int *out_max_depth);
+
+
 #endif

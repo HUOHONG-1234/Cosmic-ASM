@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Cosmic GUI form (.cgui)",
+  "type": "object",
+  "required": ["form_version", "controls"],
+  "additionalProperties": true,
+  "properties": {
+    "form_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Form format version (only 1 is supported)."
+    },
+    "name": {
+      "type": "string",
+      "description": "Form identifier used by the runtime."
+    },
+    "title": {
+      "type": "string",
+      "description": "Window title."
+    },
+    "width": {
+      "type": "integer",
+      "minimum": 80,
+      "default": 480
+    },
+    "height": {
+      "type": "integer",
+      "minimum": 60,
+      "default": 320
+    },
+    "controls": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/control" }
+    }
+  },
+  "definitions": {
+    "control": {
+      "type": "object",
+      "required": ["id", "type", "x", "y", "width", "height"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Control id, read/written with gui_get / gui_set."
+        },
+        "type": {
+          "enum": ["label", "button", "textbox", "checkbox"],
+          "description": "Control kind."
+        },
+        "text": {
+          "type": "string",
+          "description": "Caption or initial value."
+        },
+        "x": { "type": "integer" },
+        "y": { "type": "integer" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "on_click": {
+          "type": "string",
+          "description": "Cosmic function called when the control is activated."
+        },
+        "on_change": {
+          "type": "string",
+          "description": "Cosmic function called when the value changes."
+        }
+      }
+    }
+  }
+}

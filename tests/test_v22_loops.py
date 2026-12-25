@@ -15,6 +15,11 @@ def run(cmd):
     return subprocess.run([str(c) for c in cmd], capture_output=True, cwd=ROOT)
 
 
+def native_aot_available() -> bool:
+    """The x64 AOT backend emits PE on Windows and ELF on Linux."""
+    return sys.platform == "win32" or sys.platform.startswith("linux")
+
+
 def out_text(r) -> str:
     return r.stdout.decode("utf-8", "replace")
 
@@ -31,7 +36,7 @@ def _run_backends(tmp_path: Path, name: str, src_text: str, *, optin: bool = Fal
     rj = run([COSMIC, "run", src, "--no-cache", "--jit-threshold", "1", "-O2"])
     assert rj.returncode == 0, err_text(rj)
     outs = [out_text(ri).strip().splitlines(), out_text(rj).strip().splitlines()]
-    if sys.platform == "win32":
+    if native_aot_available():
         exe = tmp_path / f"{name}.exe"
         rb = run([COSMIC, "build", src, "--x64", "-O2", "-q", "-o", exe])
         assert rb.returncode == 0, err_text(rb)
@@ -219,3 +224,140 @@ def test_f32_reduction_optin_reassociation(tmp_path):
     for line in outs_opt[1:]:
         got = float(line[0])
         assert abs(got - base) <= 1e-4 * max(1.0, abs(base)), (got, base)
+
+CLOSED_FORM_SRC = """#%math = float64
+{extra}function leaf(x, y)
+{{
+    return x * 1.0000001 + y
+}}
+function spin(n)
+{{
+    let x = 1.0
+    let i = 0
+    while (i < n)
+    {{
+        set x = x * 1.0000001 + 0.0000001
+        set i = i + 1
+    }}
+    return x
+}}
+function spin_linear(n)
+{{
+    let x = 1.0
+    let i = 0
+    while (i < n)
+    {{
+        set x = x + 0.5
+        set i = i + 1
+    }}
+    return x
+}}
+function spin_leaf(n)
+{{
+    let x = 1.0
+    let i = 0
+    while (i < n)
+    {{
+        set x = leaf(x, 0.0000001)
+        set i = i + 1
+    }}
+    return x
+}}
+function spin_overflow(n)
+{{
+    let x = 1.0
+    let i = 0
+    while (i < n)
+    {{
+        set x = x * 1e300 + 1e300
+        set i = i + 1
+    }}
+    return x
+}}
+function fill(n)
+{{
+    let a = array_fill(n, 0.0)
+    let i = 0
+    while (i < n)
+    {{
+        set a[i] = (i + 1) * 0.5
+        set i = i + 1
+    }}
+    return a
+}}
+function rmap(a, n, reps)
+{{
+    let s = 0.0
+    let r = 0
+    while (r < reps)
+    {{
+        let i = 0
+        while (i < n)
+        {{
+            set a[i] = a[i] * 1.5 + 0.25
+            set i = i + 1
+        }}
+        set r = r + 1
+    }}
+    return s
+}}
+function rdot(a, n, reps)
+{{
+    let s = 1.0
+    let r = 0
+    while (r < reps)
+    {{
+        let i = 0
+        while (i < n)
+        {{
+            set s = s + a[i] * 1.5
+            set i = i + 1
+        }}
+        set r = r + 1
+    }}
+    return s
+}}
+array a = fill(64)
+print(spin(1000))
+print(spin(0))
+print(spin(1))
+print(spin_linear(7))
+print(spin_leaf(1000))
+print(spin_overflow(3))
+print(rmap(a, 64, 5))
+print(a[0])
+print(a[63])
+print(rdot(a, 64, 5))
+print(rdot(a, 0, 5))
+print(rmap(a, 64, 0))
+"""
+
+
+def test_closed_form_loops_optin(tmp_path):
+    """#%reassoc enables the affine / nested-map / nested-reduction closed forms."""
+    outs = _run_backends(tmp_path, "closed",
+                         CLOSED_FORM_SRC.format(extra="#%reassoc = on\n#%fma = on\n"),
+                         optin=True)
+    vi = [float(x) for x in outs[0]]
+    for other in outs[1:]:
+        vo = [float(x) for x in other]
+        assert len(vo) == len(vi)
+        for x, y in zip(vi, vo):
+            if x != x or y != y or abs(x) == float("inf") or abs(y) == float("inf"):
+                assert str(x) == str(y), (x, y)
+                continue
+            assert abs(x - y) <= 1e-4 * max(1.0, abs(x)), (x, y)
+    # exact cases: spin(0), spin_linear(7), overflow, zero-rep / zero-trip loops
+    assert vi[1] == 1.0 and abs(vi[2] - 1.0000002) < 1e-12 and vi[3] == 4.5
+    assert vi[5] == float("inf")
+    assert vi[6] == 0.0 and vi[11] == 0.0 and vi[10] == 1.0
+    # a[0] after 5 affine maps: 0.5 -> 1.5*0.5+0.25 -> ... closed form
+    assert abs(vi[7] - (0.5 * 1.5 ** 5 + 0.25 * (1.5 ** 5 - 1) / 0.5)) < 1e-9
+
+
+def test_closed_form_needs_reassoc(tmp_path):
+    """Default mode must never take the closed form: parity with the interpreter."""
+    outs = _run_backends(tmp_path, "closed_ieee", CLOSED_FORM_SRC.format(extra=""))
+    assert outs[0] == outs[1]
+    if len(outs) == 3:
+        assert outs[0] == outs[2]

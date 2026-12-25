@@ -108,7 +108,37 @@ typedef struct {
     int reassoc_on;
     /* v21: #%tolerant = on|php (CBC_FLAG_TOLERANT): PHP-style warnings + fallbacks */
     int tolerant;
+    /* v22.2: collected #export declarations (never emitted into CBC2) */
+    FrontExports *exports;
 } Compiler;
+
+void front_exports_free(FrontExports *ex) {
+    if (!ex) return;
+    for (int i = 0; i < ex->n; i++) {
+        free(ex->v[i].name);
+        free(ex->v[i].params);
+        free(ex->v[i].ret);
+        free(ex->v[i].export_name);
+    }
+    free(ex->v);
+    ex->v = NULL;
+    ex->n = ex->cap = 0;
+}
+
+void front_exports_add(FrontExports *ex, const char *name, const char *params,
+                       const char *ret, const char *export_name, int line) {
+    if (!ex) return;
+    if (ex->n == ex->cap) {
+        ex->cap = ex->cap ? ex->cap * 2 : 8;
+        ex->v = (CosmicExport *)xrealloc(ex->v, (size_t)ex->cap * sizeof(ex->v[0]));
+    }
+    CosmicExport *e = &ex->v[ex->n++];
+    e->name = xstrdup(name ? name : "");
+    e->params = xstrdup(params ? params : "");
+    e->ret = xstrdup(ret ? ret : "INT");
+    e->export_name = xstrdup(export_name ? export_name : (name ? name : ""));
+    e->line = line;
+}
 
 /* v18.1: #%fma = on is a file-level flag like strict; scan the source lines
  * before compilation so forward declarations work regardless of order. */
@@ -2438,6 +2468,49 @@ static void compile_statement_top(Compiler *c, const Line *ln) {
         if (str_ieq(line, "execute") || str_ieq(line, "math") || str_ieq(line, "atom") || str_ieq(line, "dll")) return;
         if (str_ieq(line, "gui")) { c->caps |= CAP_GUI; return; }
         if (str_starts_ci(line, "link")) return;
+        if (str_starts_ci(line, "export")) {
+            /* v22.2: #export <fn> (TYPES) -> TYPE [as SYM]; recorded only,
+             * never emitted into CBC2 (interpreter/VM unchanged). */
+            const char *p = line + 6;
+            while (*p == ' ') p++;
+            const char *ns = p;
+            while (ep_ident_char(*p)) p++;
+            if (p == ns) { comp_error(c, line_no, "invalid export declaration"); return; }
+            char *name = xstrndup(ns, (size_t)(p - ns));
+            for (char *q = name; *q; q++) *q = (char)tolower((unsigned char)*q);
+            while (*p == ' ') p++;
+            size_t next = 0;
+            char *params = p[0] == '(' ? extract_parens(p, 0, &next) : NULL;
+            if (!params) { comp_error(c, line_no, "invalid export declaration"); free(name); return; }
+            p += next;
+            while (*p == ' ') p++;
+            if (!(p[0] == '-' && p[1] == '>')) {
+                comp_error(c, line_no, "invalid export declaration");
+                free(name); free(params);
+                return;
+            }
+            p += 2;
+            while (*p == ' ') p++;
+            const char *rs = p;
+            while (ep_ident_char(*p)) p++;
+            char *ret = xstrndup(rs, (size_t)(p - rs));
+            for (char *q = ret; *q; q++) *q = (char)toupper((unsigned char)*q);
+            while (*p == ' ') p++;
+            char *sym = NULL;
+            if (str_starts_ci(p, "as")) {
+                p += 2;
+                while (*p == ' ') p++;
+                const char *ss = p;
+                while (ep_ident_char(*p)) p++;
+                if (p > ss) sym = xstrndup(ss, (size_t)(p - ss));
+            }
+            if (!sym) sym = xstrdup(name);
+            char *up = xstrdup(params);
+            for (char *q = up; *q; q++) *q = (char)toupper((unsigned char)*q);
+            if (c->exports) front_exports_add(c->exports, name, up, ret, sym, line_no);
+            free(up); free(params); free(name); free(ret); free(sym);
+            return;
+        }
         if (str_starts_ci(line, "extern")) {
             if (c->strict) { comp_error(c, line_no, "strict: extern is forbidden"); return; }
             const char *p = line + 6;
@@ -3511,10 +3584,88 @@ static int scan_strict_source(const LineList *ll, int *out_val, int *bad_line) {
     return 0;
 }
 
-int cosmic_compile_source(const char *source, const char *path, unsigned char **out, size_t *outlen, FrontDiag *diag) {
+/* v22.2: #export signature validation (C-ABI scalar types only). */
+static int export_type_valid(const char *t) {
+    static const char *const ok[] = {
+        "VOID", "INT", "INT64", "I64", "INT32", "I32", "UINT", "UINT64", "U64",
+        "UINT32", "U32", "BOOL", "DOUBLE", "FLOAT", "FLOAT32", "F32", "STR",
+        "LPCSTR", "PTR", "PTR64", NULL
+    };
+    for (int i = 0; ok[i]; i++) if (str_ieq(t, ok[i])) return 1;
+    return 0;
+}
+
+static int export_params_valid(const char *params, int *count_out) {
+    int count = 0;
+    const char *p = params ? params : "";
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end > start) {
+            char t[32];
+            size_t n = (size_t)(end - start);
+            if (n >= sizeof(t)) return 0;
+            memcpy(t, start, n);
+            t[n] = 0;
+            if (!export_type_valid(t) || str_ieq(t, "VOID")) return 0;
+            count++;
+        }
+        if (*p != ',') break;
+        p++;
+    }
+    *count_out = count;
+    return 1;
+}
+
+static void validate_exports(Compiler *c, FrontExports *ex) {
+    for (int i = 0; i < ex->n && !c->error; i++) {
+        CosmicExport *e = &ex->v[i];
+        if (!export_type_valid(e->ret)) {
+            comp_error(c, e->line, "export: unknown return type '%s'", e->ret);
+            return;
+        }
+        if (str_ieq(e->ret, "STR") || str_ieq(e->ret, "LPCSTR")) {
+            /* allowed: returns a borrowed UTF-8 pointer valid until the next call */
+        }
+        int want = 0;
+        if (!export_params_valid(e->params, &want)) {
+            comp_error(c, e->line, "export: invalid parameter type list (%s)", e->params);
+            return;
+        }
+        int fi = -1;
+        for (int k = 0; k < c->nfuncs; k++)
+            if (str_ieq(c->funcs[k].name, e->name)) { fi = k; break; }
+        if (fi < 0) {
+            comp_error(c, e->line, "export: unknown function '%s'", e->name);
+            return;
+        }
+        if ((int)c->funcs[fi].argc != want) {
+            comp_error(c, e->line, "export: '%s' takes %u argument(s), signature has %d",
+                       e->name, c->funcs[fi].argc, want);
+            return;
+        }
+        for (int k = 0; k < i; k++) {
+            if (str_ieq(ex->v[k].export_name, e->export_name)) {
+                comp_error(c, e->line, "export: duplicate symbol '%s'", e->export_name);
+                return;
+            }
+            if (str_ieq(ex->v[k].name, e->name)) {
+                comp_error(c, e->line, "export: '%s' is exported twice", e->name);
+                return;
+            }
+        }
+    }
+}
+
+static int compile_source_impl(const char *source, const char *path, unsigned char **out,
+                               size_t *outlen, FrontDiag *diag, FrontExports *exports) {
     (void)path;
     Compiler c;
     memset(&c, 0, sizeof(c));
+    c.exports = exports;
     c.lines = split_lines(source);
     c.default_mode = MATH_FLOAT64;
     c.expr_mode = MATH_FLOAT64;
@@ -3538,6 +3689,7 @@ int cosmic_compile_source(const char *source, const char *path, unsigned char **
         return -1;
     }
     compile_top_sequence(&c, 0);
+    if (!c.error && exports) validate_exports(&c, exports);
     if (!c.error && c.strict) strict_verify_globals(&c);
     int rc = -1;
     g_last_opt_ms = 0; g_last_ser_ms = 0;
@@ -3577,6 +3729,16 @@ int cosmic_compile_source(const char *source, const char *path, unsigned char **
     return rc;
 }
 
+int cosmic_compile_source(const char *source, const char *path, unsigned char **out,
+                          size_t *outlen, FrontDiag *diag) {
+    return compile_source_impl(source, path, out, outlen, diag, NULL);
+}
+
+int cosmic_compile_source_exports(const char *source, const char *path, unsigned char **out,
+                                  size_t *outlen, FrontDiag *diag, FrontExports *exports) {
+    return compile_source_impl(source, path, out, outlen, diag, exports);
+}
+
 int cosmic_compile_path(const char *path, unsigned char **out, size_t *outlen, FrontDiag *diag) {
     char *loaded = front_load_source(path, diag);
     if (!loaded) return -1;
@@ -3584,6 +3746,18 @@ int cosmic_compile_path(const char *path, unsigned char **out, size_t *outlen, F
     free(loaded);
     if (!expanded) return -1;
     int rc = cosmic_compile_source(expanded, path, out, outlen, diag);
+    free(expanded);
+    return rc;
+}
+
+int cosmic_compile_path_exports(const char *path, unsigned char **out, size_t *outlen,
+                                FrontDiag *diag, FrontExports *exports) {
+    char *loaded = front_load_source(path, diag);
+    if (!loaded) return -1;
+    char *expanded = front_expand_hop(loaded, diag);
+    free(loaded);
+    if (!expanded) return -1;
+    int rc = compile_source_impl(expanded, path, out, outlen, diag, exports);
     free(expanded);
     return rc;
 }

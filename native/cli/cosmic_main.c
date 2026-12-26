@@ -69,8 +69,8 @@ static int parse_cpu_flag(const char *value, int *tier_out) {
     return 0;
 }
 
-#define COSMIC_VERSION "6.0.0"
-#define COSMIC_CODENAME "Nyx"
+#define COSMIC_VERSION "6.6.0"
+#define COSMIC_CODENAME "Silent Sinner in Red"
 
 /* ---------- terminal colours (TTY only, disabled by --no-color or NO_COLOR) ---------- */
 static int stream_is_tty(FILE *f) {

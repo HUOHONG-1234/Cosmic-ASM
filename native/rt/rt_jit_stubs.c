@@ -31,4 +31,6 @@ void vm_jit_configure(Vm *vm, int enabled, int threshold, int stats) {
 
 void vm_jit_free(Vm *vm) { (void)vm; }
 
+void vm_jit_clone_config(Vm *dst, const Vm *src) { (void)dst; (void)src; }
+
 void vm_jit_report(Vm *vm) { (void)vm; }

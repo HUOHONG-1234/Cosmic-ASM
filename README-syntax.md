@@ -164,6 +164,29 @@
   - [Linux x86-64 ELF AOT](#linux-x86-64-elf-aot)
   - [编辑器：VS Code 插件](#编辑器vs-code-插件)
   - [v22.2 测试与验证](#v222-测试与验证)
+- [v22.3 — Invisible Full Moon：并发修包、向量化收尾与自研 HTTPS](#v223--invisible-full-moon并发修包向量化收尾与自研-https)
+  - [task worker 继承 JIT](#task-worker-继承-jit)
+  - [去分支与 branch 向量化](#去分支与-branch-向量化)
+  - [f32 归约向量化](#f32-归约向量化)
+  - [matmul 寄存器分块与 `#%threads`](#matmul-寄存器分块与-threads)
+  - [自研 HTTPS：TLS 1.3 + X.509 验链](#自研-httpstls-13--x509-验链)
+  - [侧信道缓解与限制](#侧信道缓解与限制)
+  - [v22.3 测试与验证](#v223-测试与验证)
+- [v22.4 — Superego：开关分家与浮点数值家族（6.5.0）](#v224--superego开关分家与浮点数值家族650)
+  - [开关分家：`#%reassoc` 与 `#%fold`](#开关分家reassoc-与-fold)
+  - [浮点数值循环家族](#浮点数值循环家族)
+  - [f32 全链路向量化](#f32-全链路向量化)
+  - [matrix_vec_mul（GEMV）](#matrix_vec_mulgemv)
+  - [与 MSVC 优化全开的对比（v22.4 实测）](#与-msvc-优化全开的对比v224-实测)
+  - [对比 GCC（v22.4 实测）](#对比-gccv224-实测)
+  - [v22.4 测试与验证](#v224-测试与验证)
+- [v22.5 — Silent Sinner in Red：把 matmul 追回 NumPy（6.6.0）](#v225--silent-sinner-in-red把-matmul-追回-numpy660)
+  - [线程池：hybrid wait + 自适应线程数 + 持久打包缓冲](#线程池hybrid-wait--自适应线程数--持久打包缓冲)
+  - [分块参数：NC 64 → 512（打包冗余）](#分块参数nc-64--512打包冗余)
+  - [同语义双栏记分：`numpy_strict` 与 `--gate`](#同语义双栏记分numpy_strict-与---gate)
+  - [`#%fastfloat = on|off`](#fastfloat--onoff)
+  - [对手复测（v22.5）](#对手复测v225)
+  - [v22.5 测试与验证](#v225-测试与验证)
 ---
 
 # Cosmic ASM 完整语法参考
@@ -4089,15 +4112,15 @@ v22 在不破坏 v21 CBC2/CBC1 兼容性的前提下，落地了分层乐观执�
 ### v22 已知限制
 
 * 完整的 Tier1 整函数 Baseline JIT、Tier2 去装箱/PIC/内联、Tier3 NIR（GVN/LICM/BCE/PBQP/展开/调度）与 Tier3b Trace 尚在规划中；当前复杂控制流与函数调用循环仍以解释器执行。
-* opt-in AVX2 归约向量化尚未实现：`sum/dot/map` 仍依赖标量 x2 展开/多累加器，和 V8 仍有约 2.3–2.7× 差距；`scalar_f64` 已接近或超过 V8，`matmul_f64` 已显著快于 V8。
-* AVX2/FMA 矩阵内核仅单线程；大矩阵多线程分块与循环嵌入识别未实现。
+* 默认 IEEE 档的归约（`sum`/`dot`/`sum_f32`）是逐位串行的标量链，与 V8 同档（0.80x–1.00x，v22.3 状态）；要 AVX2 重结合归约需 `#%reassoc`（不计入跑分，见 v22.2 章）。
+* 矩阵内核于 v22.3 起支持多线程（`#%threads`），但单线程路径仍是 AVX2/FMA 4 行 × 8 列分块，未做更大的 cache 分块与循环嵌入识别。
 
 ### v22 测试与验证
 
 * `native/tests/test_typeinfo.c`：类型格/函数/全局/局部/site 分析、确定性序列化、TYP1→CBC2 writer/verifier、畸形 magic/count/type/site/feature 拒绝、C 端转储。
 * `native/tests/test_v22_runtime.c`、`native/tests/test_feedback.c`：VM 加载 TYPES 与无 TYPES 推导、查询 API、反馈记录与 VM 热循环集成。
 * `tests/test_v22_types.py`：`-O0..-O3` 布局/CRC/feature 检查、`dump --types`、`convert` 无 TYPES、畸形 TYPES 拒绝。
-* `scripts/bench_v22.py`：8 个内核对标 V8（含 `--optin`）；`scripts/bench_vs_luajit.py` 在未安装 LuaJIT 时优雅跳过。
+* `scripts/bench_v22.py`：8 个内核对标 V8（`--optin` 是 `#%reassoc` 闭式折叠档，**不计入对比**，只用来验证折叠实现正确）；`scripts/bench_vs_luajit.py` 在未安装 LuaJIT 时优雅跳过；`scripts/bench_vs_go.py` 对标 Go（`GOAMD64=v1/v3`，Windows 用 QueryPerformanceCounter 计时）。；`scripts/bench_vs_python.py` 对标 CPython 纯标准库与 NumPy（stdlib 用较小趟数、按 ns/op 归一）；`scripts/bench_vs_rust.py` 对标 Rust（`rustc -C opt-level=3` 与 `-C target-cpu=native`）。
 * 自举与优化器门禁：`parity_bootstrap.py --self --examples` 58 文件一致 + 固定点、`opt_parity_stage0.py --level 3`、`opt_bootstrap.py --level 3` 全部通过；`ctest` 与 `pytest` 全量回归。
 
 ---
@@ -4121,7 +4144,10 @@ GCC / MSVC，同时不再分发 CosmicIDE、改由仓库内的 VS Code 插件取
 * **branch 相位展开**（`v22_match_bitzero_diamond_loop`）：把
   `(i & 3) == 0 ? s += i : s += c` 的菱形按 4 相位展开，中间值放 R11，溢出时 deopt 回块首
   （新增 `COLD_DEOPT=5` 冷路径）。
-* **闭式折叠（仅 `#%reassoc`）**：等价于 MSVC `/fp:fast /GL` 的循环折叠，但默认 IEEE 模式绝不触发。
+* **闭式折叠（v22.4 起仅 `#%fold = on`，且须同时 `#%reassoc = on`）**：等价于 MSVC `/fp:fast /GL` 的循环折叠，但默认 IEEE 模式绝不触发。
+  > **折叠不算成绩**：闭式折叠是把整个循环折成公式直接算答案（`x_n = (x0-f)k^n + f`、
+  > `sum` 提到外层），不是「跑得更快」，所以它的数字**不进入任何跑分对比表**。功能保留，
+  > 只在明确要「放弃逐次迭代」时手动打开；下文所有对比表都是默认档（或 `#%fma` / `#%reassoc` 重结合档）。
   * 单循环仿射递推 `x = x*k + c`（含 `x = leaf(x, c)` 叶函数形式，`leaf(x,y)=x*k±y`）→
     `x_n = (x0 - f)*k^n + f`（`f = c/(1-k)`，`k^n` 走平方乘；`k == 1` 时 `x + n*c`）；
     非有限结果与 NaN/inf 输入一律回退通用循环体（`v22_emit_affine_closed_form`）。
@@ -4135,22 +4161,95 @@ GCC / MSVC，同时不再分发 CosmicIDE、改由仓库内的 VS Code 插件取
   * `v22_emit_loop` 现在会拒绝含内部回边的区域（返回 0 走通用路径），避免嵌套循环留下未绑定标签。
 * 发射器新增 `tests/test_x64` 的 YMM 冒烟用例。
 
-实测（`python scripts\bench_v22.py --gate --optin`，取 3 次最小值）：
+实测（`python scripts\bench_v22.py --gate`，v22.3 状态，**默认 IEEE 模式**，取 3 次最小值）：
 
-| 内核 | 默认 | opt-in | 说明 |
-| --- | --- | --- | --- |
-| scalar | 1.03x V8 | 0.000 ns/iter | 仿射闭式，仅 `#%reassoc` |
-| call | 1.00x V8 | 0.000 ns/iter | `leaf` 内联后仿射闭式 |
-| sum | 0.96x V8 | 0.012 ns/elem | 归约提到外层（每 reps 只剩一次求和） |
-| dot | 0.90x V8 | 0.012 ns/elem | 同上，`k` 折进系数 |
-| map | 0.21x V8 | 0.012–0.017 ns/elem | 仿射对合成后单次 pass |
-| branch | 0.32x V8 | 0.325 ns/elem | 4 相位展开 |
-| sum_f32 | 0.96x V8 | 0.36–0.40 ns/elem | fp32 不做闭式（保容差语义） |
-| matmul | 0.07x V8 | 0.208 ns/乘加 | AVX2/FMA 内核 |
+| 内核 | V8 | 我们 JIT | 我们 AOT | JIT/V8 | AOT/V8 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| scalar | 2.671 | 2.317 | 2.394 | 0.87x | 0.90x | 标量 IEEE 递推 |
+| sum | 1.324 | 1.062 | 1.054 | 0.80x | 0.80x | 逐位串行链 |
+| dot | 1.248 | 1.144 | 1.077 | 0.92x | 0.86x | 逐位串行链 |
+| sum_f32 | 1.156 | 1.154 | 1.138 | 1.00x | 0.98x | 与 V8 持平 |
+| map | 1.175 | 0.221 | 0.218 | 0.19x | 0.19x | 4 路 AVX2 |
+| branch | 1.235 | 0.098 | 0.098 | 0.08x | 0.08x | AVX2 4×i64 lane（v22.3） |
+| call | 2.242 | 2.202 | 2.506 | 0.98x | 1.12x | AOT 略慢于 V8 |
+| matmul | 3.106 | 0.089 | 0.064 | 0.03x | 0.02x | AVX2/FMA 分块 + `#%threads`（v22.3） |
 
-对比 `scripts/bench_vs_msvc.py --aot`：`cosmic_optin` / `cosmic_optin_aot` 在
-`msvc_aggr`（`/O2 /arch:AVX2 /fp:fast /GL /LTCG /Ox`）的 8 个内核上全部不输
-（scalar 0.000 vs 0.209，call 0.000 vs 0.207，dot 0.013 vs 0.026，map 0.013 vs 0.014 ns）。
+> **关于闭式折叠**：那些 0.001 ns 级的数字不是「跑得快」，而是把整个循环折成一条公式
+> **直接算答案**（`x_n = (x0-f)k^n + f`、`sum` 提到外层）。这类结果**不计入跑分**——它换来
+> 的不是执行速度，而是「不需要执行」。v22.4 起闭式折叠从 `#%reassoc` 拆到 `#%fold = on`；
+> `#%reassoc = on` 只保留**真实执行**的重结合（向量化归约/多累加器），可以计分。本文对比表
+> 只列默认 IEEE 档、`#%fma = on` 与真实重结合的 `#%reassoc` 档；`#%fold` 数字一律不列。
+
+对比 `scripts/bench_vs_msvc.py --aot`（默认档）：MSVC `msvc_aggr`
+（`/O2 /arch:AVX2 /fp:fast /GL /LTCG /Ox`）在 `scalar`/`dot`/`map`/`call` 上远快于我们
+（0.185 / 0.026 / 0.014 / 0.208 ns）——它靠 `/fp:fast` 把 `x*k+c` 折成闭式、把点积向量化重结合，
+这同样属于「折叠/重结合」而不是执行速度，故不作为对比基线；可比的是 `msvc /O2`、
+`msvc /O2 /arch:AVX2`、`gcc -O3`、`gcc -O3 -march=native` 这几档（见 v22.3 章的对比表）。
+
+对比 `scripts/bench_vs_go.py --aot`（Go 1.27.5，`go_v1` = GOAMD64=v1，`go_v3` = GOAMD64=v3，
+即启用 FMA 融合那档；Go 不做重结合也不自动向量化）：
+
+| 内核 | Go v1 | Go v3 | 我们 默认 | 我们 `#%fma` | 默认/Go v3 |
+| --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 2.33 | 1.09 | 2.27 | 1.09 | 2.07x 慢 |
+| sum_f64 | 1.05 | 1.03 | 1.11 | 1.04 | 1.08x 慢 |
+| dot_f64 | 1.04 | 1.03 | 1.04 | 1.04 | 1.01x |
+| sum_f32 | 1.03 | 1.04 | 1.05 | 1.04 | 1.01x |
+| map_f64 | 0.68 | 0.62 | 0.22 | 0.21 | **2.8x 快** |
+| branch_f64 | 0.71 | 0.70 | 0.097 | 0.098 | **7.2x 快** |
+| call_f64 | 2.48 | 1.14 | 2.31 | 1.21 | 2.03x 慢 |
+| matmul_f64 | 1.91 | 1.77 | 0.069 | 0.053 | **26x 快** |
+
+要点：Go 的 `GOAMD64=v3` 会把 `x = x*k + c` 的 `MULSD+ADDSD` 融合成 `VFMADD231SD`
+（Go 规范允许 FMA 合并，不允许重结合；两边的 `leaf` 都被内联），所以默认 IEEE 档我们在
+`scalar`/`call` 上慢 ~2x；打开 `#%fma = on`（仍是 IEEE 语义，每次迭代照算）后与 Go v3 持平
+（1.09/1.21）。`map`/`branch`/`matmul` 默认档就领先（4 路 AVX2 map、v22.3 的 AVX2 菱形向量化
+→ branch 7.2x、AVX2/FMA 分块矩阵内核 + `#%threads` 多线程 → matmul 26x），`sum`/`dot`/`sum_f32`
+默认档是逐位串行链，与 Go 持平。`#%reassoc` 折叠档不列入（见上：折叠不是速度）。
+
+对比 `scripts/bench_vs_python.py --aot`（CPython 3.13.2 纯标准库 / NumPy 2.4.6，
+i5-9400F 6 核，NumPy 的 matmul 走 OpenBLAS 0.3.31 多线程 DGEMM）：
+
+| 内核 | CPython stdlib | NumPy | 我们 默认 | 默认 对 stdlib | 默认 对 NumPy |
+| --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 46.0 | n/a | 2.24 | 20.5x | n/a |
+| sum_f64 | 47.8 | 0.374 | 1.05 | 45.6x | 0.36x |
+| dot_f64 | 57.6 | 0.690 | 1.05 | 54.9x | 0.66x |
+| sum_f32 | 47.6 | 0.323 | 1.06 | 44.9x | 0.31x |
+| map_f64 | 60.2 | 6.59 | 0.222 | 270x | 30x |
+| branch_f64 | 89.4 | 8.99 | 0.099 | 906x | 91x |
+| call_f64 | 83.1 | n/a | 2.26 | 36.8x | n/a |
+| matmul_f64 | 159.5 | 0.026 | 0.070 | 2290x | 0.37x |
+
+要点：对 CPython 纯标准库是 20x–2290x。对 NumPy 的布局是「2 胜 4 负，几何平均 0.49x
+（快 2x）」：`map` 30x、`branch` 91x 领先（NumPy 不会把标量循环自动向量化）；`matmul` 从输
+10x 收窄到 2.7x（v22.3 的 AVX2 分块内核 + `#%threads` 多线程对上 6 线程 OpenBLAS DGEMM）；
+`sum`/`dot` 默认档慢 1.5–2.8x，因为 NumPy 的 `a.sum()` 本身是成对求和的 SIMD 归约（等价于
+重结合），而我们的默认档必须保持逐位串行；`sum_f32` 默认档慢 3.2x（同上）；`scalar`/`call`
+是标量递推，NumPy 无法向量化（n/a）。`#%reassoc` 折叠档不列入（折叠不是速度）。
+
+对比 `scripts/bench_vs_rust.py --aot`（rustc 1.100.1，`rust_o3` = `-C opt-level=3`，
+`rust_native` = 再加 `-C target-cpu=native`）：
+
+| 内核 | Rust -O3 | Rust native | 我们 默认 | 我们 `#%fma` | 默认/native |
+| --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 2.20 | 2.65 | 2.10 | 1.04 | 0.79x |
+| sum_f64 | 1.03 | 1.03 | 0.98 | 0.99 | 0.95x |
+| dot_f64 | 1.05 | 1.04 | 1.01 | 0.99 | 0.97x |
+| sum_f32 | 1.04 | 1.03 | 0.98 | 0.99 | 0.96x |
+| map_f64 | 0.273 | 0.220 | 0.210 | 0.197 | 0.95x |
+| branch_f64 | 0.470 | 0.097 | 0.092 | 0.092 | 0.95x |
+| call_f64 | 2.36 | 2.33 | 2.16 | 1.05 | 0.93x |
+| matmul_f64 | 1.67 | 1.72 | 0.064 | 0.048 | **0.04x** |
+
+要点：Rust 没有 fast-math / 重结合，`a*k + c` 也不会自动融合成 FMA（rustc 默认
+`-ffp-contract=off`，反汇编确认是 `vmulsd`+`vaddsd` 串行链），所以 `scalar`/`call`/`sum`/`dot`/
+`sum_f32` 与我们默认档是 IEEE 串行链对串行链，`-march=native` 档也是同一水平（0.79x–0.97x，
+即平手到略快）。`-C target-cpu=native` 让 LLVM 用 AVX2 自动向量化：`map` 追平我们默认的
+4 路 AVX2（0.220 vs 0.210），整数 `branch` 被向量化成 4×i64 lane + `vblendvpd`（0.097 ns/op）
+—— v22.3 的 AVX2 菱形向量化后我们是 0.092 ns，**从慢 3.4x 变成平手**（Rust 唯一原本赢的格子
+没了）。我们默认档赢 `matmul` 27x（AVX2 分块内核 + `#%threads`，Rust 没有手写内核）、对 `-O3`
+还赢 `branch` 5x。`#%reassoc` 折叠档不列入（折叠不是速度）。
 
 ## DLL 编写（`#export` / `cosmic build --dll`）
 
@@ -4233,7 +4332,7 @@ print(<{r}>)            # 10.75
 * `package.json`：语言 `cosmic-asm`（`.cos`）与 `cosmic-cgui`（`.cgui`，JSON Schema 校验）、
   TextMate 语法、片段、命令、配置、菜单；
 * 语法高亮分两层：`cosmic-asm.tmLanguage.json`（指令 / 值规格 `{...}` `<...>` / 关键字 /
-  运算符 / 数字）与**生成的注入语法** `builtins.tmLanguage.json`（438 个内建函数名）；
+  运算符 / 数字）与**生成的注入语法** `builtins.tmLanguage.json`（440 个内建函数名，v22.4 含 `matrix_vec_mul`）；
 * `scripts/gen_vscode_data.py` 从 `native/vm/builtins.c` 抽取内建表生成
   `data/builtins.json`（名称 + 常用签名/简介）与注入语法，保证编辑器与 VM 同步；
 * 诊断：`cosmic check --json`（JSON 里新增 `file` 字段）→ `DiagnosticCollection`，打开 /
@@ -4266,3 +4365,478 @@ print(<{r}>)            # 10.75
   `scripts/package_vscode.py` 的 vsix 结构自检；`check_readme_toc.py` 校验目录。
 
 
+
+---
+
+# v22.3 — Invisible Full Moon：并发修包、向量化收尾与自研 HTTPS
+
+`cosmic --version` 输出 `cosmic 6.1.0 (Invisible Full Moon)`。v22.3 不加语言语法（只有两个新
+内建/指令），补的是 v22.2 留下的短板：worker 的 JIT、仍然标量的 branch/f32 归约、matmul 的
+寄存器分块与多核，以及完全自包含的 HTTPS 客户端。
+
+## task worker 继承 JIT
+
+`task_start` 起的 worker VM 由 `vm_load` 新建，此前没有复制任何 JIT 状态（`w->jit == NULL`），
+所以同一段 1e8 次循环：主线程 32 ms（JIT），worker 17 390 ms（解释器），差 544 倍。现在
+`vm_jit_clone_config(dst, src)`（`native/vm/jit.h`，`cosmicrt` 有等名空桩）在
+`task_worker_exec` 的 `vm_load` 之后继承 `cpu_tier`、`jit_enabled/jit_threshold/jit_stats`
+（`fma_allowed`/`reassoc_allowed` 本来就随 CBC 头继承）。同一复现用例 worker 17390 ms → 47 ms；
+6 个 task × 4e8 次循环相对串行 3.7x。
+
+## 去分支与 branch 向量化
+
+* **AVX2 4×i64 lane 菱形**（`v22_emit_bitzero_diamond_vec`）：`(i & 3) == 0 ? s += i : s += c`
+  一次处理 16 次迭代（4 lane × 4 相位，lane 步进 [16,16,16,16]），每轮用 `vpxor/vpand/vpcmpgtq/
+  vmovmskpd` 检查有符号溢出并 deopt（Cosmic 的整数溢出会晋升 bigint，所以必须精确检测），
+  向量部分结束后才提交 `s`/`i`，保证 deopt 时状态一致。
+* **一般菱形无分支标量版**（`v22_try_ifelse_add`）：`if (a CMP b) s = s + p else s = s + q`
+  用 `cmovcc` 展开（`p`/`q` 可为局部变量或整数常量），整数比较不再产生分支。
+* `branch` 基准从 0.32 ns 降到 **0.097 ns**，追平 `rustc -C target-cpu=native` 自动向量化的
+  `vblendvpd` 版本。帧临时区由 32 字节扩到 64 字节（`frame_bytes = tmp32_off + 64`）。
+
+## f32 归约向量化
+
+数组的物理存储恒为 `double*`，f32 只是「每次操作转 f32」的数学模式。此前 `#%math = f32` 的
+归约只能走标量 4 累加器；现在 `v22_emit_fast_reduce_vec` 在 `cg->vex && f32` 时用
+`vmovupd`（f64 步长读）+ `vcvtpd2ps` 送进两个 4-lane f32 累加器，8 元素/轮，结束后
+`vmovupd` 存栈 + `vmovss/vaddss` 横加回 XMM8。嵌套归约上提（`reps*k*sum(a)`）同步支持 f32
+（仅 sum 形态，f32 dot 仍走标量保精度）。
+
+向量化归约会改变求和顺序，所以它只在 `#%reassoc` 下启用；**默认档 `sum_f32` 仍是逐位串行的
+标量链**（1.15 ns/元素，与 V8 的 1.156 持平，见上文对比表）。按「`#%reassoc` 档不计入跑分」
+的规矩，这里只说明能力，不报它的数字。
+
+## matmul 寄存器分块与 `#%threads`
+
+* **分块内核**（`native/vm/builtins.c`）：标量版 4×4 分块；AVX2 版 4 行 × 8 列（8 个 YMM
+  累加器）+ 尾列标量；FMA 版同结构用 `_mm256_fmadd_pd`。0.19 → 0.07–0.10 ns/乘加（默认档）。
+* **`#%threads = N`**（0..64，`0` = 自动；写 CBC2 头 offset 74 的 `flags2`，原保留必须为 0，
+  `> 64` 在 check 期报错，`cosmic dump` 首行显示 `threads=N`），`COSMIC_THREADS` 环境变量可
+  覆盖。线程池是**持久**的（本机 `CreateThread` 单次约 3 ms，每次自建线程反而更慢），按行带
+  切分（每行只被一个 worker 写）所以结果逐位一致；工作量 < 4e6 或线程数 > 行数/2 时退化成
+  单线程。512×512 六线程 3.6x、256×256 2.6x。
+
+## 自研 HTTPS：TLS 1.3 + X.509 验链
+
+```
+https_request(url [, method [, extra_headers [, body [, timeout_ms]]]])
+```
+
+返回 5 字段记录 `{ ok, status, headers, body, error }`：
+
+```cos
+record HttpResponse { ok, status, headers : text, body : text, error : text }
+function fetch(url : text)
+{
+    let r = https_request(url)
+    if (r.ok == 0)
+    {
+        print (<{"failed: " (and) r.error}>)
+        return 0
+    }
+    print r.status
+    print r.body
+    return r.status
+}
+fetch("https://example.com/")
+```
+
+* **记录**在语言里是位置式的：字段顺序就是内置填值的顺序，所以程序要声明同名
+  `record HttpResponse`（前端 `builtin_record_return` 才会把调用结果的记录类型对上，否则
+  `r.ok` 会报 `field access on a non-record value`）。
+* `url` 必须以 `https://` 开头（`http://` 直接报错），`body` 可为 text 或 bytes（自动补
+  `Content-Length`），`method` 默认 GET（有 body 时 POST），`extra_headers` 是原样
+  `Name: value\r\n` 文本，`timeout_ms` 默认 15000。
+* 实现全部在 `native/vm/tls_*.c`：X25519 key share、AES-128-GCM-SHA256（0x1301）与
+  ChaCha20-Poly1305-SHA256（0x1303）、完整 HKDF-Extract/Expand-Label 密钥表、AEAD 记录层
+  （nonce = iv XOR seq，inner content type，忽略中间盒 ChangeCipherSpec）、
+  CertificateVerify（`ecdsa_secp256r1_sha256` / `rsa_pss_rsae_sha256` / `ed25519`）与
+  Finished 校验；证书侧自带 DER/X.509 解析、有效期与 SAN dNSName（含 `*.` 通配、fallback 到
+  CN）、BasicConstraints cA 中间链、ECDSA P-256 / RSA PKCS#1 v1.5 / RSA-PSS / Ed25519 验签
+  （`tls_sig.c` 里是定长 64-limb 大整数 + 二进制长除归约 + P-256 雅可比点乘 + 模幂）。
+* 信任锚：Windows 用 CryptoAPI 枚举系统 ROOT 存储（链接 `crypt32`），Linux 读
+  `/etc/ssl/certs/ca-certificates.crt`（以及 `ca-bundle.crt`、`cert.pem`）；**`COSMIC_TLS_CAFILE`
+  指向任意 PEM 包可整体替换信任锚**（自签测试/私有 CA 用这个）。不支持的手段（压缩点、SHA-1
+  签名、PSS 非 SHA-256 参数、HRR 重试）都会明确拒绝而不是降级。
+* 响应：`Content-Length` 与 `Transfer-Encoding: chunked` 都在收满后立即结束（不依赖对端关
+  连接），其余情况读到 close_notify/EOF；`body` 含 NUL 字节时以 bytes 返回。
+* `cosmicrt` AOT 镜像不引入 Winsock/crypt32（PE/ELF 布局固定），AOT 产物里 `https_request`
+  返回 `ok=0` + `"https_request is not available in this runtime image"`。
+
+## 侧信道缓解与限制
+
+* 秘密相关比较走 `cosmic_ct_equal`（Finished verify_data、PKCS#1 DigestInfo、PSS 哈希）；
+  临时私钥/共享密钥/握手与主密钥/连接密钥用 `cosmic_secure_zero` 擦除（`tls13_close` 还整块
+  擦 `TlsConn`）；记录认证失败立即中断连接。
+* 记录层 nonce 严格按 seq 递增，不会重用。
+* 限制：TLS 1.3 的证书侧验签（`tls_sig.c`）用公开数据，不做常量化（P-256 点乘与 RSA 模幂
+  都是公开输入）；不做 OCSP/CRL 吊销查询、不做会话恢复/0-RTT/客户端证书、不做 HRR；单次
+  请求一个连接（无 keep-alive 池）。
+
+## 对比 LuaJIT 2.1
+
+`python scripts\bench_vs_luajit.py --luajit <path>`（三轮，i5-9400F，v22.3 状态，**默认档**）：
+
+| 内核 | LuaJIT | 我们 默认 | 默认/LuaJIT |
+| --- | --- | --- | --- |
+| scalar_f64 | 2.31 | 2.19 | 0.95x（快 5%） |
+| sum_f64 | 1.14 | 1.14 | 1.00x（噪声级平手） |
+| dot_f64 | 1.16 | 1.07 | 0.92x |
+| sum_f32 | 1.14 | 1.05 | 0.92x |
+| map_f64 | 0.57 | 0.276 | **0.49x（快 2x）** |
+| branch_f64 | 4.63 | 0.121 | **0.03x（快 38x）** |
+| call_f64 | 2.35 | 2.24 | 0.95x |
+| matmul_f64 | 3.18 | 0.113 | **0.04x（快 28x）** |
+
+几何平均默认档 ~0.38x（快 2.6x），8 格 0 输。要说明的是 `sum`/`call` 是逐位串行的 IEEE
+依赖链（LuaJIT 同样是串行链），差异在噪声内；`branch`/`matmul` 的差距来自 v22.3 的 AVX2
+菱形向量化与 AVX2/FMA 分块 + `#%threads` 多线程（LuaJIT 的 trace 编译器对 `(i & 3) == 0`
+只能生成分支，矩阵乘法也只是普通 x64 标量循环）。
+
+## 对比工业级编译器档（GCC / MSVC）
+
+`scripts\bench_vs_gcc.py`（本机没有 clang，用 GCC 13.2 作同档代理：`-O3`、再加 `-march=native`、
+再加 `-ffast-math`）与 `scripts\bench_vs_msvc.py`（MSVC `/O2`、`/O2 /arch:AVX2`、
+`/O2 /arch:AVX2 /fp:fast /GL /LTCG /Ox`）。
+
+> 下表是 **v22.3 快照**（当时还没有 `#%reassoc` 真实重结合档，`#%fma` 只到 FMA 收缩）。
+> v22.4 分家后的实测见文末「对比 GCC（v22.4 实测）」与「与 MSVC 优化全开的对比（v22.4 实测）」。
+
+下表是 8 个内核的**几何平均比值**（`cosmic / 编译器`，<1 = 我们更快）与仍然超过 1.02x 的格子：
+
+| 对手 | 我们 默认（严格 IEEE） | 我们 `#%fma = on`（仍是 IEEE） |
+| --- | --- | --- |
+| gcc `-O3` | **0.47x**，输 scalar/call 各 3%、sum/dot/sum_f32 各 5% | **0.37x**，0 输 |
+| gcc `-O3 -march=native` | 0.75x，输 scalar 2.2x、call 2.3x（FMA 融合）、sum/dot/sum_f32 各 5% | 0.59x，只剩 scalar 1.02x、call 1.14x |
+| gcc `-O3 -march=native -ffast-math` | 1.20x，输 scalar 2.2x、call 2.0x、sum/dot 4.2x、sum_f32 2.8x | 0.94x，只剩 sum/dot 4.1x、sum_f32 2.7x |
+| msvc `/O2` | **0.45x**，输 scalar/sum/dot/sum_f32 各 3–5% | **0.35x**，0 输 |
+| msvc `/O2 /arch:AVX2` | **0.46x**，输 call 1.09x、dot 1.03x | **0.36x**，0 输 |
+| msvc `/O2 /arch:AVX2 /fp:fast /GL /Ox` | 2.27x，输 scalar 12.8x、call 11.7x、map 16.4x、dot 41.7x | 1.78x，仍输这四项 |
+
+读法：
+
+* **IEEE 语义下打平手成立**：对 `gcc -O2/-O3`、`msvc /O2`、`msvc /O2 /arch:AVX2` 我们是
+  0.35x–0.47x（**快 2x 以上**）；输的那几格全是 3%–5% 的噪声级差距。
+* **唯一真实的差距是 FMA 融合**：gcc/clang 在 `-march=native` 下默认把 `x*k+c` 收缩成一条
+  `vfmadd`，我们默认不收缩（严格 IEEE），所以 `scalar`/`call` 差 2.2x。`#%fma = on` 只允许
+  「一次乘加融合」（仍是 IEEE 语义、每次迭代照算），立刻追平。
+* **`-ffast-math` / `/fp:fast /GL` 那两行要分两半看**：GCC 的 `-ffast-math` 是**真实的 AVX2
+  重结合**（`sum`/`dot` 0.26 ns ≈ 4 doubles/3 拍；`scalar` 仍 1.36 ns 的循环链、不是闭式折叠，
+  `gcc_fast_fair` 的 volatile 校验可证）；MSVC 的 `/fp:fast /GL` 则连 `scalar`/`call` 都折成
+  0.2 ns 的闭式。v22.4 起我们把两种能力分家：重结合是 `#%reassoc = on`（真实执行、**计分**、
+  对 GCC fast-math 8/8 胜），闭式折叠是 `#%fold = on`（**按「折叠不算成绩」不计入对比**，
+  见 v22.2 章说明与文末 v22.4 章）。
+* 结论：「工业级」这顶帽子不戴也行 —— 可比的是**同一数值语义下的执行速度**，那部分我们
+  不但打平还更快；折叠加成是另一个开关，两边都有，只是我们默认关着。
+
+## v22.3 测试与验证
+
+* `tests/test_v22_https.py`（12 项）：GET 成功（状态/头/正文）、chunked、POST 回显、RSA 叶子
+  证书（`rsa_pss_rsae_sha256`）、中间 CA 链成功、缺中间证书被拒、错误 CA 被拒、主机名不匹配
+  被拒、过期证书被拒、篡改记录（`TamperProxy` 翻一个密文字节）被拒、`http://` 被拒、连接被拒
+  报错。用 Python `ssl` + `cryptography` 在 127.0.0.1 起自签 CA/叶子服务器。
+* `tests/test_v22_ct.py`（2 项）：TLS 源码必须用 `cosmic_ct_equal`/`cosmic_secure_zero`、
+  不许对秘密用 `memcmp`；`ct_equal_bytes/ct_equal_text/ct_select/secure_zero` 语义。
+* `native/tests/test_tls_sig.c`（11 条正反用例，向量由 `cryptography` 生成）：P-256 ECDSA、
+  RSA PKCS#1 v1.5、RSA-PSS 各接受 + 翻签名字节/换消息/换公钥拒绝。
+* `tests/test_v22_concurrency_jit.py`（3 项）、`tests/test_v22_loops.py` 的 branch 变体
+  三路对拍、`tests/test_v22_matmul.py` 的多线程逐位一致与 `#%threads` 解析/校验。
+
+## v22.4 — Superego：开关分家与浮点数值家族（6.5.0）
+
+`cosmic --version` 现输出 `cosmic 6.5.0 (Superego)`。这一版把「诚实计分的重结合」和「不算成绩的
+闭式折叠」拆成两个开关，并把 `v22loop` 的浮点内核从 8 个单内核扩成一整族（双数组、axpy、真点积、
+f32 全链路、一元 map），外加 `matrix_vec_mul`。
+
+### 开关分家：`#%reassoc` 与 `#%fold`
+
+| 指令 | CBC2 头标志 | 允许什么 | 计分 |
+| --- | --- | --- | --- |
+| `#%fma = on` | `CBC_FLAG_FMA 0x0002` | 一次乘加融合（FMA 收缩） | 计分（逐次迭代照算） |
+| `#%reassoc = on` | `CBC_FLAG_REASSOC 0x0004` | 浮点重结合：归约多累加器/AVX2 向量化归约、`dot2` 双数组点积 | **计分**（真实执行） |
+| `#%fold = on` | `CBC_FLAG_FOLD 0x0010`（v22.4 新增） | 闭式折叠/嵌套提升（把循环折成公式） | **不计分** |
+
+* `#%fold = on` 必须搭配 `#%reassoc = on`，否则编译期报错
+  `'#%fold = on' requires '#%reassoc = on'`；`#%fold` 只写在 CBC2 头，CBC1 保持不认。
+* VM（`vm->fold_allowed`）、JIT（`jit.c`）、AOT（`x64_codegen.c`）三端统一由 `allow_fold` 门控
+  折叠路径；`v22_emit_fast_reduce_vec`（向量化重结合归约）继续只由 `allow_reassoc` 门控。
+* 自举编译器 `native/front/asm/cosmicc.cos` 同步解析 `#%fold` 与 `#%threads`（header flags
+  第 6 字节 `|16`、offset 72 的高 16 位），stage0 与 stage1 产出字节一致。
+
+### 浮点数值循环家族
+
+`native/vm/v22loop.c` 新增下列整循环形态（JIT 与 AOT 共用；默认 IEEE 档与解释器**位级一致**，
+重结合只在 `#%reassoc` 下启用）：
+
+| 形态 | 默认档 | `#%reassoc` 档 |
+| --- | --- | --- |
+| `s = s + a[i]`（已有） | 8× 展开单累加器 | 4×YMM / 16 元素每轮（f64）；f32 两条 4-lane 累加器 8 元素/轮 |
+| `s = s + a[i]*K`（已有） | 8× 展开单累加器 | 同上，`#%fma` 用 `vfmadd231pd` |
+| `s = s + a[i]*K`（f32，v22.4） | f32 8× 展开（`vcvtsd2ss`+`vmulss`+`vaddss`） | 批 `vcvtpd2ps`+`vmulps`/`vfmadd231ps`，8 元素/轮 |
+| `s = s + a[i]*b[i]`（`dot2`） | 8× 展开串行（mul 内存操作数） | 4×YMM 累加器 16 元素/轮，`#%fma` 用 `vfmadd231pd` |
+| `out[i] = a[i] + b[i]` / `a[i]*b[i]` | AVX2 4 doubles/轮 | 同左（逐元素同序，无需重结合） |
+| `out[i] = a[i]*K + b[i]` | AVX2 4 doubles/轮，`#%fma` 用 FMA | 同左 |
+| `y[i] = y[i] + K*x[i]`（`axpy`） | AVX2 4 doubles/轮，`#%fma` 用 FMA | 同左 |
+| `a[i] = sqrt/abs/floor/ceil(a[i])` | AVX2 4 doubles/轮（`vsqrtpd`/`vandpd`/`vroundpd`） | 同左 |
+| f32 的 map / map2 / scaled / axpy | `vcvtpd2ps → 运算 → vcvtps2pd`，4 元素/轮 | 同左，`#%fma` 用 `vfmadd213ps`/`vfmadd231ps` |
+
+* 一元 map 通过 `OP_CALL` 的内建名常量识别 `sqrt`/`abs`/`floor`/`ceil`；若用户定义了同名函数
+  则按普通叶函数内联，不走内建分支（`v22_builtin_unary_kind`）。标量内联用
+  `vsqrtsd`/`vandpd`/`vroundsd`（imm 1/2）。
+* 双数组形态（`out`/`a`/`b` 三个数组基址仍走 `R8..R10`，`v22_local_arr` 可容纳 3 个数组）。
+* f32 模式下数组元素仍是 f64 存储，向量路径按解释器语义先 `vcvtpd2ps` 舍入到 f32 再运算、
+  最后 `vcvtps2pd` 写回；f32 归约只在新 `v22_emit_fast_reduce_vec` 的 f32 分支下启用。
+
+### f32 全链路向量化
+
+`#%math = float32` 的元素级循环（map / map2 / scaled / axpy）在默认档即可向量化且三端逐位一致，
+`#%reassoc + #%fma` 下 `s = s + a[i] * K` 与 `s = s + a[i]` 走 8 元素/轮 f32 累加器。`#%fma` 下
+f32 归约/映射用 `vfmadd231ps`/`vfmadd213ps`；标量尾部仍由既有 f32 内联路径处理（`sqrt` 等
+f32 内建在数学模式下的 f64 语义未改）。
+
+### matrix_vec_mul（GEMV）
+
+`matrix_vec_mul(M, x)` 计算 `y = M·x`（`M` 为 `rows×cols` 矩阵，`x` 为长度 `cols` 的向量/数组，
+返回长度 `rows` 的普通数组）。每行按 `k` 升序累加，复用 `matrix_mul` 的持久 worker 池按行带
+切分（`COSMIC_THREADS` / `#%threads`，GEMV 工作量门槛 2e5），所以多线程与串行结果**逐位一致**。
+
+### 与 MSVC 优化全开的对比（v22.4 实测）
+
+`python scripts\bench_vs_msvc.py --aot`（i5-9400F，ns/op；MSVC 档含义见上节）：
+
+| 内核 | MSVC o2 | MSVC avx2 | MSVC aggr（折叠） | MSVC aggr_fair | 我们 默认 | 我们 `#%reassoc+#%fma` |
+| --- | --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 2.210 | 2.176 | 0.212（折叠，不计分） | 2.098 | 2.014 | **1.006** |
+| sum_f64 | 1.036 | 1.031 | 1.059 | 1.030 | **0.994** | **0.127** |
+| dot_f64 | 1.123 | 1.032 | 0.032（折叠，不计分） | 1.029 | **0.997** | **0.128** |
+| sum_f32 | 1.115 | 1.040 | 1.087 | 1.031 | **0.994** | **0.162** |
+| map_f64 | 0.961 | 0.960 | 0.014（折叠，不计分） | 0.552 | **0.201** | **0.194** |
+| branch_f64 | 0.685 | 0.516 | 0.530 | 0.520 | **0.093** | **0.093** |
+| call_f64 | 2.286 | 2.180 | 0.207（折叠，不计分） | 2.097 | **2.001** | **1.005** |
+| matmul_f64 | 1.695 | 1.713 | 1.631 | 1.790 | **0.037** | **0.042** |
+
+读法：
+
+* **计分对手是 `msvc_aggr_fair`**（`/O2 /arch:AVX2 /fp:fast /GL /LTCG /Ox` + 循环常量放 volatile，
+  不能折成闭式）。`#%reassoc + #%fma` 对它是 **8/8 严格胜**（0.02–0.48x）；默认 IEEE 档这轮
+  **8/8 不输**：`map 0.36x`、`branch 0.18x`、`matmul 0.02x` 大胜，`scalar/sum/dot/sum_f32/call`
+  都是 0.95–0.97x 的噪声级领先（逐位串行依赖链的延迟下限，两侧 0.99–2.10 ns，多轮会翻转）。
+* **`msvc_aggr` 的 4 个折叠格不计分**：`scalar 0.212`、`dot 0.032`、`map 0.014`、`call 0.207`
+  是 `/fp:fast /GL` 把 `x*k+c` 折成闭式或把 `reps` 提出循环得到的。我们对应的能力是
+  `#%fold = on`（同样不计分，且必须显式打开）；表中不列折叠数字作为成绩。
+* `matmul_f64` 这一轮换了新的分块+打包内核（见下文「v22.4 针对优化」），从 0.10–0.44 ns/op
+  降到 0.037–0.042，对 MSVC 是 48x。
+
+### 对比 GCC（v22.4 实测）
+
+`python scripts\bench_vs_gcc.py --aot --reps 5`（GCC 13.2，ns/op，best-of-5；`gcc_fast_fair` =
+`-ffast-math` + 循环常量放 volatile 的对照列）：
+
+| 内核 | gcc `-O3` | gcc `-march=native` | gcc `-ffast-math` | 我们 默认 | 我们 `#%fma` | 我们 `#%reassoc+#%fma` |
+| --- | --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 2.271 | 1.340 | 1.137 | 2.259 | 1.068 | **1.067** |
+| sum_f64 | 1.049 | 1.050 | 0.258 | 1.060 | 1.055 | **0.133** |
+| dot_f64 | 1.098 | 1.047 | 0.268 | 1.077 | 1.079 | **0.141** |
+| sum_f32 | 1.061 | 1.076 | 0.389 | 1.087 | 1.074 | **0.211** |
+| map_f64 | 1.021 | 0.366 | 0.328 | 0.217 | 0.206 | **0.203** |
+| branch_f64 | 0.868 | 0.627 | 0.663 | 0.098 | 0.099 | 0.098 |
+| call_f64 | 2.301 | 1.120 | 1.097 | 2.205 | 1.060 | **1.061** |
+| matmul_f64 | 0.914 | 0.413 | 0.466 | 0.046 | 0.033 | 0.042 |
+
+`cosmic / gcc` 比值（`#%reassoc + #%fma`，JIT）：
+
+| 对手 | scalar | sum | dot | sum_f32 | map | branch | call | matmul | 战绩 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gcc `-O3` | 0.47x | 0.13x | 0.13x | 0.20x | 0.20x | 0.11x | 0.46x | 0.05x | **8/8 胜** |
+| gcc `-O3 -march=native` | 0.80x | 0.13x | 0.13x | 0.20x | 0.55x | 0.16x | 0.95x | 0.10x | **8/8 胜** |
+| gcc `-O3 -march=native -ffast-math` | 0.94x | 0.52x | 0.53x | 0.54x | 0.62x | 0.15x | 0.97x | 0.09x | **8/8 胜** |
+
+读法：
+
+* **对 GCC 三种档位全部 8/8 胜**：GCC 的 `-ffast-math` 把 `sum`/`dot`/`sum_f32` 降到 0.26–0.39 ns
+  是真实的 AVX2 重结合（`gcc_fast_fair` 的 volatile 列里 `scalar` 仍是 1.11 ns 的循环链，说明
+  GCC 不会像 MSVC `/GL /fp:fast` 那样把它折成闭式）。我们 `#%reassoc` 只做真实重结合，
+  0.133/0.141/0.211 是**同语义下**快 1.9x。
+* **默认 IEEE 档对 `gcc -O3` 是 5 胜 3 平**：`map 0.21x`、`branch 0.11x`、`call 0.96x`、
+  `dot 0.98x`、`matmul 0.05x` 不输，`scalar 1.00x`、`sum 1.01x`、`sum_f32 1.02x` 是噪声级平手。
+  对 `-march=native` 只输 `scalar 1.69x`、`call 1.97x`——GCC 默认把 `x*k+c` 收缩成 FMA，严格
+  IEEE 的我们不收缩；`#%fma = on` 立刻反超（0.80x / 0.95x）。
+* **`#%fma = on` 单独打不过 `-ffast-math` 的归约**：`sum`/`dot`/`sum_f32` 还是串行链
+  （4.0–4.1x 落后），因为 GCC 那边做了重结合。**重结合和 FMA 两个开关要一起开**才是完整形态。
+* AOT 与 JIT 结论一致（`--aot` 列与本表差在噪声内）。
+
+### 全对手复测总表与短板（v22.4 最终）
+
+本轮把全部老对手重新跑了一遍（`scripts/bench_vs_*.py --aot`、`bench_v22.py`，同一台机器、同一
+份 v22.4 代码；本机 CPU 被后台占满，多线程与 1% 级差异按 best-of-N 看趋势）：
+
+| 对手 | 我们 默认（严格 IEEE / 无 FMA） | 开关全开（`#%fma`；归约另加 `#%reassoc`） |
+| --- | --- | --- |
+| LuaJIT 2.1 | 7 胜 1 负（scalar 2.36 vs 2.13，0.93–1.11x 随轮次翻转）；matmul 快 73x | 8/8 胜（0.01–0.47x） |
+| V8 (Node) | dot 0.92x、map 0.19x、branch 0.09x、call 0.97x、matmul 0.01x 胜；scalar/sum/sum_f32 1.01x 平手 | — |
+| Go 1.27.5（GOAMD64=v3） | 6 胜 2 负（scalar 1.89x、call 1.91x，Go 默认 FMA 收缩）；matmul 快 43x | `#%fma` 后 8/8 胜（scalar/call/sum/dot/sum_f32 0.93–0.96x，map 0.31x、branch 0.14x、matmul 0.02x） |
+| Rust 1.100.1 | 4 格大胜（map 0.79x、branch 0.22x、matmul 0.03x）＋对 rustc -O3 四格 1.02–1.04x 噪声级平手 | `#%fma` 后 scalar 0.45–0.52x、call 0.51x、sum/dot/sum_f32 0.13–0.18x、map 0.74–0.94x、branch 0.22–1.01x（平） |
+| CPython 3.13 + NumPy 2.4.6 | 对 stdlib 快 18–4100x；对 NumPy 输 `sum/dot/sum_f32`（0.30–0.72x，NumPy 默认 pairwise 重结合）与 `matmul`（0.6x，OpenBLAS FMA+多线程）；`map` 18x、`branch` 80x 胜 | `#%reassoc` 后 sum/dot/sum_f32 反胜 **2.9x / 4.9x / 1.7x**；matmul 0.6x（1.5–1.8x 慢） |
+| GCC 13.2 | 对 `-O3` 5 胜 3 平；对 `-march=native` 输 scalar 1.69x / call 1.97x（FMA 收缩） | `#%fma` 0 负；`#%reassoc+#%fma` 对 `-O3` / `-march=native` / `-ffast-math` 均 **8/8 胜** |
+| MSVC | 对 `aggr_fair` 8/8 不输（4 格 0.95–0.97x 噪声、4 格 0.02–0.36x 大胜） | 对 o2 / avx2 / aggr_fair 均 **8/8 胜**（`aggr` 的 4 格折叠不计分） |
+
+**仍然存在的短板（三条，全是「语义差异」或「对手专用内核」）**：
+
+1. **matmul 对 NumPy/OpenBLAS**（本轮已从 0.92 ns/op 压到 0.039）：NumPy 0.022 ns/op，快我们
+   1.5–1.8x。原因两条：OpenBLAS 默认用 FMA（我们默认严格 `mul+add`，受 4 mult-adds/cycle 的
+   端口上限，只有 `#%fma = on` 才到 8/cycle）；OpenBLAS 用全部核心（本机只有约 1 个核的计算额度，
+   多线程只能拿到 ~1.5x，而 NumPy 同样拿不满）。同语义对手（GCC / Rust / Go / MSVC / LuaJIT /
+   V8）的 matmul 全被我们甩开 10–120x。
+2. **严格 IEEE 串行归约对 NumPy 的 pairwise**：`sum_f64/dot_f64/sum_f32` 默认 1.06 ns/op（4 拍
+   `vaddss/vaddsd` 依赖链的硬件地板，≈1.06–1.10 ns）对 NumPy 0.30–0.69 ns（它默认重结合）。
+   同语义的 `gcc -O3` / `rustc` / `MSVC /O2` 也都在 1.03–1.10 ns，说明不是实现问题；要突破只能开
+   `#%reassoc`（开了就反超 NumPy 1.7–4.9x）。
+3. **FMA 收缩对 Go v3 / GCC `-march=native`**：默认 `scalar` / `call` 慢 1.7–2.0x，因为对手默认把
+   `x*k+c` 融成一条 FMA；我们默认严格 IEEE 不收缩，`#%fma = on` 后即反超（0.80–0.95x）。
+
+### v22.4 针对优化：matmul 分块打包内核与 map 2x 展开
+
+针对上面第 1 条短板（也是唯一一条能靠代码直接补的），本轮做了两项优化：
+
+* **matmul 内核重写**（`native/vm/builtins.c`）：
+  * 4×8 微内核（8 个 YMM 累加器 + 4 个 A 广播 + 2 个 B 向量 = 14/16 YMM），A 面板打包成
+    `[ir][k][4]`、B 面板打包成 `[jr][k][8]`，三侧分块 `MC=32 / KC=128 / NC=64`，k 块升序累加
+    （`#%fma` 才走 FMA 指令），**与解释器逐位一致**。
+  * 独立微基准（512³ 单线程）：非 FMA 版 0.080 ns/op（≈ 4 mult-adds/cycle 端口上限的 100%），
+    FMA 版 0.049–0.056 ns/op（≈ 8 mult-adds/cycle 峰值的 70–80%）。
+  * 线程行带按 4 行对齐（不再把行尾丢给标量 tail）；补零维守卫；修复线程池扩容时新 worker
+    误吃旧 job 的竞态（新 worker 以创建时的 `gen` 初始化 `worker_last`）。
+  * `bench_v22.py` 的 `MATMUL_COS` 在计时前先做一次 warm-up（与 `bench_vs_python.py` 给 NumPy
+    的 `fn(); fn()` 两次预热对齐；线程池首次启动成本不再计入稳态数字）。
+  * 效果（256³，ns/op）：默认 0.917 → **0.039–0.046**；`#%fma` 0.882 → **0.033–0.042**；
+    对 NumPy 从 22–42x 落后缩到 1.5–1.8x。
+  * `tests/test_v22_matmul.py` 新增 `test_matrix_mul_odd_shapes_parity`（17×13×23 矩形 +
+    线程 1/4 + `#%fma` + 解释器/JIT/AOT 对拍）。
+* **map 2x 展开**（`native/vm/v22loop.c` 的 `v22_emit_vec_map`）：AVX2 主循环 8 doubles/轮
+  （两条独立 load→FMA→store 链）+ 4-wide 尾巴；`map_f64` 0.212 → 0.20–0.21 ns/op，
+  对 `rustc -C target-cpu=native` 的 0.222 从 1.02x 变为 0.91–0.94x 胜。
+
+### v22.4 测试与验证
+
+* `tests/test_v22_loops.py`：`test_numeric_family_default_parity`（dot2/map2/scaled/axpy/
+  abs/floor/ceil/sqrt 在解释器、JIT、AOT 三端逐位一致，并与 Python 期望值对拍，含长度
+  0/3/17/301 与别名 `axpy(y,y)`、`dot2(a,a)`）、`test_numeric_family_optin_reassociation`
+  （`#%reassoc + #%fma` 容差对拍）、`test_f32_family_default_parity` /
+  `test_f32_family_optin_reassociation`（f32 对应项）。
+* `tests/test_v22_matmul.py`：`test_matrix_vec_mul_parity`（1/9/24/512 尺寸；
+  `COSMIC_THREADS=1` vs `4` 逐位一致；与参考循环、Python 值对拍；三后端对拍）、
+  `test_matrix_mul_odd_shapes_parity`（17×13×23 矩形矩阵、线程 1/4、`#%fma`、三后端对拍）。
+* `tests/test_v18_loops.py`：`test_fold_flag_in_cbc_header`、
+  `test_fold_without_reassoc_is_rejected`、`test_stage0_stage1_fold_threads_parity`。
+* 回归：Windows/Linux `ctest`、`pytest tests`、`parity_bootstrap.py --self`、
+  `check_readme_toc.py`。
+
+## v22.5 — Silent Sinner in Red：把 matmul 追回 NumPy（6.6.0）
+
+`cosmic --version` 输出 `cosmic 6.6.0 (Silent Sinner in Red)`。这一版只做一件事：把 v22.4 全对手
+复测里唯一能靠代码直接补的短板——`matrix_mul` 对 NumPy/OpenBLAS（0.036–0.039 vs 0.022 ns/op，
+慢 1.5–1.8x）——压回同一档；「默认严格 IEEE 归约 vs NumPy 默认 pairwise」仍按语义差处理（不改默认
+浮点语义），记分口径补成「同语义双栏」。
+
+### 线程池：hybrid wait + 自适应线程数 + 持久打包缓冲
+
+* **hybrid spin-then-CV wait**（`native/vm/builtins.c` 的 `g_mm_pool`）：worker 等 `gen`、主线程等
+  `pending` 都先在用户态自旋 `COSMIC_MM_SPIN` 次 pause（默认 2048；`0` = 纯 CV）再落到条件变量；
+  主线程等 `pending==0` 用独立 `cv_done`（不再与 worker 的 `cv` 共享、不互相惊醒）；`pending` 用
+  `InterlockedDecrement` / `__atomic_sub_fetch` 递减；进 CV 前在临界区重查条件（防丢唤醒）。
+  v22.4 每次调用一次「CV 唤醒 + 线程重调度」约 0.2–0.8 ms；现在 160³（刚过 4e6 门槛）线程化调用
+  只比串行理想值多约 0.03–0.06 ms。
+* **自适应线程数（校准）**：`#%threads = 0`（auto）且未设 `COSMIC_THREADS` 时，首次线程化调用先
+  校准有效并行度 E：`host-1` 个 helper 在自旋栅栏就位，随后 host 个线程各跑同一段固定空转，
+  `E = host × T1 / Tn`（T1 为主线程单跑、Tn 为并行墙钟；两轮取大者），`nt = clamp(2, round(E), host)`
+  并缓存。显式 `#%threads = N` / `COSMIC_THREADS` 仍然优先；`COSMIC_MM_CALIBRATE=0` 回退 host 核数，
+  `COSMIC_MM_DEBUG=1` 在 stderr 打印 `mm: calibrate host=6 E=2.81 -> 3`。本机后台占满时 E 在
+  2.2–3.9 之间（自动选 2–4 线程），空闲时 E = 5.4–5.9（选 6）。
+* **持久打包缓冲**：每个 worker slot 与主线程各持有一对 A/B 打包缓冲（`MM_MC×MM_KC` /
+  `MM_NC×MM_KC` doubles），`mm_run` 按 slot 复用，不再每次调用 `malloc/free`。
+* **并发保护**：池同一时刻只接一次线程化调用（`busy` CAS）；`task` worker 并发行 `matrix_mul`
+  时后到者直接走单线程 band，不会踩坏共享 job 表。
+
+### 分块参数：NC 64 → 512（打包冗余）
+
+自写参数扫描（交错的 C 微基准 + `scripts/bench_matmul.py`）显示 v22.4 的 `MC=32 / KC=128 / NC=64`
+在 256/512/1024 上的单线程 FMA 分别是 0.0475 / 0.0501 / 0.0688 ns/op：`NC=64` 让 A 面板被重打包
+`n/64` 次（n=1024 时 16 次、约 128MB 拷贝），n 越大越慢。改成 `NC=512`（`MC=32/KC=128` 不变，
+B 面板 512×128×8 = 512KB 仍留在 L2 量级）：
+
+| 单线程 FMA（交错 best-of-40，ns/op） | MC=32/KC=128/NC=64（v22.4） | MC=32/KC=128/NC=512（v22.5） |
+| --- | --- | --- |
+| 256³ | 0.0475 | **0.0434** |
+| 512³ | 0.0501 | **0.0444** |
+| 1024³ | 0.0688 | **0.0533** |
+
+其它候选（`KC=256`、`MC=16/24`、`NC=1024`、k 2× 展开、32B 对齐）在交错扫描里都不比这组好：
+k 2× 展开 0.0448 vs 0.0434（无收益，没进代码；GCC 生成的 4×8 内核已经是 8 FMA + 6 load 的
+无 spill 内循环）；打包只占 256³ 的 0.0032 ns/op（7%）、512³ 的 0.0019（4%），共享 B 打包最多再省
+2–3%，所以工作流 B（共享 B 打包）按计划跳过。
+
+### 同语义双栏记分：`numpy_strict` 与 `--gate`
+
+`scripts/bench_vs_python.py` 新增 `numpy_strict` 列：NumPy 的 `sum()/dot` 默认 pairwise 重结合，
+严格列改用 `np.add.accumulate(out=缓冲)` 顺序累加（与标量 C 循环逐位一致；`dot` 先乘再顺序累加，
+`sum_f32` 用 float32 缓冲；预分配缓冲把 `accumulate` 从 14 ns/元素降到 2.4–2.7 ns/元素）；
+`map/branch/call` 没有归约顺序，沿用 numpy 列；`matmul` 在 NumPy 侧没有严格顺序形态（BLAS 是
+分块 + FMA），该列为 `-`。新增 `--gate` / `--gate-ratio`：`cosmic_optin ≤ numpy`（NumPy 默认语义）
+且 `cosmic_jit ≤ numpy_strict`（严格语义）才返回 0。
+
+`python scripts\bench_vs_python.py --reps 5 --aot --gate`（v22.5 实测，ns/op，best-of-5）：
+
+| 内核 | stdlib | numpy | numpy_strict | 我们 默认 JIT | 我们 `#%reassoc+#%fma` | 我们 opt AOT |
+| --- | --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 48.438 | - | - | 2.424 | 1.139 | 1.129 |
+| sum_f64 | 48.882 | 0.374 | 2.534 | 1.078 | **0.140** | **0.135** |
+| dot_f64 | 54.232 | 0.675 | 2.724 | 1.071 | **0.138** | **0.135** |
+| sum_f32 | 56.141 | 0.315 | 2.374 | 1.070 | **0.175** | **0.174** |
+| map_f64 | 60.088 | 6.794 | 6.794 | 0.215 | **0.209** | **0.201** |
+| branch_f64 | 95.681 | 9.950 | 9.950 | 0.100 | 0.100 | 0.100 |
+| call_f64 | 88.917 | - | - | 2.300 | 1.116 | 1.103 |
+| matmul_f64 | 177.504 | 0.024 | - | 0.026 | **0.022** | **0.021** |
+
+读法：
+
+* **`#%reassoc + #%fma` 对 NumPy 默认语义 6/6 胜**（NumPy 可比的只有 6 格：`scalar_f64`/`call_f64`
+  在 NumPy 侧没有对应形态）。`matmul_f64` 第一次不输：JIT 0.022 vs 0.024（0.913x）、AOT 0.021
+  （0.867x）；同机复跑第二轮 numpy 0.022 vs opt-in JIT 0.020 / AOT 0.019（0.894x / 0.880x）。
+  `bench_vs_python` 两次 gate 全部 PASS（退出码 0）。
+* **严格语义**：`numpy_strict` 的归约是 2.37–2.72 ns/op（`np.add.accumulate(out=...)` 顺序循环），
+  我们默认档 1.07–1.08 ns/op → 2.2–2.5x 胜；默认档对 NumPy 默认的 0.3–0.6x 是 pairwise vs 顺序的
+  语义差，不是实现差（同语义的 GCC `-O3` / rustc / MSVC `/O2` 也都在 1.03–1.10 ns）。
+* 其余 7 个内核相对 v22.4 不退化（scalar 1.13、sum 0.135、dot 0.135、sum_f32 0.174、map 0.201、
+  branch 0.096、call 1.058）。
+
+### `#%fastfloat = on|off`
+
+一条指令等价于同时开 `#%reassoc = on` + `#%fma = on`（不新增 CBC flag 位，头里就是
+`CBC_FLAG_FMA 0x0002 | CBC_FLAG_REASSOC 0x0004`），默认仍是严格 IEEE。`compile.c` 与自举
+`cosmicc.cos` 同步解析（`scan_fastfloat_source` / `scan_fastfloat_lines` + 指令处理分支），
+stage0/stage1 字节一致；`#%fastfloat = on` 隐含 reassoc 使 `#%fold = on` 合法；`#%fastfloat = off`
+清掉两位；非法值报 `unknown fastfloat setting (expected on or off)`。
+
+### 对手复测（v22.5）
+
+| 对手 | 本轮结果 |
+| --- | --- |
+| NumPy 2.4.6（`bench_vs_python --aot --gate`） | 同语义 **6/6**：`#%reassoc+#%fma` matmul 0.022（AOT 0.021）vs NumPy 0.024；`numpy_strict` 归约我们 2.2–2.5x 胜 |
+| GCC 13.2（`bench_vs_gcc --aot --reps 5`） | 全开对 `-O3` / `-ffast-math` **8/8**；对 `-march=native` 7 胜 1 平（call 1.02x 噪声）；matmul 0.020–0.022 vs `gcc_native` 0.417（0.05x） |
+| MSVC（`bench_vs_msvc --aot`） | 全开对 o2 / avx2 / aggr_fair **8/8**；matmul 0.019–0.024 vs 1.7–2.0（0.01x） |
+| LuaJIT 2.1（`bench_vs_luajit --aot`） | 默认 7 胜 1 负（call 1.02x 噪声）；全开 **8/8**（0.02–0.50x）；matmul 0.032 / 0.022 vs 3.34 |
+| Go 1.27.5 v3（`bench_vs_go --aot`） | `#%fma` / opt-in **8/8 不输**（scalar / call 0.97–1.13x 噪声带；matmul 0.021 vs 6.38 = 0.003x） |
+| Rust 1.100.1（`bench_vs_rust --aot`） | 默认对 `-O3` 7 胜 1 平（sum 1.02x）、对 `-march=native` 8/8（0.90–1.00x）；opt-in 全 8 格 0.12–0.99x |
+| V8 / Node（`bench_v22 --reps 3`） | jit/v8 7 胜 1 平（sum_f32 1.01x）；matmul 0.01x |
+
+### v22.5 测试与验证
+
+* `tests/test_v22_matmul.py` 新增：`test_matrix_mul_threads_bitwise_large`（n=256，`COSMIC_THREADS`
+  1/2/3/4/6，默认与 `#%fma` 两档逐位一致——旧的 n=96 测试 work=884K 低于 4e6 门槛，根本没走线程）、
+  `test_matrix_mul_large_reference`（512³、线程 1 vs 4 逐位一致 + 8 个跨块/边角元素对 Python 参考）、
+  `test_matrix_mul_pool_env_hooks`（`COSMIC_MM_SPIN=0`、`COSMIC_MM_CALIBRATE=0`、`COSMIC_MM_DEBUG`）。
+* `tests/test_v18_loops.py` 新增 6 项 `#%fastfloat` 测试：flag 位、与 `#%fma+#%reassoc` 行为一致、
+  `off` 清位、非法值报错、隐含 reassoc 让 `#%fold` 合法、stage0-stage1 自举字节对拍。
+* 回归：Windows `pytest tests` 447 passed / 5 skipped、`ctest` 21/21；WSL Linux `ctest` 20/20、
+  `pytest`（matmul + v18/v22 loops）37 passed；`parity_bootstrap.py --self` 21 文件 + 自举固定点一致；
+  `check_readme_toc.py` 全过。

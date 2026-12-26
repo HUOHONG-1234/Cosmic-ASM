@@ -106,6 +106,10 @@ typedef struct {
     int fma_on;
     /* v18: #%reassoc = on (CBC_FLAG_REASSOC): allow JIT/AOT float reduction reordering */
     int reassoc_on;
+    /* v22.4: #%fold = on (CBC_FLAG_FOLD): allow closed-form loop folding (requires reassoc) */
+    int fold_on;
+    /* v22.3: #%threads = N (0 = auto): worker threads for builtin parallelism */
+    int threads_req;
     /* v21: #%tolerant = on|php (CBC_FLAG_TOLERANT): PHP-style warnings + fallbacks */
     int tolerant;
     /* v22.2: collected #export declarations (never emitted into CBC2) */
@@ -172,6 +176,51 @@ static int scan_reassoc_source(const LineList *ll) {
         while (*p == ' ' || *p == '\t') p++;
         if (!str_starts_ci(p, "reassoc")) continue;
         const char *q = p + 7;
+        if (!(*q == 0 || *q == ' ' || *q == '\t' || *q == '=')) continue;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        const char *vs = q;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+        size_t n = (size_t)(q - vs);
+        if (n == 2 && (vs[0] == 'o' || vs[0] == 'O') && (vs[1] == 'n' || vs[1] == 'N')) return 1;
+    }
+    return 0;
+}
+
+/* v22.5: #%fastfloat = on - convenience: strict IEEE off for the whole file,
+ * i.e. the same flags as #%reassoc = on plus #%fma = on (no new CBC flag). */
+static int scan_fastfloat_source(const LineList *ll) {
+    for (int i = 0; i < ll->n; i++) {
+        const char *t = ll->v[i].text;
+        if (strncmp(t, "#%", 2) != 0) continue;
+        const char *p = t + 2;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!str_starts_ci(p, "fastfloat")) continue;
+        const char *q = p + 9;
+        if (!(*q == 0 || *q == ' ' || *q == '\t' || *q == '=')) continue;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        const char *vs = q;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\r') q++;
+        size_t n = (size_t)(q - vs);
+        if (n == 2 && (vs[0] == 'o' || vs[0] == 'O') && (vs[1] == 'n' || vs[1] == 'N')) return 1;
+    }
+    return 0;
+}
+
+/* v22.4: #%fold = on - file-level flag (CBC_FLAG_FOLD) for closed-form folding. */
+static int scan_fold_source(const LineList *ll) {
+    for (int i = 0; i < ll->n; i++) {
+        const char *t = ll->v[i].text;
+        if (strncmp(t, "#%", 2) != 0) continue;
+        const char *p = t + 2;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!str_starts_ci(p, "fold")) continue;
+        const char *q = p + 4;
         if (!(*q == 0 || *q == ' ' || *q == '\t' || *q == '=')) continue;
         while (*q == ' ' || *q == '\t') q++;
         if (*q != '=') continue;
@@ -343,9 +392,26 @@ static void add_func_return(Compiler *c, const char *name, int rid) {
     c->freturns[c->nfreturns].rid = rid;
     c->nfreturns++;
 }
+/* v22.3: builtins that return a record.  The record type itself has to be
+ * declared by the program (its field order is the positional layout the
+ * builtin fills in), so the index is only known when such a record exists. */
+static int builtin_record_return(Compiler *c, const char *name) {
+    static const struct { const char *fn; const char *rec; } tab[] = {
+        { "https_request", "HttpResponse" },
+        { NULL, NULL }
+    };
+    for (int i = 0; tab[i].fn; i++) {
+        if (str_ieq(tab[i].fn, name)) {
+            int rid = find_record(c, tab[i].rec);
+            if (rid >= 0) return rid;
+        }
+    }
+    return -1;
+}
+
 static int find_func_return(Compiler *c, const char *name) {
     for (int i = 0; i < c->nfreturns; i++) if (c->freturns[i].name && str_ieq(c->freturns[i].name, name)) return c->freturns[i].rid;
-    return -1;
+    return builtin_record_return(c, name);
 }
 
 /* ---- scope ---- */
@@ -2252,6 +2318,22 @@ static void compile_statement_top(Compiler *c, const Line *ln) {
             }
             return;
         }
+        if (str_starts_ci(p, "fastfloat")) {
+            const char *q = p + 9;
+            if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '=') {
+                    q++; while (*q == ' ') q++;
+                    char *v = str_trim(q);
+                    for (char *x = v; *x; x++) *x = (char)tolower((unsigned char)*x);
+                    if (strcmp(v, "on") == 0) { c->fma_on = 1; c->reassoc_on = 1; }
+                    else if (strcmp(v, "off") == 0) { c->fma_on = 0; c->reassoc_on = 0; }
+                    else comp_error(c, line_no, "unknown fastfloat setting '%s' (expected on or off)", v);
+                    free(v);
+                }
+                return;
+            }
+        }
         if (str_starts_ci(p, "fma")) {
             const char *q = p + 3;
             if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
@@ -2279,6 +2361,40 @@ static void compile_statement_top(Compiler *c, const Line *ln) {
                     if (strcmp(v, "on") == 0) c->reassoc_on = 1;
                     else if (strcmp(v, "off") == 0) c->reassoc_on = 0;
                     else comp_error(c, line_no, "unknown reassoc setting '%s' (expected on or off)", v);
+                    free(v);
+                }
+                return;
+            }
+        }
+        if (str_starts_ci(p, "fold")) {
+            const char *q = p + 4;
+            if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '=') {
+                    q++; while (*q == ' ') q++;
+                    char *v = str_trim(q);
+                    for (char *x = v; *x; x++) *x = (char)tolower((unsigned char)*x);
+                    if (strcmp(v, "on") == 0) c->fold_on = 1;
+                    else if (strcmp(v, "off") == 0) c->fold_on = 0;
+                    else comp_error(c, line_no, "unknown fold setting '%s' (expected on or off)", v);
+                    free(v);
+                }
+                return;
+            }
+        }
+        if (str_starts_ci(p, "threads")) {
+            const char *q = p + 7;
+            if (*q == 0 || *q == ' ' || *q == '\t' || *q == '=') {
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '=') {
+                    q++; while (*q == ' ') q++;
+                    char *v = str_trim(q);
+                    char *endp = NULL;
+                    long n = strtol(v, &endp, 10);
+                    if (!v[0] || (endp && *endp) || n < 0 || n > 64)
+                        comp_error(c, line_no, "unknown threads setting '%s' (expected 0..64, 0 = auto)", v);
+                    else
+                        c->threads_req = (int)n;
                     free(v);
                 }
                 return;
@@ -3376,7 +3492,9 @@ static int serialize(Compiler *c, unsigned char **out, size_t *outlen) {
     Cbc2HeaderFields hf;
     memset(&hf, 0, sizeof(hf));
     hf.flags = (uint16_t)((c->strict ? CBC_FLAG_STRICT : 0) | (c->fma_on ? CBC_FLAG_FMA : 0) |
-                          (c->reassoc_on ? CBC_FLAG_REASSOC : 0) | (c->tolerant ? CBC_FLAG_TOLERANT : 0));
+                          (c->reassoc_on ? CBC_FLAG_REASSOC : 0) | (c->tolerant ? CBC_FLAG_TOLERANT : 0) |
+                          (c->fold_on ? CBC_FLAG_FOLD : 0));
+    hf.threads = (uint16_t)(c->threads_req < 0 ? 0 : (c->threads_req > 64 ? 64 : c->threads_req));
     hf.caps = c->caps | CAP_FILESYSTEM | CAP_SUBPROCESS | CAP_THREADS;
     hf.target = TARGET_PORTABLE;
     if (g_host_target) {
@@ -3682,6 +3800,13 @@ static int compile_source_impl(const char *source, const char *path, unsigned ch
     c.strict = g_cli_strict || strict_val;
     c.fma_on = scan_fma_source(&c.lines);
     c.reassoc_on = scan_reassoc_source(&c.lines);
+    if (scan_fastfloat_source(&c.lines)) { c.fma_on = 1; c.reassoc_on = 1; }
+    c.fold_on = scan_fold_source(&c.lines);
+    if (c.fold_on && !c.reassoc_on) {
+        front_diag_set(diag, 1, "'#%fold = on' requires '#%reassoc = on'");
+        free_lines(&c.lines);
+        return -1;
+    }
     c.tolerant = g_cli_tolerant || scan_tolerant_source(&c.lines);
     if (c.strict && c.tolerant) {
         front_diag_set(diag, 1, "strict and tolerant are mutually exclusive");

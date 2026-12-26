@@ -132,7 +132,7 @@ static int verify_cbc2(const unsigned char *data, size_t len, CbcImage *out, cha
 
     if (header_size != CBC2_HEADER_SIZE) return set_err(err, "corrupt CBC2: header_size %u", (unsigned)header_size);
     if (isa_version != CBC2_ISA_VERSION) return set_err(err, "unsupported CBC2 isa_version %u", (unsigned)isa_version);
-    if (flags2 != 0) return set_err(err, "corrupt CBC2: flags2 reserved bits set");
+    if (flags2 > 64) return set_err(err, "corrupt CBC2: invalid threads hint (flags2 > 64)");
     if (rd32(data + 88) != 0 || rd32(data + 92) != 0)
         return set_err(err, "corrupt CBC2: reserved header fields non-zero");
     if (required_features & ~(CBC2_FEAT_PYINT | CBC2_FEAT_TOLERANT | CBC2_FEAT_TYPES))
@@ -763,7 +763,7 @@ int cbc2_fill_header(unsigned char *buf, size_t len, const Cbc2HeaderFields *f, 
     wr16(buf + 68, 4);
     wr16(buf + 70, CBC2_HEADER_SIZE);
     wr16(buf + 72, CBC2_ISA_VERSION);
-    wr16(buf + 74, 0);
+    wr16(buf + 74, f->threads > 64 ? 64 : f->threads);
     uint32_t features = (f->math_mode == MATH_PYINT ? CBC2_FEAT_PYINT : 0u) |
                         ((f->flags & CBC_FLAG_TOLERANT) ? CBC2_FEAT_TOLERANT : 0u) |
                         (has_types ? CBC2_FEAT_TYPES : 0u);

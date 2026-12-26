@@ -1,15 +1,54 @@
-# Cosmic ASM v15（6.0.0 / Nyx）发行说明
+# Cosmic ASM v15（6.6.0 / Silent Sinner in Red）发行说明
 
-对应 tag：`v6.0.0`（`cosmic --version` 输出 `cosmic 6.0.0 (Nyx)`）。
+当前 `cosmic --version` 输出 `cosmic 6.6.0 (Silent Sinner in Red)`（v22.5）；下文 v15/v21/v22 各章记录 6.0.0–6.6.0 发行线。
+
+## v22.5 — Silent Sinner in Red：把 matmul 追回 NumPy
+
+`cosmic --version` 现输出 `cosmic 6.6.0 (Silent Sinner in Red)`。
+
+- **matmul 线程池（`native/vm/builtins.c`）**：hybrid spin-then-CV wait（`COSMIC_MM_SPIN`，默认 2048 pause，`0` = 纯 CV；主线程独立 `cv_done`；`pending` 原子递减）；自适应线程数校准（首次线程化时自旋栅栏 + 固定空转，`E = host×T1/Tn` 两轮取大、`nt = clamp(2, round(E), host)` 缓存；`#%threads`/`COSMIC_THREADS` 优先；`COSMIC_MM_CALIBRATE=0` 回退 host；`COSMIC_MM_DEBUG=1` 打印校准结果）；每 worker + 主线程持久打包缓冲（不再每 call malloc/free）；`busy` CAS 让并发 `matrix_mul`（task worker）回退单线程 band。
+- **分块参数 NC 64 → 512**：A 面板重打包次数从 `n/64` 降到 `n/512`；交错 best-of-40 单线程 FMA：256³ 0.0475→0.0434、512³ 0.0501→0.0444、1024³ 0.0688→0.0533 ns/op。k 2× 展开 / 32B 对齐 / 共享 B 打包经微基准判定无收益或 <5%，未采纳；打包占比 256³ 7%、512³ 4%。新增 `scripts/bench_matmul.py`。
+- **同语义双栏记分**：`scripts/bench_vs_python.py` 新增 `numpy_strict` 列（`np.add.accumulate(out=...)` 顺序累加参照，map/branch/call 沿用 numpy，matmul 无严格 NumPy 形态为 `-`）与 `--gate`/`--gate-ratio`。实测（`--reps 5 --aot --gate`）：`#%reassoc+#%fma` 对 NumPy 默认 6/6 胜，matmul JIT 0.022 vs NumPy 0.024（0.913x）、AOT 0.021（0.867x；复跑第二轮 0.020/0.019 vs 0.022）；`numpy_strict` 归约 2.37–2.72 vs 我们默认 1.07–1.08（2.2–2.5x 胜）；gate 全 PASS。
+- **`#%fastfloat = on|off`**：一条指令 = `#%reassoc = on` + `#%fma = on`（不新增 flag 位）；`compile.c` 与 `cosmicc.cos` 同步解析（stage0/stage1 字节一致）；`#%fastfloat = on` 隐含 reassoc 使 `#%fold = on` 合法。
+- **版本/文档**：6.6.0 “Silent Sinner in Red”；README v22.5 章 + TOC。
+- **对手复测（v22.5）**：NumPy 同语义 6/6；GCC 全开对 `-O3`/`-ffast-math` 8/8、对 `-march=native` 7 胜 1 平（call 1.02x）、matmul 0.020–0.022 vs 0.417；MSVC 全开对 o2/avx2/aggr_fair 8/8、matmul 0.019–0.024 vs 1.7–2.0；LuaJIT 默认 7 胜 1 负（call 1.02x）、全开 8/8；Go v3 `#%fma`/opt-in 8/8 不输（scalar/call 0.97–1.13x 噪声带）；Rust 默认对 `-O3` 7 胜 1 平、对 `-march=native` 8/8，opt-in 0.12–0.99x；V8 7 胜 1 平（sum_f32 1.01x）。
+- **测试**：`tests/test_v22_matmul.py` 新增 `test_matrix_mul_threads_bitwise_large`（n=256、COSMIC_THREADS 1/2/3/4/6、默认与 `#%fma` 逐位一致）、`test_matrix_mul_large_reference`（512³ 线程 1/4 逐位 + 8 点 Python 参考）、`test_matrix_mul_pool_env_hooks`；`tests/test_v18_loops.py` 新增 6 项 `#%fastfloat` 测试（flag、行为等价、off、非法值、fold 组合、自举对拍）。Windows `pytest` 447 passed / 5 skipped、`ctest` 21/21；WSL `ctest` 20/20、pytest 相关 37 passed；`parity_bootstrap.py --self` 21 文件 + 自举固定点；`check_readme_toc.py` 全过。
+
+## v22.4 — Superego：开关分家与浮点数值家族
+
+`cosmic --version` 现输出 `cosmic 6.5.0 (Superego)`。
+
+- **`#%reassoc` 与 `#%fold` 分家**：`#%reassoc = on` 只允许真实的浮点重结合（向量化归约/多累加器，逐次迭代照算，**计分**）；新的 `#%fold = on` 才允许闭式折叠/嵌套提升（**不计分**），且必须搭配 `#%reassoc = on`（单独打开编译期报错 `'#%fold = on' requires '#%reassoc = on'`）。CBC2 头新增 `CBC_FLAG_FOLD = 0x0010`（CBC1 不认）；VM/JIT/AOT 由 `fold_allowed` 门控折叠路径，`v22_emit_fast_reduce_vec` 仍只由 `reassoc` 门控。自举编译器 `cosmicc.cos` 同步解析 `#%fold`/`#%threads`（stage0/stage1 字节一致）。
+- **浮点数值循环家族（`v22loop`）**：新增 `s = s + a[i]*b[i]`（双数组点积 `dot2`；默认 8× 展开串行、`#%reassoc` 下 4×YMM 累加器 16 元素/轮，`#%fma` 用 `vfmadd231pd`）；双数组逐元素 `out[i] = a[i] + b[i]` / `a[i] * b[i]` / `a[i] * K + b[i]` / `y[i] = y[i] + K * x[i]`（AVX2 4 doubles/轮，`#%fma` 用 `vfmadd213pd`/`vfmadd231pd`）；一元 map `a[i] = sqrt|abs|floor|ceil(a[i])`（`vsqrtpd`/`vandpd`/`vroundpd`，同名用户函数遮蔽内建时不走内建路径）。全部默认 IEEE 与解释器位级一致。
+- **f32 全链路向量化**：`#%math = float32` 的 map / 逐元素 map2 / scaled / axpy 走 `vcvtpd2ps → 运算（#%fma 用 FMA）→ vcvtps2pd`，4 元素/轮；f32 归约（含 `s = s + a[i] * 1.3`）在 `#%reassoc` 下用两条 4-lane f32 累加器（8 元素/轮）。默认档三端逐位一致，`#%reassoc + #%fma` 容差对拍。
+- **`matrix_vec_mul(M, x)`（GEMV）**：`rows×cols` 矩阵乘以长度 `cols` 的向量，每行按 k 升序累加；复用 `matrix_mul` 的持久线程池按行带切分（`COSMIC_THREADS` / `#%threads`；GEMV 的线程门槛 2e5，512×512 即多线程），线程数与串行结果逐位一致。
+- **matmul 分块+打包内核（v22.4 补丁）**：`matrix_mul` 改为 4×8 AVX2/FMA 微内核 + A 面板 `[ir][k][4]` / B 面板 `[jr][k][8]` 打包 + 三侧分块（`MC=32 / KC=128 / NC=64`，k 块升序、`#%fma` 才用 FMA，默认与解释器逐位一致）；线程行带按 4 行对齐、补零维守卫、修复线程池扩容时新 worker 误吃旧 job 的竞态（`worker_last = gen` 初始化）。512³ 单线程微基准：非 FMA 0.080 ns/op（端口上限 100%）、FMA 0.049–0.056 ns/op（峰值 70–80%）。256³ 基准：默认 0.917 → 0.039–0.046 ns/op、`#%fma` 0.882 → 0.033–0.042（对 NumPy OpenBLAS 0.022 从 42x 落后缩到 1.5–1.8x）；`bench_v22.py` 的 `MATMUL_COS` 计时前加一次 warm-up（对齐 NumPy 测法的两次预热）；`tests/test_v22_matmul.py` 新增 `test_matrix_mul_odd_shapes_parity`。
+- **map_f64 2x 展开**：`v22_emit_vec_map` 的 AVX2 主循环 8 doubles/轮 + 4-wide 尾巴，`map_f64` 0.212 → 0.20–0.21 ns/op（对 rustc native 0.222 从 1.02x 变 0.91–0.94x 胜）。
+- **全对手复测（v22.4 最终）**：LuaJIT 默认 7 胜 1 负 / 全开 8/8；Go v3 默认输 scalar 1.89x/call 1.91x（FMA 收缩）→ `#%fma` 后 8/8；Rust 默认 4 格大胜+4 格 1.02–1.04x 平手 → `#%fma` 后 scalar/call 0.45–0.52x；CPython+NumPy 对 stdlib 18–4100x，对 NumPy 默认输 pairwise 归约 0.30–0.72x 与 matmul 0.6x，`#%reassoc` 后归约反胜 1.7–4.9x；GCC 全开对 `-O3`/`-march=native`/`-ffast-math` 均 8/8；MSVC 全开对 o2/avx2/aggr_fair 8/8，默认对 aggr_fair 8/8 不输；V8 默认 4 胜 4 平（串行链延迟地板）。
+- **对比 GCC 13.2（`scripts\bench_vs_gcc.py --aot --reps 5`，v22.4 状态）**：`#%reassoc + #%fma` 对 `gcc -O3` 8/8 胜（0.06–0.44x）、对 `gcc -O3 -march=native` 7 胜 1 平（call 1.00x、scalar 0.91x 反超）、对 `gcc -O3 -march=native -ffast-math` **8/8 胜**（scalar 0.85x、sum 0.55x、dot 0.54x、sum_f32 0.45x、map 0.66x、branch 0.14x、call 0.77x、matmul 0.13x）；GCC 的 `-ffast-math` 归约是真实 AVX2 重结合（不是折叠），脚本新增 `gcc_fast_fair`（volatile 常量）对照列与 `cosmic_fma`/`cosmic_reassoc` 分列。默认 IEEE 档对 `gcc -O3` 6 胜 2 平（dot/sum_f32 1.00x）。
+- **测试**：`tests/test_v22_loops.py` 新增 `test_numeric_family_default_parity` / `test_numeric_family_optin_reassociation` / `test_f32_family_default_parity` / `test_f32_family_optin_reassociation`（dot2、map2、scaled、axpy、abs/floor/ceil/sqrt、别名 `axpy(y,y)`、长度 0/3/17/301 与 f32 对应项）；`tests/test_v22_matmul.py` 新增 `test_matrix_vec_mul_parity`（1/9/24/512 尺寸、`COSMIC_THREADS=1` vs `4` 逐位一致、与参考循环及 Python 值对拍、三后端对拍）；`tests/test_v18_loops.py` 新增 `#%fold` flag/报错/自举对拍。
 
 v15 是 v10（Omega）之后原生工具链的集成收尾版本：把 v11–v14 的原生化、自举、优化器、密码学与严格模式完整打包，并新增 **CosmicSession 全栈嵌入 ABI** 与 **Linux（Debian / Arch x86_64）支持**。仓库只保留源码；预编译包以 GitHub Releases 附件为准，本地可用被 git 忽略的 `prebuilt/v15/` 暂存。
+
+## v22.3 — Invisible Full Moon：并发修包、向量化收尾与自研 HTTPS
+
+`cosmic --version` 现输出 `cosmic 6.1.0 (Invisible Full Moon)`。
+
+- **task worker 继承 JIT/K 优化配置**：`task_start` 起的新 VM 以前 `vm_load` 后 jit 字段为空，worker 全程解释执行（同 1e8 次循环主线程 32ms vs worker 17390ms）。新增 `vm_jit_clone_config()`，`task_worker_exec` 在 `vm_load` 后继承 `cpu_tier` 与 JIT 使能/阈值/统计；复现用例 17390ms → 47ms，6 worker × 4e8 次循环加速 3.7x。
+- **去分支与 branch 向量化**：`v22loop` 新增 AVX2 4×i64 lane 的 `(i & mask) == 0` 菱形（16 次迭代/pass，带符号溢出检测 deopt）与一般 `if (a CMP b) s += p else s += q` 的 `cmovcc` 无分支标量版（`p`/`q` 为 local 或 int imm）。`branch` 0.32 → 0.097 ns（追平 `rustc -C target-cpu=native` 的 `vblendvpd` 版本）。新增 `v22_emit_bitzero_diamond_vec`、`v22_try_ifelse_add`，帧临时区 32 → 64 字节。
+- **f32 归约向量化**：`#%math = f32` 的数组归约走 AVX2（数组存储恒为 f64，按 f64 读入后 `vcvtpd2ps` 到 2 个 4-lane f32 累加器，8 元素/轮，横加回标量），嵌套归约上提同步支持 f32。f32 向量化归约会改变求和顺序，因此只在 `#%reassoc` 下启用（默认档 `sum_f32` 保持逐位串行的 1.06 ns/元素，与 V8 持平）；f32 dot 仍保持标量（精度）。
+- **matmul 寄存器分块 + 多线程**：`matrix_mul` 重写为 4×4 分块标量内核与 4 行 × 8 列 AVX2/FMA 内核（8 个 YMM 累加器 + 尾列/尾行标量），0.19 → 0.07–0.10 ns/乘加（默认档）；新增新文件级指令 `#%threads = N`（0..64，0 = 自动；写 CBC2 头 offset 74 的 `flags2`，`cosmic dump` 显示 `threads=N`）与 `COSMIC_THREADS` 环境变量覆盖，持 persistent 线程池按行带切分（每行只被一个 worker 写 → 结果逐位一致），512×512 六线程 3.6x、256×256 2.6x。
+- **自研 HTTPS（TLS 1.3 + X.509 验链）**：新增 `native/vm/tls_{sig,x509,net,tls13}.{h,c}`——X25519 密钥交换、AES-128-GCM-SHA256 / ChaCha20-Poly1305-SHA256、完整 HKDF-Expand-Label 密钥表、记录层 AEAD（nonce = iv XOR seq、inner content type、忽略中间盒 CCS）、CertificateVerify（ecdsa_secp256r1_sha256 / rsa_pss_rsae_sha256 / ed25519）与 Finished 校验；证书侧自带 DER/X.509 解析、有效期与 SAN dNSName（含通配）主机名校验、BasicConstraints cA 中间链、ECDSA P-256 / RSA PKCS#1 v1.5 / RSA-PSS / Ed25519 验签（`tls_sig.c` 自带定长大整数 + P-256 雅可比点乘 + 模幂），信任锚取 Windows 系统 ROOT 存储（CryptoAPI）或 Linux `ca-certificates.crt`，可用 `COSMIC_TLS_CAFILE` 指定 PEM 包。
+- **语言层**：新内建 `https_request(url [, method [, extra_headers [, body [, timeout_ms]]]])`，返回 5 字段记录 `{ ok, status, headers, body, error }`（程序侧声明 `record HttpResponse { ok, status, headers, body, error }` 后 `r.ok`/`r.status` 等字段即可编译，前端 `builtin_record_return` 提供返回记录类型）；`http://` 直接拒绝；chunked 与 `Content-Length` 都能在收满后立即收尾（不依赖对端关闭）。`cosmicrt` AOT 镜像不引入 Winsock/crypt32，`https_request` 在其中返回错误记录（`native/rt/rt_https_stubs.c`）。
+- **侧信道缓解**：`Finished`/证书签名/PKCS#1 DigestInfo/PSS 哈希全部走 `cosmic_ct_equal`；临时私钥、共享密钥、握手/主密钥、连接密钥在返回或关闭时 `cosmic_secure_zero`；记录认证失败即中断连接。`tests/test_v22_ct.py` 固化这些不变量。
+- **测试**：`tests/test_v22_https.py`（12 项：GET/chunked/POST 回显、RSA 叶子证书、中间 CA 链成功/缺中间失败、错误 CA、主机名不匹配、过期证书、篡改记录、`http://` 拒绝、连接被拒）、`tests/test_v22_ct.py`（2 项）、`native/tests/test_tls_sig.c`（11 条验签正反用例）；`tests/test_v22_concurrency_jit.py`（3 项）、`tests/test_v22_loops.py` 的 branch 变体对拍、`tests/test_v22_matmul.py` 的多线程逐位一致与 `#%threads` 解析。
 
 ## v22.2 — DLL 编写、导入 ABI、Linux ELF AOT 与 VS Code 插件
 
 - **DLL 编写**：新增 `#export <fn> (类型...) -> 类型 [as SYM]`（**不进 CBC2 字节码**）与 `cosmic build file.cos --dll`，产出可被 `LoadLibrary`/`ctypes` 装到任意基址的 win-x64 DLL。PE 写入器新增 `IMAGE_FILE_DLL`、导出目录与 `.reloc`（生成代码绝对地址 + 运行时镜像 DIR64）；运行时新增 `cosmic_rt_dll_*` ABI（建 VM / 压参 / 调用 / 取返回值与错误）；每个导出由自动生成的 C ABI thunk 包装，支持 INT/INT32/UINT32/BOOL/FLOAT(F64)/FLOAT32/STR/PTR/VOID，最多 8 参数；内置导出 `cosmic_dll_last_error()`；`--dll` + `.cbc` 被拒，仅 win-x64。
 - **DLL 导入 ABI 增强**：`#dll` / `calldll` / `cdll = come` 改为按 `#extern` 类型序列生成动态 ABI thunk（Windows x64 + Linux SysV），支持 int/float 混合、最多 12 个参数、`FLOAT32` 参数与返回、`INT32` 符号扩展 / `UINT32` 零扩展；缺库与错误消息保持原样。
 - **Linux x86-64 ELF AOT**：`cosmic build x.cos --x64` 在 Linux 产出静态 ELF64 `ET_EXEC`（不做 ARM、不做 `.so`）。`cosmicrt` 在 Linux 下链接为完整静态非 PIE 可执行文件（`-Ttext-segment=0x800000`，`rt_elf_main.c` 的 `main()` 读配置槽），`rt_image` 支持 ELF 段表，新 `x64_elf` 写入器按原 VA 搬入运行时段并加 `PT_GNU_STACK`；AOT 运行时调用按 SysV ABI（rdi/rsi/rdx/rcx/r8/r9）；Windows 产物逐字节不变。Linux 默认输出名 `hello.cos → hello`。
-- **优化追平**：AVX2 256 位发射器 + 默认开启的 4×double map 向量化、`#%reassoc` 下单/双精度归约向量化、`(i & 3) == 0` 菱形 4 相位展开（溢出 deopt 回块首）；`#%reassoc` 下新增三类闭式折叠——单循环仿射递推 `x=x*k+c`（含 `leaf(x,c)` 内联形式）→ `k^n` 平方乘、嵌套仿射 map → 仿射对 `(P,Q)` 二进制幂合成后单次 AVX2 pass、嵌套归约 → `reps*k*sum(a)` 一次求和；全部带非有限/越界/`n<=0` 回退，默认 IEEE 模式不受影响。`v22_emit_loop` 对含内部回边的区域直接放弃，JIT 在 `#%reassoc` 下可编译外层区域（`bench_vs_msvc --aot` 的 `msvc_aggr` 8 项全不输）。
+- **优化追平**：AVX2 256 位发射器 + 默认开启的 4×double map 向量化、`#%reassoc` 下单/双精度归约向量化、`(i & 3) == 0` 菱形 4 相位展开（溢出 deopt 回块首）；`#%reassoc` 下新增三类闭式折叠——单循环仿射递推 `x=x*k+c`（含 `leaf(x,c)` 内联形式）→ `k^n` 平方乘、嵌套仿射 map → 仿射对 `(P,Q)` 二进制幂合成后单次 AVX2 pass、嵌套归约 → `reps*k*sum(a)` 一次求和；全部带非有限/越界/`n<=0` 回退，默认 IEEE 模式不受影响。`v22_emit_loop` 对含内部回边的区域直接放弃，JIT 在 `#%reassoc` 下可编译外层区域。**闭式折叠不计入跑分**（它把循环折成公式直接算答案，不是执行速度）；对比表只收默认 IEEE 档与 `#%fma = on`。 对比 Go 1.27（`bench_vs_go --aot`）：默认 IEEE 档 `map` 2.8x、`branch` 2.0x、`matmul` 9x 领先，`sum`/`dot`/`sum_f32` 持平，`scalar`/`call` 因 Go `GOAMD64=v3` 的 FMA 融合慢 ~2x（开 `#%fma = on` 后即追平/反超）。
 - **编辑器**：**不再分发 CosmicIDE（含 MSI）**；仓库新增 `editors/vscode/` 纯 JS VS Code 插件（语法高亮含 438 个内建注入、诊断、补全、悬停、跳转、符号/引用、运行/构建/检查/停止命令、`.cgui` 可视化设计器），`scripts/gen_vscode_data.py` 从 `builtins.c` 生成数据，`scripts/package_vscode.py` 无依赖打 `.vsix`。旧宿主仍可用 `cosmic/ide.h` 的 legacy ABI。
 - **测试**：`tests/test_v22_dll.py`（14 项，含把 Cosmic DLL 当 `calldll` 目标的往返）、`tests/test_v22_elf.py`（Linux 5 项，含 `.so` 混合 ABI 12 参数调用）、`tests/test_v22_loops.py`（Linux 也跑 AOT）、`editors/vscode/test/*.test.js`（15 项）；`cosmic check --json` 的每条诊断新增 `file` 字段。
 
@@ -21,7 +60,7 @@ v15 是 v10（Omega）之后原生工具链的集成收尾版本：把 v11–v14
 - **JIT/数值循环**：缓存 `COSMIC_JIT_DEBUG` 判定修复未编译回边的 `getenv` 热路径开销；`numloop` 支持 `MATH_INT64` 简单整数循环与 `&`/`|`/`^` 位运算；保留 x2 展开、多累加器与 CPU 分级。
 - **快速矩阵乘法**：`matrix_mul` 改为 i-k-j 行主序（保持逐元素 k 升序位级一致），x86-64 上 v2+ 使用 AVX2 4 路内核、v2a 且 `#%fma=on` 使用 FMA；256×256 基准约 1.6 → 0.2 ns/乘加。
 - **v22.1 类型化循环编译器（JIT + AOT）**：新增 `native/vm/v22loop.{h,c}` 寄存器机循环编译器，支持结构化 CFG 分支、入口守卫版本化 BCE、INT/FP/数组局部直落 GPR/XMM、精确 deopt/guard-fail 重物化；peephole 覆盖标量 FMA 链、整数自增/自加减 out-of-line 溢出桩、`(x & mask) == 0` 无分支菱形、数组 map 与归约整体融合；默认模式 8 路展开保序归约，`#%reassoc` 时改用 4 独立累加器重结合；纯数值叶函数内联；循环旋转+32 字节对齐消除每轮多余分支；JIT 对嵌套外层循环快速放弃以避免编译开销。
-- **基准与测试**：`scripts/bench_v22.py`（8 内核 vs V8，支持 `--optin`、`--gate`；opt-in 允许重结合容差校验）、`scripts/bench_vs_luajit.py`；`native/tests/{test_typeinfo,test_feedback,test_v22_runtime}.c`、`tests/test_v22_types.py`、`tests/test_v22_matmul.py`、`tests/test_v22_loops.py`。
+- **基准与测试**：`scripts/bench_v22.py`（8 内核 vs V8，支持 `--optin`、`--gate`；opt-in 允许重结合容差校验）、`scripts/bench_vs_luajit.py`、`scripts/bench_vs_gcc.py`、`scripts/bench_vs_msvc.py`、`scripts/bench_vs_go.py`（`GOAMD64=v1/v3`）、`scripts/bench_vs_python.py`（CPython 纯标准库 / NumPy）、`scripts/bench_vs_rust.py`（rustc `opt-level=3` / `target-cpu=native`）；`native/tests/{test_typeinfo,test_feedback,test_v22_runtime}.c`、`tests/test_v22_types.py`、`tests/test_v22_matmul.py`、`tests/test_v22_loops.py`。
 - **尚未完成**：完整 Tier1 通用 Baseline JIT、Tier2 类型特化/PIC/内联、Tier3 NIR（GVN/LICM/BCE/PBQP/展开/调度）、Tier3b Trace、显式 SIMD 归约/映射向量化（当前为 4 路展开多累加器）与 AOT 静态 Tier3 共享。
 
 ## v21（6.0.0 发行线）— CBC2 主线、CBC1 ESU、任意精度 int 与 PHP 风格容错

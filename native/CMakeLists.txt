@@ -51,7 +51,7 @@ if(WIN32 OR (UNIX AND NOT APPLE))
 
   if(WIN32)
     add_executable(cosmicrt
-      rt/rt_exports.c rt/rt_jit_stubs.c
+      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_https_stubs.c
       vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
       arch/cpu.c arch/x64.c
       ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
@@ -74,7 +74,7 @@ if(WIN32 OR (UNIX AND NOT APPLE))
     # compiler copies its PT_LOAD segments verbatim into the output ELF at the
     # same virtual addresses and points the config slot at the generated code.
     add_executable(cosmicrt
-      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_elf_main.c
+      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_https_stubs.c rt/rt_elf_main.c
       vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
       arch/cpu.c arch/x64.c
       ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
@@ -121,6 +121,7 @@ endif()
 function(cosmic_link target)
   target_include_directories(${target} PRIVATE ${COSMIC_INCLUDES})
   if(WIN32)
+    target_link_libraries(${target} PRIVATE ws2_32 crypt32)
     if(NOT MSVC)
       target_link_options(${target} PRIVATE -Wl,--stack,33554432)
     endif()
@@ -169,6 +170,7 @@ endif()
 set(EMBED_SOURCES
   embed/cosmic_vm.c
   vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/jit.c vm/numloop.c vm/numloop_codegen.c vm/nir.c vm/pbqp.c vm/feedback.c vm/v22loop.c
+  vm/tls_sig.c vm/tls_x509.c vm/tls_net.c vm/tls13.c
   arch/x64.c arch/cpu.c
   back/disasm.c
   ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
@@ -197,6 +199,8 @@ if(COSMIC_HAVE_AR)
   if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries(cosmic_vm INTERFACE m ${CMAKE_DL_LIBS} Threads::Threads)
+  else()
+    target_link_libraries(cosmic_vm INTERFACE ws2_32 crypt32)
   endif()
 else()
   message(WARNING "no archiver (ar) found: the static cosmic_vm library is skipped "
@@ -215,6 +219,7 @@ if(WIN32)
 endif()
 target_include_directories(cosmic_vm_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(WIN32 AND NOT MSVC)
+  target_link_libraries(cosmic_vm_shared PRIVATE ws2_32 crypt32)
   target_link_options(cosmic_vm_shared PRIVATE -static-libgcc -static -Wl,--stack,33554432)
 else()
   find_package(Threads REQUIRED)
@@ -254,6 +259,9 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_embed.c)
   else()
     # No archiver in this toolchain: link the objects straight into the test.
     target_link_libraries(test_embed PRIVATE cosmic_vm_obj)
+    if(WIN32)
+      target_link_libraries(test_embed PRIVATE ws2_32 crypt32)
+    endif()
   endif()
   if(WIN32 AND NOT MSVC)
     target_link_options(test_embed PRIVATE -Wl,--stack,33554432)

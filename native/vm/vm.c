@@ -2518,6 +2518,7 @@ Vm *vm_load(const unsigned char *data, size_t len, char **err) {
     vm->types_off = img.types_off;
     vm->types_size = img.types_size;
     vm->has_types = img.has_types;
+    vm->threads_req = (int)img.flags2;
     uint8_t host_target =
 #ifdef _WIN32
         TARGET_WIN64;
@@ -2587,6 +2588,7 @@ Vm *vm_load(const unsigned char *data, size_t len, char **err) {
     vm->strict = (vm->hdr.flags & CBC_FLAG_STRICT) ? 1 : 0;
     vm->fma_allowed = (vm->hdr.flags & CBC_FLAG_FMA) ? 1 : 0;
     vm->reassoc_allowed = (vm->hdr.flags & CBC_FLAG_REASSOC) ? 1 : 0;
+    vm->fold_allowed = (vm->hdr.flags & CBC_FLAG_FOLD) ? 1 : 0;
     vm->tolerant = (vm->hdr.flags & CBC_FLAG_TOLERANT) ? 1 : 0;
     vm->cpu_tier = cosmic_cpu_host_tier();
     vm->allow_external_commands = 1;

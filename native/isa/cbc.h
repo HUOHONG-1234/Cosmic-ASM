@@ -78,6 +78,8 @@ typedef struct Cbc2HeaderFields {
     /* v22 optional TYP1 blob appended at types_off; both zero when absent */
     uint32_t types_off;
     uint32_t types_size;
+    /* v22.3: #%threads = N hint (0 = auto); stored in header flags2 (byte 74) */
+    uint16_t threads;
 } Cbc2HeaderFields;
 
 /* True when data starts with a known CBC magic ("CBC1" or "CBC2"). */

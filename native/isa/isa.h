@@ -50,7 +50,10 @@
 #define CBC_FLAG_REASSOC 0x0004u
 /* v21: CBC2 #%tolerant = on (PHP-style warning + fallback); CBC1 rejects/ignores */
 #define CBC_FLAG_TOLERANT 0x0008u
-#define CBC_FLAG_KNOWN (CBC_FLAG_STRICT | CBC_FLAG_FMA | CBC_FLAG_REASSOC | CBC_FLAG_TOLERANT)
+/* v22.4: #%fold = on allows closed-form loop folding on top of reassociation
+ * (requires CBC_FLAG_REASSOC); default off keeps every loop iteration executing. */
+#define CBC_FLAG_FOLD    0x0010u
+#define CBC_FLAG_KNOWN (CBC_FLAG_STRICT | CBC_FLAG_FMA | CBC_FLAG_REASSOC | CBC_FLAG_TOLERANT | CBC_FLAG_FOLD)
 #define CBC1_FLAG_KNOWN (CBC_FLAG_STRICT | CBC_FLAG_FMA | CBC_FLAG_REASSOC)
 
 /* header byte 15: cpu tier hint (0 = auto / CPU independent, 1..4 = v1..v2a) */

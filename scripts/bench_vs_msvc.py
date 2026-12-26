@@ -4,7 +4,7 @@
 Compiles the same C kernels as scripts/bench_vs_gcc.py with cl.exe under
 `/O2`, `/O2 /arch:AVX2` and `/O2 /arch:AVX2 /fp:fast /GL /LTCG /Ox`, times
 them with QueryPerformanceCounter, and compares against the Cosmic ASM JIT
-(default IEEE vs #%fma/#%reassoc opt-in) and optionally AOT.
+(default IEEE vs #%fma/#%reassoc opt-in; v22.4: reassoc is real execution only, folding needs #%fold) and optionally AOT.
 
 cl.exe is invoked through vcvars64.bat (path found with vswhere, GBK-decoded
 for the localized install directory).

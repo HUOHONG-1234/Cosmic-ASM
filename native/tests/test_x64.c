@@ -100,6 +100,60 @@ static void build_ymm_map(X64Buf *buf) {
     x64_ret(buf);
 }
 
+static void build_ymm_f32_scale(X64Buf *buf) {
+    /* void f(float *a) { for (int i = 0; i < 8; i++) a[i] = a[i] * 2.0f + 1.0f; } */
+    float two = 2.0f, one = 1.0f;
+    uint32_t two_bits = 0, one_bits = 0;
+    memcpy(&two_bits, &two, 4);
+    memcpy(&one_bits, &one, 4);
+    x64_sub_ri(buf, X64_RSP, 32);
+    x64_mov_mi32(buf, X64_RSP, 0, (int32_t)two_bits);
+    x64_mov_mi32(buf, X64_RSP, 4, (int32_t)one_bits);
+    x64_vbroadcastss_ym(buf, X64_XMM1, X64_RSP, 0);
+    x64_vbroadcastss_ym(buf, X64_XMM2, X64_RSP, 4);
+    x64_vmovups_ym(buf, X64_XMM0, X64_RCX, 0);
+    x64_vmulps(buf, X64_XMM0, X64_XMM0, X64_XMM1);
+    x64_vaddps(buf, X64_XMM0, X64_XMM0, X64_XMM2);
+    x64_vmovups_my(buf, X64_RCX, 0, X64_XMM0);
+    x64_vzeroupper(buf);
+    x64_add_ri(buf, X64_RSP, 32);
+    x64_ret(buf);
+}
+
+static void build_ymm_int_branch(X64Buf *buf) {
+    /* int64_t f(void) { sum over i in [0,4) of ((i & 3) == 0 ? i : 3) } = 9 */
+    x64_sub_ri(buf, X64_RSP, 80);
+    x64_mov_mi64(buf, X64_RSP, 0, 0);
+    x64_mov_mi64(buf, X64_RSP, 8, 1);
+    x64_mov_mi64(buf, X64_RSP, 16, 2);
+    x64_mov_mi64(buf, X64_RSP, 24, 3);
+    x64_mov_mi64(buf, X64_RSP, 32, 3);
+    x64_mov_mi64(buf, X64_RSP, 40, 3);
+    x64_mov_mi64(buf, X64_RSP, 48, 3);
+    x64_mov_mi64(buf, X64_RSP, 56, 3);
+    x64_mov_mi64(buf, X64_RSP, 64, 0);
+    x64_vmovupd_ym(buf, X64_XMM0, X64_RSP, 0);      /* [0,1,2,3] */
+    x64_vpbroadcastq(buf, X64_XMM1, X64_RSP, 32);   /* 3 in all lanes */
+    x64_vpand(buf, X64_XMM2, X64_XMM0, X64_XMM1);   /* i & 3 */
+    x64_vpxor(buf, X64_XMM3, X64_XMM3, X64_XMM3);
+    x64_vpcmpeqq(buf, X64_XMM2, X64_XMM2, X64_XMM3); /* all-ones where (i&3)==0 */
+    x64_vmovupd_ym(buf, X64_XMM4, X64_RSP, 32);     /* [3,3,3,3] */
+    x64_vblendvpd(buf, X64_XMM0, X64_XMM0, X64_XMM4, X64_XMM2);
+    x64_vmovupd_my(buf, X64_RSP, 32, X64_XMM0);
+    x64_vzeroupper(buf);
+    x64_xor_rr(buf, X64_RAX, X64_RAX);
+    x64_mov_rm(buf, X64_RDX, X64_RSP, 32);
+    x64_add_rr(buf, X64_RAX, X64_RDX);
+    x64_mov_rm(buf, X64_RDX, X64_RSP, 40);
+    x64_add_rr(buf, X64_RAX, X64_RDX);
+    x64_mov_rm(buf, X64_RDX, X64_RSP, 48);
+    x64_add_rr(buf, X64_RAX, X64_RDX);
+    x64_mov_rm(buf, X64_RDX, X64_RSP, 56);
+    x64_add_rr(buf, X64_RAX, X64_RDX);
+    x64_add_ri(buf, X64_RSP, 80);
+    x64_ret(buf);
+}
+
 static void build_alloca_probe(X64Buf *buf) {
     /* int64_t k(int64_t x) { volatile int64_t pad[8]; pad[0] = x; return pad[0] + 1; } */
     x64_push(buf, X64_RBP);
@@ -176,6 +230,32 @@ static void test_emitter(void) {
             fn(a);
             check(a[0] == 3.0 && a[1] == -4.0 && a[2] == 1.0 && a[3] == 15.5,
                   "ymm_map: 4 doubles *2+1");
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+        x64_free(&buf);
+
+        x64_init(&buf);
+        build_ymm_f32_scale(&buf);
+        code = exec_alloc(&buf);
+        check(code != NULL, "ymm_f32_scale: code allocated");
+        if (code) {
+            float f[8] = { 1.0f, -2.5f, 0.0f, 7.25f, 0.5f, -1.0f, 3.0f, 10.0f };
+            void (*fn)(float *) = (void (*)(float *))code;
+            fn(f);
+            check(f[0] == 3.0f && f[1] == -4.0f && f[2] == 1.0f && f[3] == 15.5f &&
+                      f[4] == 2.0f && f[5] == -1.0f && f[6] == 7.0f && f[7] == 21.0f,
+                  "ymm_f32_scale: 8 floats *2+1");
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+        x64_free(&buf);
+
+        x64_init(&buf);
+        build_ymm_int_branch(&buf);
+        code = exec_alloc(&buf);
+        check(code != NULL, "ymm_int_branch: code allocated");
+        if (code) {
+            IntFn fn = (IntFn)code;
+            check(fn(0, 0) == 9, "ymm_int_branch: blend+vcmpeqq sum == 9");
             VirtualFree(code, 0, MEM_RELEASE);
         }
         x64_free(&buf);

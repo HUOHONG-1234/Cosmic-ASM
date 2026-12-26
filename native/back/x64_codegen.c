@@ -236,7 +236,7 @@ typedef struct {
 
 static int aot_try_v22_loop(NumLoopCodegen *cg, const Bc *bc,
                             uint32_t start, uint32_t end,
-                            int allow_fma, int allow_reassoc) {
+                            int allow_fma, int allow_reassoc, int allow_fold) {
     int func_locals = 0;
     int found = -1;
     uint32_t best = 0;
@@ -270,6 +270,7 @@ static int aot_try_v22_loop(NumLoopCodegen *cg, const Bc *bc,
     env.cpu_tier = cg->cpu_tier;
     env.allow_fma = allow_fma;
     env.allow_reassoc = allow_reassoc;
+    env.allow_fold = allow_fold;
     env.max_slot = (uint32_t)func_locals;
     env.nfuncs = bc->nfuncs;
     env.funcs = fv;
@@ -279,7 +280,7 @@ static int aot_try_v22_loop(NumLoopCodegen *cg, const Bc *bc,
     size_t old_nlabels = cg->b->nlabels;
     size_t old_nfixups = cg->b->nfixups;
     int emitted = 0;
-    if (allow_reassoc) {
+    if (allow_fold) {
         int md = 0;
         /* a nested loop region is entered at its header, so the collapsed
          * whole-loop form sees the same clean state as the interpreter */
@@ -1282,7 +1283,7 @@ static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const
                             if (loops[k].start_pc >= start && loops[k].end_pc <= end) nested = 1;
                         /* with reassociation the outer loop can still be compiled as
                          * one collapsed blob (repeated inner map / reduction) */
-                        if (!nested || (bc.flags & CBC_FLAG_REASSOC)) {
+                        if (!nested || (bc.flags & CBC_FLAG_FOLD)) {
                             memset(&nl, 0, sizeof(nl));
                             nl.start_pc = start;
                             nl.end_pc = end;
@@ -1352,6 +1353,7 @@ static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const
         aot_tier = bc.cpu_tier;
     int aot_fma = (bc.flags & CBC_FLAG_FMA) ? 1 : 0;
     int aot_reassoc = (bc.flags & CBC_FLAG_REASSOC) ? 1 : 0;
+    int aot_fold = (bc.flags & CBC_FLAG_FOLD) ? 1 : 0;
     for (int k = 0; k < nloops; ++k) {
         NumLoopInfo *nl = &loops[k];
         x64_bind(b, loop_entry_lbl[k]);
@@ -1383,7 +1385,7 @@ static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const
                 cg.allow_reassoc = aot_reassoc;
                 b->cpu_tier = aot_tier;
                 b->allow_fma = aot_fma;
-                if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+                if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc, cg.allow_reassoc && aot_fold) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
             }
             int l_done = x64_new_label(b);
             x64_jmp(b, l_done);
@@ -1403,7 +1405,7 @@ static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const
                 cg.allow_fma = 0;
                 b->cpu_tier = COSMIC_CPU_V1;
                 b->allow_fma = 0;
-                if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+                if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc, cg.allow_reassoc && aot_fold) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
             }
             x64_bind(b, l_done);
         } else {
@@ -1421,7 +1423,7 @@ static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const
             cg.allow_fma = 0;
             b->cpu_tier = COSMIC_CPU_V1;
             b->allow_fma = 0;
-            if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
+            if (!aot_try_v22_loop(&cg, &bc, nl->start_pc, nl->end_pc, cg.allow_fma, cg.allow_reassoc, cg.allow_reassoc && aot_fold) && nl->ninsns > 0 && !nir_emit_loop(&cg)) numloop_codegen_emit(&cg);
         }
 
         x64_bind(b, l_fail);

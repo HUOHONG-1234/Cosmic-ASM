@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""v22.1: benchmark the Cosmic ASM numeric kernels against GCC -O3 C.
+"""v22.1/v22.4: benchmark the Cosmic ASM numeric kernels against GCC -O3 C.
 
 Compiles one C file with the same eight kernels as scripts/bench_v22.py under
 `-O3`, `-O3 -march=native` and `-O3 -march=native -ffast-math`, times them with
-QueryPerformanceCounter, and compares against the Cosmic ASM JIT (default IEEE
-vs #%fma/#%reassoc opt-in). Reports ns/op and core cycles/op.
+QueryPerformanceCounter, and compares against the Cosmic ASM JIT (default IEEE,
+`#%fma = on`, and `#%reassoc = on` + `#%fma = on`; v22.4 reassoc is real
+execution only, folding needs `#%fold` and is not measured here).
+
+`gcc_fast_fair` is the same fast-math build with the loop constants behind
+volatile globals (like `msvc_aggr_fair`): it separates "GCC got faster because
+it reassociates/vectorizes" from "GCC folded the loop away". Reports ns/op,
+core cycles/op and cosmic/gcc ratios.
 
 Usage:
     python scripts/bench_vs_gcc.py [--reps N] [--cc gcc] [--json]
@@ -162,7 +168,23 @@ BUILDS = [
     ("gcc_o3", ["-O3"]),
     ("gcc_native", ["-O3", "-march=native"]),
     ("gcc_fast", ["-O3", "-march=native", "-ffast-math"]),
+    ("gcc_fast_fair", ["-O3", "-march=native", "-ffast-math"]),
 ]
+
+GCC_COLS = ["gcc_o3", "gcc_native", "gcc_fast", "gcc_fast_fair"]
+
+
+def _fair_source() -> str:
+    """C_SOURCE with the loop constants behind volatile globals (same as msvc)."""
+    src = C_SOURCE
+    src = src.replace("static volatile double sink;",
+                      "static volatile double sink;\n"
+                      "static volatile double VK = 1.0000001, VC = 0.0000001, VK2 = 1.5, VC2 = 0.25;")
+    src = src.replace("1.0000001", "VK").replace("0.0000001", "VC")
+    src = src.replace("1.5", "VK2").replace("0.25", "VC2")
+    src = src.replace("static volatile double VK = VK, VC = VC, VK2 = VK2, VC2 = VC2;",
+                      "static volatile double VK = 1.0000001, VC = 0.0000001, VK2 = 1.5, VC2 = 0.25;")
+    return src
 
 
 def _run(cmd, cwd=ROOT):
@@ -204,12 +226,15 @@ def main(argv=None) -> int:
         tmp = Path(td)
         c_src = tmp / "kernels.c"
         c_src.write_text(C_SOURCE, encoding="utf-8")
+        fair_src = tmp / "kernels_fair.c"
+        fair_src.write_text(_fair_source(), encoding="utf-8")
         tsc_mhz, core_per_tsc = roof._tsc_info(cosmic, tmp)
         core_ghz = tsc_mhz * core_per_tsc / 1000.0
 
         for label, flags in BUILDS:
             exe = tmp / f"kernels_{label}.exe"
-            r = _run([args.cc, *flags, c_src, "-o", exe])
+            src = fair_src if label.endswith("_fair") else c_src
+            r = _run([args.cc, *flags, src, "-o", exe])
             if r.returncode != 0:
                 print(f"gcc build failed ({label}):\n{r.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
                 return 1
@@ -222,7 +247,8 @@ def main(argv=None) -> int:
                 if len(parts) >= 2 and parts[0] in results:
                     results[parts[0]][label] = float(parts[1])
 
-        for label, extra in (("cosmic_jit", ""), ("cosmic_optin", "#%reassoc = on\n#%fma = on\n")):
+        for label, extra in (("cosmic_jit", ""), ("cosmic_fma", "#%fma = on\n"),
+                             ("cosmic_reassoc", "#%reassoc = on\n#%fma = on\n")):
             sources = cosmic_sources(extra)
             for name in KERNEL_ORDER:
                 src = tmp / f"{name}_{label}.cos"
@@ -246,9 +272,9 @@ def main(argv=None) -> int:
                           "kernels": results}, indent=2))
         return 0
 
-    cols = ["gcc_o3", "gcc_native", "gcc_fast", "cosmic_jit", "cosmic_optin"]
+    cols = GCC_COLS + ["cosmic_jit", "cosmic_fma", "cosmic_reassoc"]
     if args.aot:
-        cols += ["cosmic_jit_aot", "cosmic_optin_aot"]
+        cols += ["cosmic_jit_aot", "cosmic_fma_aot", "cosmic_reassoc_aot"]
     print(f"tsc={tsc_mhz:.1f} MHz  core/tsc={core_per_tsc:.3f}  core={core_ghz:.2f} GHz")
     print("ns/op:")
     print(f"{'kernel':<11}" + "".join(f"{c:>18}" for c in cols))
@@ -268,18 +294,19 @@ def main(argv=None) -> int:
             ns = row.get(c)
             cells += f"{ns * core_ghz:>18.2f}" if ns is not None else f"{'-':>18}"
         print(f"{name:<11}{cells}")
-    variants = [("optin", "cosmic_optin")]
+    variants = [("default", "cosmic_jit"), ("fma", "cosmic_fma"), ("reassoc", "cosmic_reassoc")]
     if args.aot:
-        variants.append(("aot", "cosmic_optin_aot"))
+        variants += [("default_aot", "cosmic_jit_aot"), ("fma_aot", "cosmic_fma_aot"),
+                     ("reassoc_aot", "cosmic_reassoc_aot")]
     print("ratios (cosmic / gcc, <1 means Cosmic is faster):")
     print(f"{'kernel':<11}" + "".join(
-        f"{v + '/' + g:>18}" for v, _ in variants for g in ("gcc_o3", "gcc_native", "gcc_fast")))
+        f"{v + '/' + g:>16}" for v, _ in variants for g in GCC_COLS))
     for name in KERNEL_ORDER:
         row = results[name]
         cells = ""
         for _, key in variants:
-            for g in ("gcc_o3", "gcc_native", "gcc_fast"):
-                cells += f"{row[key] / row[g]:>17.2f}x"
+            for g in GCC_COLS:
+                cells += f"{row[key] / row[g]:>15.2f}x"
         print(f"{name:<11}{cells}")
     return 0
 

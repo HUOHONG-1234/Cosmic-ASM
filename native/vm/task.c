@@ -4,6 +4,8 @@
 
 #include "task.h"
 
+#include "jit.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -364,6 +366,10 @@ static void task_worker_exec(Task *t) {
     w->out = parent->out;
     w->errout = parent->errout;
     w->gc_lazy = parent->gc_lazy;
+    /* v22.3: workers inherit the parent's JIT configuration (and CPU tier), so
+     * task loops are compiled instead of being interpreted. */
+    w->cpu_tier = parent->cpu_tier;
+    vm_jit_clone_config(w, parent);
     t->bridge.task = t;
     w->host.userdata = &t->bridge;
     w->host.write = bridge_write;

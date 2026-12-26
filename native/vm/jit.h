@@ -13,6 +13,10 @@ typedef struct Vm Vm;
 void vm_jit_configure(Vm *vm, int enabled, int threshold, int stats);
 void vm_jit_free(Vm *vm);
 
+/* v22.3: 把 src 的 JIT 开关/阈值/统计配置复制到 dst（dst 是新载入的 VM，
+ * 例如 task worker）。src 没开 JIT 时什么都不做。 */
+void vm_jit_clone_config(Vm *dst, const Vm *src);
+
 /* 每次执行到向后跳转（回边）时由解释器调用。返回可执行的区域，或 NULL。 */
 JitRegion *vm_jit_backedge(Vm *vm, uint32_t target, uint32_t latch_pc_after);
 

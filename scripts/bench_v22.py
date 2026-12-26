@@ -167,6 +167,7 @@ MATMUL_COS = """#%math = float64
 }}
 array A = fill({n})
 array B = fill({n})
+array W = matrix_mul(A, B)
 var t0 = cpu_cycles()
 var w0 = monotonic_ms()
 array C = matrix_mul(A, B)

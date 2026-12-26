@@ -382,6 +382,12 @@ void x64_cmovnz_rr(X64Buf *buf, int dst, int src) {
     x64_u8(buf, 0x45);
     modrm_reg(buf, dst, src);
 }
+void x64_cmovcc_rr(X64Buf *buf, int cc, int dst, int src) {
+    rex(buf, 1, dst, src);
+    x64_u8(buf, 0x0F);
+    x64_u8(buf, (unsigned char)(0x40 | (cc & 0xF)));
+    modrm_reg(buf, dst, src);
+}
 
 static void shift_ri(X64Buf *buf, int extension, int reg, unsigned char count) {
     rex(buf, 1, 0, reg);
@@ -803,6 +809,67 @@ void x64_vfmadd213pd_m(X64Buf *buf, int dst, int mul, int base, int32_t disp) {
     vex256_rm(buf, 1, 2, 1, dst, mul, base, disp, 0xA8);
 }
 void x64_vaddps(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 0, 1, 0, dst, src1, src2, 0x58); }
+void x64_vcvtpd2ps(X64Buf *buf, int dst_xmm, int src_ymm) {
+    /* VEX.256.66.0F.WIG 5A /r: xmm <- 4 x f32 from 4 x f64 (upper lanes zeroed) */
+    vex256_rr(buf, 1, 1, 0, dst_xmm, 0, src_ymm, 0x5A);
+}
+
+/* ---------- v22.3: packed f32 loads/stores/mul/fma + 64-bit integer ops ---------- */
+void x64_vmovups_ym(X64Buf *buf, int ymm, int base, int32_t disp) {
+    vex256_rm(buf, 0, 1, 0, ymm, 0, base, disp, 0x10);
+}
+void x64_vmovups_my(X64Buf *buf, int base, int32_t disp, int ymm) {
+    vex256_rm(buf, 0, 1, 0, ymm, 0, base, disp, 0x11);
+}
+void x64_vmovups_ymr(X64Buf *buf, int ymm, int base, int index, int scale_log, int32_t disp) {
+    vex256_sib(buf, 0, 0x10, 0, ymm, 0, base, index, scale_log, disp);
+}
+void x64_vmovups_mry(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int ymm) {
+    vex256_sib(buf, 0, 0x11, 0, ymm, 0, base, index, scale_log, disp);
+}
+void x64_vmulps(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 0, 1, 0, dst, src1, src2, 0x59); }
+void x64_vfmadd231ps(X64Buf *buf, int dst, int src2, int src3) {
+    vex256_rr(buf, 1, 2, 0, dst, src2, src3, 0xB8);
+}
+void x64_vfmadd213ps(X64Buf *buf, int dst, int mul, int add) {
+    vex256_rr(buf, 1, 2, 0, dst, mul, add, 0xA8);
+}
+void x64_vbroadcastss_ym(X64Buf *buf, int ymm, int base, int32_t disp) {
+    /* VEX.256.66.0F38.W0 18 /r: ymm <- [base+disp] (4 bytes broadcast) */
+    vex256_rm(buf, 1, 2, 0, ymm, 0, base, disp, 0x18);
+}
+void x64_vpaddq(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 1, dst, src1, src2, 0xD4); }
+void x64_vpand(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0xDB); }
+void x64_vpxor(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0xEF); }
+void x64_vpcmpeqq(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 2, 0, dst, src1, src2, 0x29); }
+void x64_vblendvpd(X64Buf *buf, int dst, int src1, int src2, int mask) {
+    /* VEX.256.66.0F3A.W0 4B /r ib: imm8[7:4] selects the mask register */
+    vex3_l(buf, 1, 3, 0, 1, src1, dst, src2, -1);
+    x64_u8(buf, 0x4B);
+    modrm_reg(buf, dst, src2);
+    x64_u8(buf, (unsigned char)((mask & 0xF) << 4));
+}
+void x64_vpbroadcastq(X64Buf *buf, int ymm, int base, int32_t disp) {
+    /* VEX.256.66.0F38.W0 59 /r: ymm <- [base+disp] (8 bytes broadcast) */
+    vex256_rm(buf, 1, 2, 0, ymm, 0, base, disp, 0x59);
+}
+void x64_vpbroadcastq_xx(X64Buf *buf, int dst_ymm, int src_xmm) {
+    /* VEX.256.66.0F38.W0 59 /r with a register source: ymm <- 4x xmm[63:0] */
+    vex256_rr(buf, 1, 2, 0, dst_ymm, 0, src_xmm, 0x59);
+}
+void x64_vmovupd_rr(X64Buf *buf, int dst, int src) {
+    /* VEX.256.66.0F.WIG 10 /r (vvvv = 1111 encoded as 0 here) */
+    vex256_rr(buf, 1, 1, 0, dst, 0, src, 0x10);
+}
+void x64_vpcmpgtq(X64Buf *buf, int dst, int src1, int src2) {
+    vex256_rr(buf, 1, 2, 0, dst, src1, src2, 0x37);
+}
+void x64_vmovmskpd(X64Buf *buf, int gpr, int ymm) {
+    /* VEX.256.66.0F.WIG 50 /r: r32 <- sign bits of the 4 double lanes */
+    vex3_l(buf, 1, 1, 0, 1, 0, gpr, ymm, -1);
+    x64_u8(buf, 0x50);
+    modrm_reg(buf, gpr, ymm);
+}
 void x64_vextractf128(X64Buf *buf, int dst_xmm, int src_ymm, int imm8) {
     /* VEX.256.66.0F3A.W0 19 /r ib: reg = src ymm, rm = dst xmm */
     vex3_l(buf, 1, 3, 0, 1, 0, src_ymm, dst_xmm, -1);
@@ -900,4 +967,50 @@ void x64_vmovss_xmi(X64Buf *buf, int dst, int base, int index, int scale_log, in
 }
 void x64_vmovss_mxi(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int src) {
     vex_rm_sib(buf, 2, 0x11, src, base, index, scale_log, disp);
+}
+
+/* ---------- v22.4: float vector helpers (AVX2 + 128-bit scalar lanes) ---------- */
+static void vex256_rr_imm(X64Buf *buf, unsigned char pp, unsigned char map, unsigned char w,
+                          int dst, int src1, int src2, unsigned char opcode, unsigned char imm) {
+    vex3_l(buf, pp, map, w, 1, src1, dst, src2, -1);
+    x64_u8(buf, opcode);
+    modrm_reg(buf, dst, src2);
+    x64_u8(buf, imm);
+}
+void x64_vcvtps2pd(X64Buf *buf, int dst_ymm, int src_xmm) {
+    /* VEX.256.0F.WIG 5A /r: ymm <- 4 x f64 from 4 x f32 */
+    vex256_rr(buf, 0, 1, 0, dst_ymm, 0, src_xmm, 0x5A);
+}
+void x64_vsqrtpd(X64Buf *buf, int dst, int src) { vex256_rr(buf, 1, 1, 0, dst, 0, src, 0x51); }
+void x64_vsqrtps(X64Buf *buf, int dst, int src) { vex256_rr(buf, 0, 1, 0, dst, 0, src, 0x51); }
+void x64_vandpd(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0x54); }
+void x64_vandpd_128(X64Buf *buf, int dst, int src1, int src2) { vex_rr(buf, 1, 1, 0, dst, src1, src2, 0x54); }
+void x64_vandps_128(X64Buf *buf, int dst, int src1, int src2) { vex_rr(buf, 0, 1, 0, dst, src1, src2, 0x54); }
+void x64_vmaxpd(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0x5F); }
+void x64_vminpd(X64Buf *buf, int dst, int src1, int src2) { vex256_rr(buf, 1, 1, 0, dst, src1, src2, 0x5D); }
+void x64_vcmppd(X64Buf *buf, int dst, int src1, int src2, unsigned char imm) {
+    vex256_rr_imm(buf, 1, 1, 0, dst, src1, src2, 0xC2, imm);
+}
+void x64_vroundpd(X64Buf *buf, int dst, int src, unsigned char imm) {
+    vex256_rr_imm(buf, 1, 3, 0, dst, 0, src, 0x09, imm);
+}
+void x64_vroundsd(X64Buf *buf, int dst, int src1_merge, int src2, unsigned char imm) {
+    /* VEX.128.66.0F3A.WIG 0B /r ib; vvvv is reserved (1111) for ROUNDSD */
+    (void)src1_merge;
+    vex_rr(buf, 1, 3, 0, dst, 0, src2, 0x0B);
+    x64_u8(buf, imm);
+}
+void x64_vroundss(X64Buf *buf, int dst, int src1_merge, int src2, unsigned char imm) {
+    (void)src1_merge;
+    vex_rr(buf, 1, 3, 0, dst, 0, src2, 0x0A);
+    x64_u8(buf, imm);
+}
+void x64_vmulps_128(X64Buf *buf, int dst, int src1, int src2) { vex_rr(buf, 0, 1, 0, dst, src1, src2, 0x59); }
+void x64_vaddps_128(X64Buf *buf, int dst, int src1, int src2) { vex_rr(buf, 0, 1, 0, dst, src1, src2, 0x58); }
+void x64_vbroadcastss_xm(X64Buf *buf, int xmm, int base, int32_t disp) {
+    /* VEX.128.66.0F38.W0 18 /r: xmm <- [base+disp] (4 bytes broadcast) */
+    vex_rm(buf, 1, 2, 0, xmm, 0, base, disp, 0x18);
+}
+void x64_vmulsd_xmi(X64Buf *buf, int dst, int src1, int base, int index, int scale_log, int32_t disp) {
+    vex_sib_r(buf, 3, 0x59, 0, dst, src1, base, index, scale_log, disp);
 }

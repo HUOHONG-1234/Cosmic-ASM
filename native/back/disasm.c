@@ -81,9 +81,9 @@ int bc_disasm(const unsigned char *data, size_t len, FILE *out) {
         }
     }
     if (img.version == 2)
-        fprintf(out, "CBC2 version=2 isa=%u math_mode=%u precision=%u flags=0x%04x types=%s entry=%u consts=%u code=%u funcs=%u\n",
+        fprintf(out, "CBC2 version=2 isa=%u math_mode=%u precision=%u flags=0x%04x types=%s entry=%u consts=%u code=%u funcs=%u threads=%u\n",
                 img.isa_version, img.math_mode, img.precision, img.flags, img.has_types ? "yes" : "no",
-                entry, const_count, code_count, func_count);
+                entry, const_count, code_count, func_count, (unsigned)img.flags2);
     else
         fprintf(out, "CBC1 (ESU legacy) math_mode=%u precision=%u types=no entry=%u consts=%u code=%u funcs=%u\n",
                 img.math_mode, img.precision, entry, const_count, code_count, func_count);

@@ -216,3 +216,121 @@ def test_stage0_stage1_reassoc_parity(tmp_path):
     r = run([COSMICVM, stage1, "--", src, "-o", b])
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
     assert a.read_bytes() == b.read_bytes()
+
+def test_fold_flag_in_cbc_header(tmp_path):
+    src = tmp_path / "f.cos"
+    src.write_text("#%reassoc = on\n#%fold = on\n#%threads = 3\nprint(1)\n", encoding="utf-8")
+    cbc = tmp_path / "f.cbc"
+    assert run([COSMICC, src, "-o", cbc]).returncode == 0
+    data = cbc.read_bytes()
+    flags = data[6] | (data[7] << 8)
+    assert flags & 0x0010
+    assert (data[74] | (data[75] << 8)) == 3
+
+
+def test_fold_without_reassoc_is_rejected(tmp_path):
+    src = tmp_path / "bad.cos"
+    src.write_text("#%fold = on\nprint(1)\n", encoding="utf-8")
+    r = run([COSMICC, src, "-o", tmp_path / "bad.cbc"])
+    assert r.returncode != 0
+    assert "requires '#%reassoc = on'" in r.stderr.decode("utf-8", "replace")
+
+
+def test_stage0_stage1_fold_threads_parity(tmp_path):
+    stage1 = tmp_path / "stage1.cbc"
+    asm = ROOT / "native" / "front" / "asm" / "cosmicc.cos"
+    r = run([COSMICC, asm, "-o", stage1])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    src = tmp_path / "p.cos"
+    src.write_text("#%reassoc = on\n#%fold = on\n#%threads = 3\n#%math = float64\nprint(1)\n",
+                   encoding="utf-8")
+    a = tmp_path / "a.cbc"
+    b = tmp_path / "b.cbc"
+    assert run([COSMICC, src, "-o", a]).returncode == 0
+    r = run([COSMICVM, stage1, "--", src, "-o", b])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    assert a.read_bytes() == b.read_bytes()
+
+FASTFLOAT_RED = """#%math = float64
+#%precision = 17
+{ff}function red(n)
+{{
+    let i = 0
+    let s = 0.0
+    while (i < n)
+    {{
+        set s = s + 0.1 * i * 0.01
+        set i = i + 1
+    }}
+    return s
+}}
+var r = red(1000)
+print(r)
+"""
+
+
+def test_fastfloat_sets_fma_and_reassoc(tmp_path):
+    src = tmp_path / "ff.cos"
+    src.write_text("#%fastfloat = on\nprint(1)\n", encoding="utf-8")
+    cbc = tmp_path / "ff.cbc"
+    r = run([COSMICC, src, "-o", cbc])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    data = cbc.read_bytes()
+    flags = data[6] | (data[7] << 8)
+    assert flags & 0x0002, flags   # CBC_FLAG_FMA
+    assert flags & 0x0004, flags   # CBC_FLAG_REASSOC
+
+
+def test_fastfloat_matches_fma_plus_reassoc(tmp_path):
+    (tmp_path / "ff_a.cos").write_text(FASTFLOAT_RED.format(ff="#%fastfloat = on\n"), encoding="utf-8")
+    (tmp_path / "ff_b.cos").write_text(FASTFLOAT_RED.format(ff="#%fma = on\n#%reassoc = on\n"), encoding="utf-8")
+    outs = []
+    for tag in ("a", "b"):
+        cbc = tmp_path / f"{tag}.cbc"
+        r = run([COSMICC, "-O2", tmp_path / f"ff_{tag}.cos", "-o", cbc])
+        assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+        rr = run([COSMIC, "run", cbc, "--no-cache", "--no-jit"])
+        assert rr.returncode == 0, rr.stderr.decode("utf-8", "replace")
+        outs.append(rr.stdout.decode().strip())
+    assert outs[0] == outs[1]
+
+
+def test_fastfloat_off_clears_flags(tmp_path):
+    src = tmp_path / "ffoff.cos"
+    src.write_text("#%fastfloat = on\n#%fastfloat = off\nprint(1)\n", encoding="utf-8")
+    cbc = tmp_path / "ffoff.cbc"
+    r = run([COSMICC, src, "-o", cbc])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    data = cbc.read_bytes()
+    flags = data[6] | (data[7] << 8)
+    assert not (flags & 0x0006), flags
+
+
+def test_fastfloat_invalid_rejected(tmp_path):
+    src = tmp_path / "ffbad.cos"
+    src.write_text("#%fastfloat = maybe\n", encoding="utf-8")
+    r = run([COSMICC, src, "-o", tmp_path / "ffbad.cbc"])
+    assert r.returncode != 0
+    assert "fastfloat" in r.stderr.decode("utf-8", "replace")
+
+
+def test_fastfloat_implies_reassoc_for_fold(tmp_path):
+    src = tmp_path / "fffold.cos"
+    src.write_text("#%fastfloat = on\n#%fold = on\nprint(1)\n", encoding="utf-8")
+    r = run([COSMICC, src, "-o", tmp_path / "fffold.cbc"])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+
+
+def test_stage0_stage1_fastfloat_parity(tmp_path):
+    stage1 = tmp_path / "stage1.cbc"
+    asm = ROOT / "native" / "front" / "asm" / "cosmicc.cos"
+    r = run([COSMICC, asm, "-o", stage1])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    src = tmp_path / "p.cos"
+    src.write_text("#%fastfloat = on\n#%math = float64\nprint(1.5)\n", encoding="utf-8")
+    a = tmp_path / "a.cbc"
+    b = tmp_path / "b.cbc"
+    assert run([COSMICC, src, "-o", a]).returncode == 0
+    r = run([COSMICVM, stage1, "--", src, "-o", b])
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    assert a.read_bytes() == b.read_bytes()

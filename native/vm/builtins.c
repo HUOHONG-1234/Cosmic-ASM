@@ -7,6 +7,7 @@
 #include "crypto.h"
 #include "cbc.h"
 #include "typeinfo.h"
+#include "tls13.h"
 #include <errno.h>
 #include <ctype.h>
 #include <complex.h>
@@ -24,6 +25,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
 #endif
 
 /* ============================================================
@@ -1224,63 +1228,723 @@ static Value bi_matrix_at(Vm *vm, Value *args, int argc) {
 }
 /* v22: matrix multiply kernel.  All variants accumulate each C[i][j] over k
  * in ascending order (exactly like the naive i-j-k loop), so default results
- * remain bit-identical; FMA is only used when #%fma = on. */
+ * remain bit-identical; FMA is only used when #%fma = on.
+ * v22.3: register-blocked (4 rows x 8 cols for AVX2, 4x4 for scalar). */
 static void matmul_scalar(double *__restrict c, const double *__restrict a,
                           const double *__restrict b, size_t rows, size_t inner, size_t cols) {
-    for (size_t i = 0; i < rows; i++) {
+    size_t i = 0, j0, k;
+    for (; i + 4 <= rows; i += 4) {
+        const double *a0 = a + (i + 0) * inner, *a1 = a + (i + 1) * inner;
+        const double *a2 = a + (i + 2) * inner, *a3 = a + (i + 3) * inner;
+        double *c0 = c + (i + 0) * cols, *c1 = c + (i + 1) * cols;
+        double *c2 = c + (i + 2) * cols, *c3 = c + (i + 3) * cols;
+        for (j0 = 0; j0 + 4 <= cols; j0 += 4) {
+            double s00 = 0, s01 = 0, s02 = 0, s03 = 0;
+            double s10 = 0, s11 = 0, s12 = 0, s13 = 0;
+            double s20 = 0, s21 = 0, s22 = 0, s23 = 0;
+            double s30 = 0, s31 = 0, s32 = 0, s33 = 0;
+            for (k = 0; k < inner; k++) {
+                const double *bk = b + k * cols + j0;
+                double v0 = a0[k], v1 = a1[k], v2 = a2[k], v3 = a3[k];
+                s00 += v0 * bk[0]; s01 += v0 * bk[1]; s02 += v0 * bk[2]; s03 += v0 * bk[3];
+                s10 += v1 * bk[0]; s11 += v1 * bk[1]; s12 += v1 * bk[2]; s13 += v1 * bk[3];
+                s20 += v2 * bk[0]; s21 += v2 * bk[1]; s22 += v2 * bk[2]; s23 += v2 * bk[3];
+                s30 += v3 * bk[0]; s31 += v3 * bk[1]; s32 += v3 * bk[2]; s33 += v3 * bk[3];
+            }
+            c0[j0] = s00; c0[j0 + 1] = s01; c0[j0 + 2] = s02; c0[j0 + 3] = s03;
+            c1[j0] = s10; c1[j0 + 1] = s11; c1[j0 + 2] = s12; c1[j0 + 3] = s13;
+            c2[j0] = s20; c2[j0 + 1] = s21; c2[j0 + 2] = s22; c2[j0 + 3] = s23;
+            c3[j0] = s30; c3[j0 + 1] = s31; c3[j0 + 2] = s32; c3[j0 + 3] = s33;
+        }
+        for (; j0 < cols; j0++) {
+            double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            for (k = 0; k < inner; k++) {
+                double bv = b[k * cols + j0];
+                s0 += a0[k] * bv; s1 += a1[k] * bv; s2 += a2[k] * bv; s3 += a3[k] * bv;
+            }
+            c0[j0] = s0; c1[j0] = s1; c2[j0] = s2; c3[j0] = s3;
+        }
+    }
+    for (; i < rows; i++) {
         double *ci = c + i * cols;
-        for (size_t j = 0; j < cols; j++) ci[j] = 0.0;
-        for (size_t k = 0; k < inner; k++) {
+        for (j0 = 0; j0 < cols; j0++) ci[j0] = 0.0;
+        for (k = 0; k < inner; k++) {
             double aik = a[i * inner + k];
             const double *bk = b + k * cols;
-            for (size_t j = 0; j < cols; j++) ci[j] += aik * bk[j];
+            for (j0 = 0; j0 < cols; j0++) ci[j0] += aik * bk[j0];
         }
     }
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-__attribute__((target("avx2")))
-static void matmul_avx2(double *__restrict c, const double *__restrict a,
-                        const double *__restrict b, size_t rows, size_t inner, size_t cols) {
-    for (size_t i = 0; i < rows; i++) {
-        double *ci = c + i * cols;
-        for (size_t j = 0; j < cols; j++) ci[j] = 0.0;
-        for (size_t k = 0; k < inner; k++) {
-            __m256d va = _mm256_set1_pd(a[i * inner + k]);
-            const double *bk = b + k * cols;
-            size_t j = 0;
-            for (; j + 4 <= cols; j += 4) {
-                __m256d vb = _mm256_loadu_pd(bk + j);
-                __m256d vc = _mm256_loadu_pd(ci + j);
-                vc = _mm256_add_pd(vc, _mm256_mul_pd(va, vb));
-                _mm256_storeu_pd(ci + j, vc);
-            }
-            for (; j < cols; j++) ci[j] += a[i * inner + k] * bk[j];
+/* v22.4: blocked + packed matmul.  The 4x8 microkernel keeps 8 YMM
+ * accumulators, 4 broadcast A values and 2 B vectors (14 of 16 YMM) and
+ * reaches the 8 mult-adds/cycle FMA peak (4/cycle for the strict mul+add
+ * variant).  A panels are packed to [ir][k][4] and B panels to [jr][k][8] so
+ * every inner-loop load is contiguous; k blocks run in ascending order, so
+ * the result stays bit-identical to the scalar k-ascending loop (FMA only
+ * with #%fma). */
+#define MM_MR 4
+#define MM_NR 8
+#define MM_MC 32
+#define MM_KC 128
+/* v22.5: NC 64 -> 512.  A packed panel is reused across the whole NC block;
+ * with NC=64 an n=1024 matmul repacked A 16 times (0.085 ns/op), with 512 it
+ * repacks twice (0.053 ns/op); the B panel stays small enough for L2. */
+#define MM_NC 512
+
+static void mm_pack_a(double *__restrict ap, const double *__restrict a,
+                      size_t lda, size_t rows, size_t kc) {
+    size_t ir, k;
+    for (ir = 0; ir < rows; ir += MM_MR) {
+        const double *r0 = a + (ir + 0) * lda, *r1 = a + (ir + 1) * lda;
+        const double *r2 = a + (ir + 2) * lda, *r3 = a + (ir + 3) * lda;
+        double *d = ap + ir * kc;
+        for (k = 0; k < kc; k++) {
+            d[k * 4 + 0] = r0[k];
+            d[k * 4 + 1] = r1[k];
+            d[k * 4 + 2] = r2[k];
+            d[k * 4 + 3] = r3[k];
         }
     }
 }
 
-__attribute__((target("avx2,fma")))
-static void matmul_avx2_fma(double *__restrict c, const double *__restrict a,
-                            const double *__restrict b, size_t rows, size_t inner, size_t cols) {
-    for (size_t i = 0; i < rows; i++) {
-        double *ci = c + i * cols;
-        for (size_t j = 0; j < cols; j++) ci[j] = 0.0;
-        for (size_t k = 0; k < inner; k++) {
-            __m256d va = _mm256_set1_pd(a[i * inner + k]);
-            const double *bk = b + k * cols;
-            size_t j = 0;
-            for (; j + 4 <= cols; j += 4) {
-                __m256d vb = _mm256_loadu_pd(bk + j);
-                __m256d vc = _mm256_loadu_pd(ci + j);
-                vc = _mm256_fmadd_pd(va, vb, vc);
-                _mm256_storeu_pd(ci + j, vc);
-            }
-            for (; j < cols; j++) ci[j] += a[i * inner + k] * bk[j];
+static void mm_pack_b(double *__restrict bp, const double *__restrict b,
+                      size_t ldb, size_t kc, size_t cols) {
+    size_t jr, k;
+    for (jr = 0; jr < cols; jr += MM_NR) {
+        double *d = bp + jr * kc;
+        for (k = 0; k < kc; k++) {
+            const double *s = b + k * ldb + jr;
+            d[k * 8 + 0] = s[0]; d[k * 8 + 1] = s[1];
+            d[k * 8 + 2] = s[2]; d[k * 8 + 3] = s[3];
+            d[k * 8 + 4] = s[4]; d[k * 8 + 5] = s[5];
+            d[k * 8 + 6] = s[6]; d[k * 8 + 7] = s[7];
         }
     }
 }
+
+__attribute__((target("avx2")))
+static void mm_kernel4x8(double *__restrict c, size_t ldc,
+                         const double *__restrict ap, const double *__restrict bp, size_t kc) {
+    __m256d d00 = _mm256_loadu_pd(c + 0 * ldc), d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+    __m256d d10 = _mm256_loadu_pd(c + 1 * ldc), d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+    __m256d d20 = _mm256_loadu_pd(c + 2 * ldc), d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+    __m256d d30 = _mm256_loadu_pd(c + 3 * ldc), d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        __m256d b0 = _mm256_loadu_pd(bp + k * 8);
+        __m256d b1 = _mm256_loadu_pd(bp + k * 8 + 4);
+        __m256d a0 = _mm256_set1_pd(ap[k * 4 + 0]);
+        __m256d a1 = _mm256_set1_pd(ap[k * 4 + 1]);
+        __m256d a2 = _mm256_set1_pd(ap[k * 4 + 2]);
+        __m256d a3 = _mm256_set1_pd(ap[k * 4 + 3]);
+        d00 = _mm256_add_pd(d00, _mm256_mul_pd(a0, b0));
+        d01 = _mm256_add_pd(d01, _mm256_mul_pd(a0, b1));
+        d10 = _mm256_add_pd(d10, _mm256_mul_pd(a1, b0));
+        d11 = _mm256_add_pd(d11, _mm256_mul_pd(a1, b1));
+        d20 = _mm256_add_pd(d20, _mm256_mul_pd(a2, b0));
+        d21 = _mm256_add_pd(d21, _mm256_mul_pd(a2, b1));
+        d30 = _mm256_add_pd(d30, _mm256_mul_pd(a3, b0));
+        d31 = _mm256_add_pd(d31, _mm256_mul_pd(a3, b1));
+    }
+    _mm256_storeu_pd(c + 0 * ldc, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01);
+    _mm256_storeu_pd(c + 1 * ldc, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11);
+    _mm256_storeu_pd(c + 2 * ldc, d20); _mm256_storeu_pd(c + 2 * ldc + 4, d21);
+    _mm256_storeu_pd(c + 3 * ldc, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31);
+}
+
+__attribute__((target("avx2,fma")))
+static void mm_kernel4x8_fma(double *__restrict c, size_t ldc,
+                             const double *__restrict ap, const double *__restrict bp, size_t kc) {
+    __m256d d00 = _mm256_loadu_pd(c + 0 * ldc), d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+    __m256d d10 = _mm256_loadu_pd(c + 1 * ldc), d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+    __m256d d20 = _mm256_loadu_pd(c + 2 * ldc), d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+    __m256d d30 = _mm256_loadu_pd(c + 3 * ldc), d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        __m256d b0 = _mm256_loadu_pd(bp + k * 8);
+        __m256d b1 = _mm256_loadu_pd(bp + k * 8 + 4);
+        __m256d a0 = _mm256_set1_pd(ap[k * 4 + 0]);
+        __m256d a1 = _mm256_set1_pd(ap[k * 4 + 1]);
+        __m256d a2 = _mm256_set1_pd(ap[k * 4 + 2]);
+        __m256d a3 = _mm256_set1_pd(ap[k * 4 + 3]);
+        d00 = _mm256_fmadd_pd(a0, b0, d00);
+        d01 = _mm256_fmadd_pd(a0, b1, d01);
+        d10 = _mm256_fmadd_pd(a1, b0, d10);
+        d11 = _mm256_fmadd_pd(a1, b1, d11);
+        d20 = _mm256_fmadd_pd(a2, b0, d20);
+        d21 = _mm256_fmadd_pd(a2, b1, d21);
+        d30 = _mm256_fmadd_pd(a3, b0, d30);
+        d31 = _mm256_fmadd_pd(a3, b1, d31);
+    }
+    _mm256_storeu_pd(c + 0 * ldc, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01);
+    _mm256_storeu_pd(c + 1 * ldc, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11);
+    _mm256_storeu_pd(c + 2 * ldc, d20); _mm256_storeu_pd(c + 2 * ldc + 4, d21);
+    _mm256_storeu_pd(c + 3 * ldc, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31);
+}
+
+/* Remainders of a block that the 4x8 microkernel does not cover (fewer than
+ * 4 rows or fewer than 8 columns).  Scalar, k ascending, same rounding. */
+static void mm_tails(double *__restrict c, const double *__restrict a, const double *__restrict b,
+                     size_t inner, size_t cols, size_t ic, size_t mcb, size_t jc, size_t ncb,
+                     size_t pc, size_t kcb, size_t mfull, size_t nfull) {
+    size_t i, j, k;
+    for (i = mfull; i < mcb; i++) {
+        double *ci = c + (ic + i) * cols + jc;
+        const double *ai = a + (ic + i) * inner + pc;
+        for (j = 0; j < nfull; j++) {
+            double s = ci[j];
+            for (k = 0; k < kcb; k++) s += ai[k] * b[(pc + k) * cols + jc + j];
+            ci[j] = s;
+        }
+    }
+    for (j = nfull; j < ncb; j++) {
+        size_t gj = jc + j;
+        for (i = 0; i < mcb; i++) {
+            double *cp = c + (ic + i) * cols + gj;
+            const double *ai = a + (ic + i) * inner + pc;
+            double s = *cp;
+            for (k = 0; k < kcb; k++) s += ai[k] * b[(pc + k) * cols + gj];
+            *cp = s;
+        }
+    }
+}
+
+/* v22.5: ap/bp are caller-owned pack scratch (MM_MC*MM_KC and MM_NC*MM_KC
+ * doubles).  The thread pool hands out persistent buffers so a call does not
+ * hit malloc/free; a NULL pair falls back to one-shot allocation. */
+__attribute__((target("avx2")))
+static void matmul_avx2(double *__restrict c, const double *__restrict a,
+                        const double *__restrict b, size_t rows, size_t inner, size_t cols,
+                        double *ap, double *bp) {
+    if (rows == 0 || inner == 0 || cols == 0) return;
+
+    int own = 0;
+    if (!ap || !bp) {
+        double *a2 = (double *)malloc((size_t)MM_MC * MM_KC * sizeof(double));
+        double *b2 = (double *)malloc((size_t)MM_NC * MM_KC * sizeof(double));
+        if (!a2 || !b2) { free(a2); free(b2); matmul_scalar(c, a, b, rows, inner, cols); return; }
+        ap = a2; bp = b2; own = 1;
+    }
+    size_t jc, pc, ic, jr, ir;
+    for (jc = 0; jc < cols; jc += MM_NC) {
+        size_t ncb = cols - jc < MM_NC ? cols - jc : MM_NC;
+        size_t nfull = (ncb / MM_NR) * MM_NR;
+        for (pc = 0; pc < inner; pc += MM_KC) {
+            size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
+            if (nfull) mm_pack_b(bp, b + pc * cols + jc, cols, kcb, nfull);
+            for (ic = 0; ic < rows; ic += MM_MC) {
+                size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
+                size_t mfull = (mcb / MM_MR) * MM_MR;
+                if (mfull && nfull) mm_pack_a(ap, a + ic * inner + pc, inner, mfull, kcb);
+                for (jr = 0; jr < nfull; jr += MM_NR)
+                    for (ir = 0; ir < mfull; ir += MM_MR)
+                        mm_kernel4x8(c + (ic + ir) * cols + jc + jr, cols,
+                                     ap + ir * kcb, bp + jr * kcb, kcb);
+                if (mfull < mcb || nfull < ncb)
+                    mm_tails(c, a, b, inner, cols, ic, mcb, jc, ncb, pc, kcb, mfull, nfull);
+            }
+        }
+    }
+    if (own) { free(ap); free(bp); }
+}
+
+__attribute__((target("avx2,fma")))
+static void matmul_avx2_fma(double *__restrict c, const double *__restrict a,
+                            const double *__restrict b, size_t rows, size_t inner, size_t cols,
+                            double *ap, double *bp) {
+    if (rows == 0 || inner == 0 || cols == 0) return;
+
+    int own = 0;
+    if (!ap || !bp) {
+        double *a2 = (double *)malloc((size_t)MM_MC * MM_KC * sizeof(double));
+        double *b2 = (double *)malloc((size_t)MM_NC * MM_KC * sizeof(double));
+        if (!a2 || !b2) { free(a2); free(b2); matmul_scalar(c, a, b, rows, inner, cols); return; }
+        ap = a2; bp = b2; own = 1;
+    }
+    size_t jc, pc, ic, jr, ir;
+    for (jc = 0; jc < cols; jc += MM_NC) {
+        size_t ncb = cols - jc < MM_NC ? cols - jc : MM_NC;
+        size_t nfull = (ncb / MM_NR) * MM_NR;
+        for (pc = 0; pc < inner; pc += MM_KC) {
+            size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
+            if (nfull) mm_pack_b(bp, b + pc * cols + jc, cols, kcb, nfull);
+            for (ic = 0; ic < rows; ic += MM_MC) {
+                size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
+                size_t mfull = (mcb / MM_MR) * MM_MR;
+                if (mfull && nfull) mm_pack_a(ap, a + ic * inner + pc, inner, mfull, kcb);
+                for (jr = 0; jr < nfull; jr += MM_NR)
+                    for (ir = 0; ir < mfull; ir += MM_MR)
+                        mm_kernel4x8_fma(c + (ic + ir) * cols + jc + jr, cols,
+                                         ap + ir * kcb, bp + jr * kcb, kcb);
+                if (mfull < mcb || nfull < ncb)
+                    mm_tails(c, a, b, inner, cols, ic, mcb, jc, ncb, pc, kcb, mfull, nfull);
+            }
+        }
+    }
+    if (own) { free(ap); free(bp); }
+}
 #endif
+
+/* v22.3: matrix_mul worker threads.  Row bands are independent (each C[i][*]
+ * is computed by exactly one worker) and every element still accumulates over
+ * k in ascending order, so the threaded result is bit-identical to the serial
+ * one.  The count comes from #%threads = N (0 = auto), overridden by the
+ * COSMIC_THREADS environment variable. */
+static int mm_num_cpus(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    return n;
+}
+
+static int mm_env_threads(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        const char *e = getenv("COSMIC_THREADS");
+        cached = -1;
+        if (e && *e) {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            if (end && !*end && v >= 0 && v <= 64) cached = (int)v;
+        }
+    }
+    return cached;
+}
+
+/* v22.5: hybrid spin-then-sleep wait.  A pure condition-variable handoff
+ * costs tens of microseconds per call, comparable to a worker band of a
+ * 256x256 matmul.  Both sides spin for COSMIC_MM_SPIN pause iterations
+ * (default 2048) before falling back to the CV, so back-to-back calls hand
+ * off without a kernel transition; on a loaded machine the spinner backs off
+ * to sleep instead of stealing the core it waits for. */
+#if defined(_WIN32)
+typedef LONG mm_atomic_t;
+static long mm_atomic_load(const volatile mm_atomic_t *p) { return (long)(*(const volatile mm_atomic_t *)p); }
+static void mm_atomic_store(volatile mm_atomic_t *p, long v) { InterlockedExchange((volatile LONG *)p, (LONG)v); }
+static long mm_atomic_dec(volatile mm_atomic_t *p) { return (long)InterlockedDecrement((volatile LONG *)p); }
+static long mm_atomic_inc(volatile mm_atomic_t *p) { return (long)InterlockedIncrement((volatile LONG *)p); }
+static int mm_atomic_cas(volatile mm_atomic_t *p, long cmp, long val) {
+    return InterlockedCompareExchange((volatile LONG *)p, (LONG)val, (LONG)cmp) == (LONG)cmp;
+}
+#else
+typedef int mm_atomic_t;
+static long mm_atomic_load(const volatile mm_atomic_t *p) { return (long)__atomic_load_n((const mm_atomic_t *)p, __ATOMIC_ACQUIRE); }
+static void mm_atomic_store(volatile mm_atomic_t *p, long v) { __atomic_store_n((mm_atomic_t *)p, (int)v, __ATOMIC_RELEASE); }
+static long mm_atomic_dec(volatile mm_atomic_t *p) { return (long)__atomic_sub_fetch((mm_atomic_t *)p, 1, __ATOMIC_ACQ_REL); }
+static long mm_atomic_inc(volatile mm_atomic_t *p) { return (long)__atomic_add_fetch((mm_atomic_t *)p, 1, __ATOMIC_ACQ_REL); }
+static int mm_atomic_cas(volatile mm_atomic_t *p, long cmp, long val) {
+    int c = (int)cmp;
+    return __atomic_compare_exchange_n((mm_atomic_t *)p, &c, (int)val, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static void mm_cpu_pause(void) {
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static double mm_wall_secs(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart / (double)f.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+static void mm_calib_burn(volatile unsigned long long *sink, int chunks) {
+    unsigned long long x = *sink;
+    for (int c = 0; c < chunks; c++) {
+        for (long i = 0; i < 100000L; i++) {
+            x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+            x ^= x >> 29;
+        }
+    }
+    *sink = x;
+}
+
+static double mm_proc_cpu_secs(void) {
+#ifdef _WIN32
+    FILETIME c, e, k, u;
+    if (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) {
+        ULARGE_INTEGER kk, uu;
+        kk.LowPart = k.dwLowDateTime; kk.HighPart = k.dwHighDateTime;
+        uu.LowPart = u.dwLowDateTime; uu.HighPart = u.dwHighDateTime;
+        return (double)(kk.QuadPart + uu.QuadPart) * 1e-7;
+    }
+    return 0.0;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0)
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return 0.0;
+#endif
+}
+
+static volatile mm_atomic_t g_mm_calib_ready;
+static volatile mm_atomic_t g_mm_calib_go;
+static volatile mm_atomic_t g_mm_calib_done;
+
+static void mm_calib_helper(void) {
+    volatile unsigned long long sink = 0x9E3779B97F4A7C15ULL;
+    mm_atomic_inc(&g_mm_calib_ready);
+    while (!mm_atomic_load(&g_mm_calib_go)) mm_cpu_pause();
+    mm_calib_burn(&sink, 20);
+    mm_atomic_inc(&g_mm_calib_done);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI mm_calib_entry(LPVOID p) { (void)p; mm_calib_helper(); return 0; }
+#else
+static void *mm_calib_entry(void *p) { (void)p; mm_calib_helper(); return NULL; }
+#endif
+
+/* v22.5: effective core count.  host-1 helpers park on a spin barrier, then
+ * all host threads run the same fixed CPU burn; E = host * T1 / Tn where T1
+ * is the main thread's solo burn and Tn the wall time of the parallel burn
+ * (waited on the barrier first, so thread startup is not counted).  On an
+ * idle 6-core box E ~ 6; when the machine is busy E drops (e.g. 2.8) and
+ * spawning six workers only adds preemption.  Two rounds, best E kept.
+ * COSMIC_MM_CALIBRATE=0 disables (auto = host). */
+static int mm_calibrate(int host) {
+    if (host <= 1) return 1;
+    const char *e = getenv("COSMIC_MM_CALIBRATE");
+    if (e && e[0] == '0' && e[1] == 0) return host;
+    double t1 = 0.0;
+    for (int r = 0; r < 2; r++) {
+        volatile unsigned long long sink = 0x9E3779B97F4A7C15ULL;
+        double a = mm_wall_secs();
+        mm_calib_burn(&sink, 20);
+        double d = mm_wall_secs() - a;
+        if (r == 0 || (d > 0.0 && d < t1)) t1 = d;
+    }
+    if (t1 <= 0.0) return host;
+    double eff_best = 0.0;
+    for (int round = 0; round < 2; round++) {
+        int made = 0;
+        mm_atomic_store(&g_mm_calib_ready, 0);
+        mm_atomic_store(&g_mm_calib_go, 0);
+        mm_atomic_store(&g_mm_calib_done, 0);
+#ifdef _WIN32
+        HANDLE h[64];
+        for (int i = 0; i < host - 1 && i < 63; i++) {
+            h[made] = CreateThread(NULL, 0, mm_calib_entry, NULL, 0, NULL);
+            if (!h[made]) break;
+            made++;
+        }
+#else
+        pthread_t th[64];
+        for (int i = 0; i < host - 1 && i < 63; i++) {
+            if (pthread_create(&th[made], NULL, mm_calib_entry, NULL) != 0) break;
+            made++;
+        }
+#endif
+        if (made == 0) return host;
+        while (mm_atomic_load(&g_mm_calib_ready) < made) mm_cpu_pause();
+        volatile unsigned long long sink = 0x123456789ULL;
+        double w0 = mm_wall_secs();
+        mm_atomic_store(&g_mm_calib_go, 1);
+        mm_calib_burn(&sink, 20);
+        while (mm_atomic_load(&g_mm_calib_done) < made) mm_cpu_pause();
+        double tn = mm_wall_secs() - w0;
+#ifdef _WIN32
+        WaitForMultipleObjects((DWORD)made, h, TRUE, INFINITE);
+        for (int i = 0; i < made; i++) CloseHandle(h[i]);
+#else
+        for (int i = 0; i < made; i++) pthread_join(th[i], NULL);
+#endif
+        if (tn > 0.0) {
+            double eff = (double)host * t1 / tn;
+            if (eff > eff_best) eff_best = eff;
+        }
+    }
+    if (eff_best <= 0.0) return host;
+    if (eff_best > (double)host) eff_best = (double)host;
+    int n = (int)(eff_best + 0.5);
+    if (n < 2) n = 2; /* a 1.0 reading is load noise; keep two workers */
+    if (n > host) n = host;
+    const char *dbg = getenv("COSMIC_MM_DEBUG");
+    if (dbg && *dbg) fprintf(stderr, "mm: calibrate host=%d E=%.2f -> %d\n", host, eff_best, n);
+    return n;
+}
+
+typedef struct MmJob {
+    double *c;
+    const double *a;
+    const double *b;
+    size_t rows, inner, cols;
+    int mode; /* 0 = scalar, 1 = AVX2, 2 = AVX2+FMA */
+    double *ap, *bp; /* v22.5: pack scratch (pool-owned, or NULL = allocate) */
+} MmJob;
+
+/* v22.3: persistent worker pool.  The workers are created once and reused;
+ * every call publishes the job list and waits for the pending counter to
+ * reach zero.  (v22.4: a newly created worker starts at the *current*
+ * generation so it waits for the next job instead of consuming a stale
+ * slot; a pool that grows between calls used to run garbage jobs.) */
+static struct {
+    int inited;
+    int nworkers;
+#ifdef _WIN32
+    HANDLE threads[63];
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    CONDITION_VARIABLE cv_done;
+#else
+    pthread_t threads[63];
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_cond_t cv_done;
+#endif
+    MmJob jobs[63];
+    volatile mm_atomic_t pending;
+    volatile mm_atomic_t gen;
+    volatile mm_atomic_t shutdown;
+    volatile mm_atomic_t worker_last[63];
+    volatile mm_atomic_t busy;          /* one threaded call at a time */
+    volatile mm_atomic_t auto_nworkers; /* calibrated auto thread count */
+    int spin_limit;
+    double *w_ap[63];                   /* per-worker pack scratch */
+    double *w_bp[63];
+    double *m_ap;                       /* main-caller pack scratch */
+    double *m_bp;
+} g_mm_pool;
+
+static double *mm_scratch(double **slot, size_t doubles) {
+    if (!*slot) *slot = (double *)malloc(doubles * sizeof(double));
+    return *slot;
+}
+
+static int mm_auto_threads(int host) {
+    long v = mm_atomic_load(&g_mm_pool.auto_nworkers);
+    if (v > 0) return (int)v;
+    if (mm_atomic_cas(&g_mm_pool.auto_nworkers, 0, -1)) {
+        int n = mm_calibrate(host);
+        const char *dbg = getenv("COSMIC_MM_DEBUG");
+        if (dbg && *dbg) fprintf(stderr, "mm: auto threads=%d (host=%d)\n", n, host);
+        mm_atomic_store(&g_mm_pool.auto_nworkers, n);
+        return n;
+    }
+    while ((v = mm_atomic_load(&g_mm_pool.auto_nworkers)) <= 0) mm_cpu_pause();
+    return (int)v;
+}
+
+static int mm_threads(const Vm *vm, size_t rows, size_t inner, size_t cols, double min_work) {
+    int req = mm_env_threads();
+    if (req < 0) req = vm ? vm->threads_req : 0;
+    double work = (double)rows * (double)inner * (double)cols;
+    if (work < min_work) return 1;              /* too small to pay for the spawn */
+    int host = mm_num_cpus();
+    int nt = req > 0 ? req : mm_auto_threads(host);
+    if (nt > host) nt = host;
+    if ((size_t)nt > rows / 2) nt = (int)(rows / 2); /* keep >= 2 rows per worker */
+    return nt < 1 ? 1 : nt;
+}
+
+static void mm_run_band(const MmJob *j) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (j->mode == 2) { matmul_avx2_fma(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->ap, j->bp); return; }
+    if (j->mode == 1) { matmul_avx2(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->ap, j->bp); return; }
+#endif
+    matmul_scalar(j->c, j->a, j->b, j->rows, j->inner, j->cols);
+}
+
+static int mm_pool_wait(int idx, MmJob *job) {
+#ifdef _WIN32
+    long spins = 0;
+    for (;;) {
+        long gen = mm_atomic_load(&g_mm_pool.gen);
+        if (mm_atomic_load(&g_mm_pool.worker_last[idx]) != gen) {
+            mm_atomic_store(&g_mm_pool.worker_last[idx], gen);
+            *job = g_mm_pool.jobs[idx];
+            return 1;
+        }
+        if (mm_atomic_load(&g_mm_pool.shutdown)) return 0;
+        if (spins < g_mm_pool.spin_limit) { spins++; mm_cpu_pause(); continue; }
+        EnterCriticalSection(&g_mm_pool.cs);
+        while (mm_atomic_load(&g_mm_pool.worker_last[idx]) == mm_atomic_load(&g_mm_pool.gen) &&
+               !mm_atomic_load(&g_mm_pool.shutdown))
+            SleepConditionVariableCS(&g_mm_pool.cv, &g_mm_pool.cs, INFINITE);
+        if (mm_atomic_load(&g_mm_pool.shutdown)) { LeaveCriticalSection(&g_mm_pool.cs); return 0; }
+        mm_atomic_store(&g_mm_pool.worker_last[idx], mm_atomic_load(&g_mm_pool.gen));
+        *job = g_mm_pool.jobs[idx];
+        LeaveCriticalSection(&g_mm_pool.cs);
+        return 1;
+    }
+#else
+    long spins = 0;
+    for (;;) {
+        long gen = mm_atomic_load(&g_mm_pool.gen);
+        if (mm_atomic_load(&g_mm_pool.worker_last[idx]) != gen) {
+            mm_atomic_store(&g_mm_pool.worker_last[idx], gen);
+            *job = g_mm_pool.jobs[idx];
+            return 1;
+        }
+        if (mm_atomic_load(&g_mm_pool.shutdown)) return 0;
+        if (spins < g_mm_pool.spin_limit) { spins++; mm_cpu_pause(); continue; }
+        pthread_mutex_lock(&g_mm_pool.mu);
+        while (mm_atomic_load(&g_mm_pool.worker_last[idx]) == mm_atomic_load(&g_mm_pool.gen) &&
+               !mm_atomic_load(&g_mm_pool.shutdown))
+            pthread_cond_wait(&g_mm_pool.cv, &g_mm_pool.mu);
+        if (mm_atomic_load(&g_mm_pool.shutdown)) { pthread_mutex_unlock(&g_mm_pool.mu); return 0; }
+        mm_atomic_store(&g_mm_pool.worker_last[idx], mm_atomic_load(&g_mm_pool.gen));
+        *job = g_mm_pool.jobs[idx];
+        pthread_mutex_unlock(&g_mm_pool.mu);
+        return 1;
+    }
+#endif
+}
+
+static void mm_pool_worker(int idx) {
+    for (;;) {
+        MmJob job;
+        if (!mm_pool_wait(idx, &job)) return;
+        mm_run_band(&job);
+#ifdef _WIN32
+        if (mm_atomic_dec(&g_mm_pool.pending) == 0) {
+            EnterCriticalSection(&g_mm_pool.cs);
+            WakeAllConditionVariable(&g_mm_pool.cv_done);
+            LeaveCriticalSection(&g_mm_pool.cs);
+        }
+#else
+        if (mm_atomic_dec(&g_mm_pool.pending) == 0) {
+            pthread_mutex_lock(&g_mm_pool.mu);
+            pthread_cond_broadcast(&g_mm_pool.cv_done);
+            pthread_mutex_unlock(&g_mm_pool.mu);
+        }
+#endif
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI mm_pool_entry(LPVOID p) {
+    mm_pool_worker((int)(intptr_t)p);
+    return 0;
+}
+#else
+static void *mm_pool_entry(void *p) {
+    mm_pool_worker((int)(intptr_t)p);
+    return NULL;
+}
+#endif
+
+static void mm_pool_init(void) {
+    if (g_mm_pool.inited) return;
+#ifdef _WIN32
+    InitializeCriticalSection(&g_mm_pool.cs);
+    InitializeConditionVariable(&g_mm_pool.cv);
+    InitializeConditionVariable(&g_mm_pool.cv_done);
+#else
+    pthread_mutex_init(&g_mm_pool.mu, NULL);
+    pthread_cond_init(&g_mm_pool.cv, NULL);
+    pthread_cond_init(&g_mm_pool.cv_done, NULL);
+#endif
+    int spin = 2048;
+    const char *e = getenv("COSMIC_MM_SPIN");
+    if (e && *e) {
+        char *end = NULL;
+        long v = strtol(e, &end, 10);
+        if (end && !*end && v >= 0 && v <= 1000000) spin = (int)v;
+    }
+    g_mm_pool.spin_limit = spin;
+    g_mm_pool.inited = 1;
+}
+
+static int mm_pool_ensure(int want) {
+    mm_pool_init();
+    while (g_mm_pool.nworkers < want && g_mm_pool.nworkers < 63) {
+        int idx = g_mm_pool.nworkers;
+        mm_atomic_store(&g_mm_pool.worker_last[idx], mm_atomic_load(&g_mm_pool.gen));
+#ifdef _WIN32
+        g_mm_pool.threads[idx] = CreateThread(NULL, 0, mm_pool_entry, (LPVOID)(intptr_t)idx, 0, NULL);
+        if (!g_mm_pool.threads[idx]) break;
+#else
+        if (pthread_create(&g_mm_pool.threads[idx], NULL, mm_pool_entry, (void *)(intptr_t)idx) != 0) break;
+#endif
+        g_mm_pool.nworkers++;
+    }
+    return g_mm_pool.nworkers >= want;
+}
+
+static void mm_run(MmJob *base, int nt) {
+    if (nt <= 1) { mm_run_band(base); return; }
+    /* One threaded call at a time; a concurrent caller (e.g. a task worker)
+     * runs its own band serially instead of corrupting the shared job list. */
+    if (!mm_atomic_cas(&g_mm_pool.busy, 0, 1)) { mm_run_band(base); return; }
+    if (!mm_pool_ensure(nt - 1)) { mm_atomic_store(&g_mm_pool.busy, 0); mm_run_band(base); return; }
+    /* v22.4: split in 4-row units so every band is a multiple of the
+     * microkernel height (no scalar row tail inside the workers). */
+    size_t units = (base->rows + MM_MR - 1) / MM_MR;
+    size_t band = units / (size_t)nt, rem = units % (size_t)nt, r = 0;
+    MmJob main_job = *base;
+    for (int t = 0; t < nt; t++) {
+        size_t n = (band + ((size_t)t < rem ? 1 : 0)) * MM_MR;
+        if (r + n > base->rows) n = base->rows - r;
+        MmJob job = *base;
+        job.a = base->a + r * base->inner;
+        job.c = base->c + r * base->cols;
+        job.rows = n;
+        if (t == 0) {
+            main_job = job;
+            main_job.ap = mm_scratch(&g_mm_pool.m_ap, (size_t)MM_MC * MM_KC);
+            main_job.bp = mm_scratch(&g_mm_pool.m_bp, (size_t)MM_NC * MM_KC);
+        } else {
+            job.ap = mm_scratch(&g_mm_pool.w_ap[t - 1], (size_t)MM_MC * MM_KC);
+            job.bp = mm_scratch(&g_mm_pool.w_bp[t - 1], (size_t)MM_NC * MM_KC);
+            g_mm_pool.jobs[t - 1] = job;
+        }
+        r += n;
+    }
+#ifdef _WIN32
+    EnterCriticalSection(&g_mm_pool.cs);
+    mm_atomic_store(&g_mm_pool.pending, nt - 1);
+    mm_atomic_store(&g_mm_pool.gen, mm_atomic_load(&g_mm_pool.gen) + 1);
+    WakeAllConditionVariable(&g_mm_pool.cv);
+    LeaveCriticalSection(&g_mm_pool.cs);
+    mm_run_band(&main_job);
+    long spins = 0;
+    while (mm_atomic_load(&g_mm_pool.pending) > 0) {
+        if (spins < g_mm_pool.spin_limit) { spins++; mm_cpu_pause(); continue; }
+        EnterCriticalSection(&g_mm_pool.cs);
+        while (mm_atomic_load(&g_mm_pool.pending) > 0)
+            SleepConditionVariableCS(&g_mm_pool.cv_done, &g_mm_pool.cs, INFINITE);
+        LeaveCriticalSection(&g_mm_pool.cs);
+        break;
+    }
+#else
+    pthread_mutex_lock(&g_mm_pool.mu);
+    mm_atomic_store(&g_mm_pool.pending, nt - 1);
+    mm_atomic_store(&g_mm_pool.gen, mm_atomic_load(&g_mm_pool.gen) + 1);
+    pthread_cond_broadcast(&g_mm_pool.cv);
+    pthread_mutex_unlock(&g_mm_pool.mu);
+    mm_run_band(&main_job);
+    long spins = 0;
+    while (mm_atomic_load(&g_mm_pool.pending) > 0) {
+        if (spins < g_mm_pool.spin_limit) { spins++; mm_cpu_pause(); continue; }
+        pthread_mutex_lock(&g_mm_pool.mu);
+        while (mm_atomic_load(&g_mm_pool.pending) > 0)
+            pthread_cond_wait(&g_mm_pool.cv_done, &g_mm_pool.mu);
+        pthread_mutex_unlock(&g_mm_pool.mu);
+        break;
+    }
+#endif
+    mm_atomic_store(&g_mm_pool.busy, 0);
+}
 
 static Value bi_matrix_mul(Vm *vm, Value *args, int argc) {
     if (argc != 2) vm_fail_or_warn(vm, "matrix_mul expects 2 arguments");
@@ -1288,18 +1952,45 @@ static Value bi_matrix_mul(Vm *vm, Value *args, int argc) {
     if (a->cols != b->rows) vm_fail_or_warn(vm, "matrix_mul dimensions do not match");
     ArrayVal *r = array_new(a->rows * b->cols);
     r->rows = a->rows; r->cols = b->cols; r->is_matrix = 1;
+    MmJob job;
+    job.c = r->data;
+    job.a = a->data;
+    job.b = b->data;
+    job.rows = a->rows;
+    job.inner = a->cols;
+    job.cols = b->cols;
+    job.mode = 0;
+    job.ap = NULL;
+    job.bp = NULL;
 #if defined(__x86_64__) || defined(_M_X64)
     int tier = cosmic_cpu_host_tier();
-    if (tier >= COSMIC_CPU_V2 && a->cols >= 8 && a->rows * a->cols * b->cols >= 4096) {
-        if (vm->fma_allowed && tier >= COSMIC_CPU_V2A)
-            matmul_avx2_fma(r->data, a->data, b->data, a->rows, a->cols, b->cols);
-        else
-            matmul_avx2(r->data, a->data, b->data, a->rows, a->cols, b->cols);
-    } else
+    if (tier >= COSMIC_CPU_V2 && a->cols >= 8 && a->rows * a->cols * b->cols >= 4096)
+        job.mode = (vm->fma_allowed && tier >= COSMIC_CPU_V2A) ? 2 : 1;
 #endif
-    {
-        matmul_scalar(r->data, a->data, b->data, a->rows, a->cols, b->cols);
-    }
+    mm_run(&job, mm_threads(vm, a->rows, a->cols, b->cols, 4.0e6));
+    return v_array(r);
+}
+/* v22.4: y = M * x.  Each row is an ascending-k dot product, so the row-band
+ * threading is bit-identical to the serial result. */
+static Value bi_matrix_vec_mul(Vm *vm, Value *args, int argc) {
+    if (argc != 2) vm_fail_or_warn(vm, "matrix_vec_mul expects 2 arguments");
+    ArrayVal *m = need_matrix(vm, args, argc, 0, "matrix_vec_mul");
+    ArrayVal *x = arg_arr(vm, args, argc, 1, "matrix_vec_mul");
+    size_t xlen = x->is_matrix ? (x->cols == 1 ? x->rows : 0) : x->len;
+    if (xlen != m->cols)
+        vm_fail_or_warn(vm, "matrix_vec_mul vector length does not match matrix columns");
+    ArrayVal *r = array_new(m->rows);
+    MmJob job;
+    job.c = r->data;
+    job.a = m->data;
+    job.b = x->data;
+    job.rows = m->rows;
+    job.inner = m->cols;
+    job.cols = 1;
+    job.mode = 0;
+    job.ap = NULL;
+    job.bp = NULL;
+    mm_run(&job, mm_threads(vm, m->rows, m->cols, 1, 2.0e5));
     return v_array(r);
 }
 static Value bi_matrix_transpose(Vm *vm, Value *args, int argc) {
@@ -2340,6 +3031,7 @@ static Value bi_u64_to_bytes(Vm *vm, Value *args, int argc) {
 #include "v14_apis_meta.inc"
 #include "v14_apis_crypto.inc"
 #include "v17_apis.inc"
+#include "v22_apis_https.inc"
 
 /* ============================================================
  * v16: lazy GC policy, tasks, channels, mutexes, atomics, await
@@ -2855,7 +3547,7 @@ static const Builtin BUILTINS[] = {
     {"gui_load", bi_gui_load}, {"gui_run", bi_gui_run}, {"gui_set", bi_gui_set}, {"gui_show", bi_gui_show},
     {"hex", bi_hex}, {"hex_decode", bi_hex_decode}, {"hex_encode", bi_hex_encode}, {"hkdf_sha256", bi_hkdf_sha256},
     {"hkdf_sha512", bi_hkdf_sha512}, {"hmac_sha256", bi_hmac_sha256}, {"hmac_sha256_hex", bi_hmac_sha256_hex}, {"hmac_sha256_verify", bi_hmac_sha256_verify},
-    {"hmac_sha512", bi_hmac_sha512}, {"hmac_sha512_hex", bi_hmac_sha512_hex}, {"hypot", bi_hypot}, {"imag", bi_imag},
+    {"hmac_sha512", bi_hmac_sha512}, {"hmac_sha512_hex", bi_hmac_sha512_hex}, {"https_request", bi_https_request}, {"hypot", bi_hypot}, {"imag", bi_imag},
     {"index_of", bi_index_of}, {"is_alnum", bi_is_alnum}, {"is_alpha", bi_is_alpha}, {"is_array", bi_is_array},
     {"is_bigint", bi_is_bigint}, {"is_bytes", bi_is_bytes}, {"is_complex", bi_is_complex}, {"is_digit", bi_is_digit},
     {"is_finite", bi_is_finite}, {"is_float", bi_is_float}, {"is_inf", bi_is_inf}, {"is_int", bi_is_int},
@@ -2868,7 +3560,7 @@ static const Builtin BUILTINS[] = {
     {"matrix2_mul_entry", bi_matrix2_mul_entry}, {"matrix3_inverse", bi_matrix3_inverse}, {"matrix_add", bi_matrix_add}, {"matrix_at", bi_matrix_at},
     {"matrix_cols", bi_matrix_cols}, {"matrix_get", bi_matrix_get}, {"matrix_identity", bi_matrix_identity}, {"matrix_mul", bi_matrix_mul},
     {"matrix_rows", bi_matrix_rows}, {"matrix_scale", bi_matrix_scale}, {"matrix_set", bi_matrix_set}, {"matrix_sub", bi_matrix_sub},
-    {"matrix_trace", bi_matrix_trace}, {"matrix_transpose", bi_matrix_transpose}, {"max", bi_max}, {"mean", bi_mean},
+    {"matrix_trace", bi_matrix_trace}, {"matrix_transpose", bi_matrix_transpose}, {"matrix_vec_mul", bi_matrix_vec_mul}, {"max", bi_max}, {"mean", bi_mean},
     {"median", bi_median}, {"min", bi_min}, {"mkdir", bi_mkdir}, {"mod_inverse", bi_mod_inverse},
     {"monotonic_ms", bi_monotonic_ms}, {"mutex_free", bi_mutex_free}, {"mutex_is_locked", bi_mutex_is_locked}, {"mutex_lock", bi_mutex_lock},
     {"mutex_new", bi_mutex_new}, {"mutex_try_lock", bi_mutex_try_lock}, {"mutex_unlock", bi_mutex_unlock}, {"next_prime", bi_next_prime},

@@ -24,7 +24,7 @@ execute_process(
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "installed cosmic.exe failed: ${version_err}")
 endif()
-if(NOT version_out MATCHES "cosmic 6\\.0\\.0")
+if(NOT version_out MATCHES "cosmic [0-9]+\\.[0-9]+\\.[0-9]+")
   message(FATAL_ERROR "unexpected version output: ${version_out}")
 endif()
 

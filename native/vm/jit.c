@@ -246,6 +246,16 @@ void vm_jit_configure(Vm *vm, int enabled, int threshold, int stats) {
     if (stats) state->stats = 1;
 }
 
+/* v22.3: a task worker gets a freshly loaded Vm whose JitState is NULL, so it
+ * would silently run in the interpreter.  Copy the parent's JIT configuration
+ * (enabled / threshold / stats) so workers compile loops like the main VM. */
+void vm_jit_clone_config(Vm *dst, const Vm *src) {
+    if (!dst || !src) return;
+    const JitState *s = (const JitState *)src->jit;
+    if (!s || !s->enabled) return;
+    vm_jit_configure(dst, 1, s->threshold, s->stats);
+}
+
 void vm_jit_free(Vm *vm) {
     JitState *state = (JitState *)vm->jit;
     if (!state) return;
@@ -493,6 +503,7 @@ static int jit_compile_v22_numeric(Vm *vm, JitRegion *region) {
     env.cpu_tier = vm->cpu_tier;
     env.allow_fma = vm->fma_allowed;
     env.allow_reassoc = vm->reassoc_allowed;
+    env.allow_fold = vm->fold_allowed;
     env.max_slot = (uint32_t)func_locals;
     env.nfuncs = vm->nfuncs;
     env.funcs = fv;
@@ -527,7 +538,7 @@ static int jit_compile_v22_numeric(Vm *vm, JitRegion *region) {
     cg.allow_reassoc = vm->reassoc_allowed;
     int max_depth = 0;
     int emitted = 0;
-    if (vm->reassoc_allowed) {
+    if (vm->fold_allowed) {
         int md = 0;
         /* the region is entered at its header, so the collapsed whole-loop
          * form sees the same clean state as the interpreter does */
@@ -1296,7 +1307,7 @@ JitRegion *vm_jit_backedge(Vm *vm, uint32_t target, uint32_t latch_pc_after) {
         jit_region_has_nested_backedge(vm, region->start_pc, region->end_pc)) {
         /* with reassociation the outer loop itself can be compiled as one
          * collapsed blob, so let it take the normal hot path */
-        if (!vm->reassoc_allowed) region->compiled = -1;
+        if (!vm->fold_allowed) region->compiled = -1;
     }
     if (region->compiled == 0) {
         region->hot_count++;

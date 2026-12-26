@@ -316,6 +316,8 @@ typedef struct Vm {
     int cpu_tier;
     int fma_allowed;
     int reassoc_allowed; /* v18: CBC_FLAG_REASSOC (#%reassoc = on) */
+    int fold_allowed;    /* v22.4: CBC_FLAG_FOLD (#%fold = on; closed-form folds) */
+    int threads_req;     /* v22.3: #%threads = N hint (0 = auto), header flags2 */
     /* v18: per-VM string intern table (see vm_intern_text).  Keys are stable
      * pointers until vm_free(); const_text_cache entries point into it. */
     char **intern_slots;

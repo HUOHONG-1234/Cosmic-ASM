@@ -112,6 +112,8 @@ void x64_test_rr32(X64Buf *buf, int left, int right); /* 32-bit test (for int-re
 void x64_test_ri(X64Buf *buf, int reg, int32_t value);
 void x64_cmovz_rr(X64Buf *buf, int dst, int src);
 void x64_cmovnz_rr(X64Buf *buf, int dst, int src);
+/* v22.3: CMOVcc r64, r64 with an arbitrary condition code (X64_CC_*) */
+void x64_cmovcc_rr(X64Buf *buf, int cc, int dst, int src);
 void x64_shl_ri(X64Buf *buf, int reg, unsigned char count);
 void x64_shr_ri(X64Buf *buf, int reg, unsigned char count);
 void x64_sar_ri(X64Buf *buf, int reg, unsigned char count);
@@ -256,6 +258,27 @@ void x64_vfmadd213pd(X64Buf *buf, int dst, int mul, int add); /* dst = dst * mul
 void x64_vfmadd231pd(X64Buf *buf, int dst, int src2, int src3); /* dst = src2 * src3 + dst */
 void x64_vfmadd213pd_m(X64Buf *buf, int dst, int mul, int base, int32_t disp);
 void x64_vaddps(X64Buf *buf, int dst, int src1, int src2); /* 8 x f32 */
+void x64_vcvtpd2ps(X64Buf *buf, int dst_xmm, int src_ymm); /* 4 x f64 -> 4 x f32 */
+
+/* ---------- v22.3: AVX2 packed f32 + 64-bit integer instructions ---------- */
+void x64_vmovups_ym(X64Buf *buf, int ymm, int base, int32_t disp);
+void x64_vmovups_my(X64Buf *buf, int base, int32_t disp, int ymm);
+void x64_vmovups_ymr(X64Buf *buf, int ymm, int base, int index, int scale_log, int32_t disp);
+void x64_vmovups_mry(X64Buf *buf, int base, int index, int scale_log, int32_t disp, int ymm);
+void x64_vmulps(X64Buf *buf, int dst, int src1, int src2);
+void x64_vfmadd231ps(X64Buf *buf, int dst, int src2, int src3);
+void x64_vfmadd213ps(X64Buf *buf, int dst, int mul, int add); /* dst = dst * mul + add */
+void x64_vbroadcastss_ym(X64Buf *buf, int ymm, int base, int32_t disp);
+void x64_vpaddq(X64Buf *buf, int dst, int src1, int src2);
+void x64_vpand(X64Buf *buf, int dst, int src1, int src2);
+void x64_vpxor(X64Buf *buf, int dst, int src1, int src2);
+void x64_vpcmpeqq(X64Buf *buf, int dst, int src1, int src2);
+void x64_vblendvpd(X64Buf *buf, int dst, int src1, int src2, int mask);
+void x64_vpbroadcastq(X64Buf *buf, int ymm, int base, int32_t disp);
+void x64_vpbroadcastq_xx(X64Buf *buf, int dst_ymm, int src_xmm); /* ymm <- 4x low qword of xmm */
+void x64_vmovupd_rr(X64Buf *buf, int dst, int src);              /* 256-bit reg-reg move */
+void x64_vpcmpgtq(X64Buf *buf, int dst, int src1, int src2);
+void x64_vmovmskpd(X64Buf *buf, int gpr, int ymm);
 void x64_vextractf128(X64Buf *buf, int dst_xmm, int src_ymm, int imm8);
 void x64_vpermilpd(X64Buf *buf, int dst, int src1, int imm8);
 void x64_vzeroupper(X64Buf *buf);
@@ -264,3 +287,21 @@ void x64_vzeroupper(X64Buf *buf);
 #define X64_WIN64_SHADOW 32
 
 #endif
+
+/* v22.4: float vector helpers for the numeric loop family */
+void x64_vcvtps2pd(X64Buf *buf, int dst_ymm, int src_xmm);
+void x64_vsqrtpd(X64Buf *buf, int dst, int src);
+void x64_vsqrtps(X64Buf *buf, int dst, int src);
+void x64_vandpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vandpd_128(X64Buf *buf, int dst, int src1, int src2);
+void x64_vandps_128(X64Buf *buf, int dst, int src1, int src2);
+void x64_vmaxpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vminpd(X64Buf *buf, int dst, int src1, int src2);
+void x64_vcmppd(X64Buf *buf, int dst, int src1, int src2, unsigned char imm);
+void x64_vroundpd(X64Buf *buf, int dst, int src, unsigned char imm);
+void x64_vroundsd(X64Buf *buf, int dst, int src1_merge, int src2, unsigned char imm);
+void x64_vroundss(X64Buf *buf, int dst, int src1_merge, int src2, unsigned char imm);
+void x64_vmulps_128(X64Buf *buf, int dst, int src1, int src2);
+void x64_vaddps_128(X64Buf *buf, int dst, int src1, int src2);
+void x64_vbroadcastss_xm(X64Buf *buf, int xmm, int base, int32_t disp);
+void x64_vmulsd_xmi(X64Buf *buf, int dst, int src1, int base, int index, int scale_log, int32_t disp);

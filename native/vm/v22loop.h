@@ -33,7 +33,8 @@ typedef struct V22LoopEnv {
     int tolerant;
     int cpu_tier;
     int allow_fma;
-    int allow_reassoc;
+    int allow_reassoc; /* #%reassoc: reassociated reductions (real execution) */
+    int allow_fold;    /* #%fold: closed-form loop folding (implies reassoc) */
     uint32_t max_slot; /* enclosing function local count (valid slots < max_slot) */
     int nfuncs;
     const V22FuncView *funcs;

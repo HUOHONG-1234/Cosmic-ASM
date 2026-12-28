@@ -1,4 +1,5 @@
 #include "cb.h"
+#include <stdlib.h>
 
 /* ---------- CRC32 ---------- */
 static uint32_t crc32_table[256];
@@ -16,10 +17,114 @@ static void crc32_init(void) {
     crc32_ready = 1;
 }
 
+/* v23: PCLMULQDQ CRC-32 folding (CosmicCPUv2b).  The reflected register's bit
+ * i is the coefficient of x^i, so a 16-byte load is already the polynomial of
+ * that chunk and the divisor is Q = x^32 + (0xEDB88320 << 1) + 1 (bit 0 and
+ * bit 32 set: 0x1DB710641).  Processing n bits maps the accumulated data D to
+ * D * x^-n mod Q.  Four 128-bit lanes are folded 64 bytes at a time by x^-512
+ * / x^-448 and finally merged by x^-128; the constants below are
+ * x^-512, x^-448, x^-128, x^-64 mod Q (cross-checked against the table loop by
+ * tests/test_v23_crc32.py via Python's zlib.crc32).  Fewer than 64 bytes and
+ * CPUs without PCLMULQDQ keep the byte table.  COSMIC_NO_PCLMUL=1 forces the
+ * table path. */
+#if defined(__x86_64__) || defined(_M_X64)
+#define COSMIC_CRC32_PCLMUL 1
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define CRC32_TARGET
+#else
+#define CRC32_TARGET __attribute__((target("pclmul")))
+#endif
+#define CRC32_Q 0x1DB710641ULL
+
+static int crc32_pclmul_ok(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("COSMIC_NO_PCLMUL");
+        int hw = 0;
+        if (!(e && e[0])) {
+#if defined(_MSC_VER)
+            int info[4] = {0, 0, 0, 0};
+            __cpuid(info, 1);
+            hw = (info[2] >> 1) & 1;
+#else
+            hw = __builtin_cpu_supports("pclmul") ? 1 : 0;
+#endif
+        }
+        cached = hw;
+    }
+    return cached;
+}
+
+static uint32_t crc32_reduce128(uint64_t lo, uint64_t hi) {
+    for (int bit = 127; bit >= 32; bit--) {
+        uint64_t w = bit >= 64 ? (hi >> (bit - 64)) : (lo >> bit);
+        if (w & 1u) {
+            int sh = bit - 32;
+            if (sh == 0) {
+                lo ^= CRC32_Q;
+            } else if (sh < 64) {
+                lo ^= CRC32_Q << sh;
+                hi ^= CRC32_Q >> (64 - sh);
+            } else {
+                hi ^= CRC32_Q << (sh - 64);
+            }
+        }
+    }
+    return (uint32_t)lo;
+}
+
+CRC32_TARGET static uint32_t crc32_pclmul_blocks(const unsigned char *p, size_t blocks64) {
+    const __m128i k512 = _mm_set_epi64x((long long)0x1d9513d7ULL, (long long)0x8f352d95ULL);
+    const __m128i k128 = _mm_set_epi64x((long long)0xccaa009eULL, (long long)0xae689191ULL);
+    __m128i x0 = _mm_loadu_si128((const __m128i *)(p + 0));
+    __m128i x1 = _mm_loadu_si128((const __m128i *)(p + 16));
+    __m128i x2 = _mm_loadu_si128((const __m128i *)(p + 32));
+    __m128i x3 = _mm_loadu_si128((const __m128i *)(p + 48));
+    x0 = _mm_xor_si128(x0, _mm_cvtsi32_si128(-1));
+    p += 64;
+    for (size_t b = 1; b < blocks64; b++, p += 64) {
+        __m128i t0 = _mm_xor_si128(_mm_clmulepi64_si128(x0, k512, 0x00),
+                                   _mm_clmulepi64_si128(x0, k512, 0x11));
+        __m128i t1 = _mm_xor_si128(_mm_clmulepi64_si128(x1, k512, 0x00),
+                                   _mm_clmulepi64_si128(x1, k512, 0x11));
+        __m128i t2 = _mm_xor_si128(_mm_clmulepi64_si128(x2, k512, 0x00),
+                                   _mm_clmulepi64_si128(x2, k512, 0x11));
+        __m128i t3 = _mm_xor_si128(_mm_clmulepi64_si128(x3, k512, 0x00),
+                                   _mm_clmulepi64_si128(x3, k512, 0x11));
+        x0 = _mm_xor_si128(t0, _mm_loadu_si128((const __m128i *)(p + 0)));
+        x1 = _mm_xor_si128(t1, _mm_loadu_si128((const __m128i *)(p + 16)));
+        x2 = _mm_xor_si128(t2, _mm_loadu_si128((const __m128i *)(p + 32)));
+        x3 = _mm_xor_si128(t3, _mm_loadu_si128((const __m128i *)(p + 48)));
+    }
+    __m128i a = x0;
+    a = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(a, k128, 0x00),
+                                    _mm_clmulepi64_si128(a, k128, 0x11)), x1);
+    a = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(a, k128, 0x00),
+                                    _mm_clmulepi64_si128(a, k128, 0x11)), x2);
+    a = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(a, k128, 0x00),
+                                    _mm_clmulepi64_si128(a, k128, 0x11)), x3);
+    a = _mm_xor_si128(_mm_clmulepi64_si128(a, k128, 0x00),
+                      _mm_clmulepi64_si128(a, k128, 0x11));
+    uint64_t lo = (uint64_t)_mm_cvtsi128_si64(a);
+    uint64_t hi = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(a, a));
+    return crc32_reduce128(lo, hi);
+}
+#endif
+
 uint32_t crc32_compute(const void *data, size_t len) {
     crc32_init();
     const unsigned char *p = data;
     uint32_t c = 0xFFFFFFFFu;
+#if COSMIC_CRC32_PCLMUL
+    if (len >= 64 && crc32_pclmul_ok()) {
+        size_t blocks = len / 64;
+        c = crc32_pclmul_blocks(p, blocks);
+        p += blocks * 64;
+        len -= blocks * 64;
+    }
+#endif
     for (size_t i = 0; i < len; i++) c = crc32_table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
 }

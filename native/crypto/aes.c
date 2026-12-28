@@ -323,6 +323,8 @@ static void gcm_ctr_xor(const AesKey *ak, const unsigned char j0[16],
 static int gcm_encrypt(const unsigned char *key, int keylen, const unsigned char nonce[12],
                        const unsigned char *aad, size_t aadlen,
                        const unsigned char *pt, size_t ptlen, unsigned char *out) {
+    if (cosmic_aesni_available())
+        return cosmic_aesni_gcm_encrypt(key, keylen, nonce, aad, aadlen, pt, ptlen, out);
     AesKey ak;
     aes_key_expand(key, keylen, &ak);
     unsigned char h[16], j0[16], ej0[16], s[16];
@@ -349,6 +351,8 @@ static int gcm_decrypt(const unsigned char *key, int keylen, const unsigned char
                        const unsigned char *aad, size_t aadlen,
                        const unsigned char *ct, size_t ctlen, unsigned char *out) {
     if (ctlen < 16) return -1;
+    if (cosmic_aesni_available())
+        return cosmic_aesni_gcm_decrypt(key, keylen, nonce, aad, aadlen, ct, ctlen, out);
     size_t ptlen = ctlen - 16;
     AesKey ak;
     aes_key_expand(key, keylen, &ak);

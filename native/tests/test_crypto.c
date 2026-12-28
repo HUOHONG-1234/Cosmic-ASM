@@ -416,6 +416,116 @@ static void test_encoding(void) {
     CHECK(cosmic_hex_decode("zz", 2, dec, &n) == -1);
 }
 
+/* ---- v23: fast-path parity (AVX2 ChaCha20, AVX2 ct_equal, AES-NI GCM) ---- */
+#define V23_QR(a, b, c, d) do { \
+    a += b; d ^= a; d = (d << 16) | (d >> 16); \
+    c += d; b ^= c; b = (b << 12) | (b >> 20); \
+    a += b; d ^= a; d = (d << 8) | (d >> 24); \
+    c += d; b ^= c; b = (b << 7) | (b >> 25); \
+} while (0)
+
+static uint32_t v23_load32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void test_v23_crypto(void) {
+    unsigned char key[32], nonce[12];
+    for (int i = 0; i < 32; i++) key[i] = (unsigned char)(i * 7 + 1);
+    for (int i = 0; i < 12; i++) nonce[i] = (unsigned char)(i + 3);
+    static const size_t lens[] = {0, 1, 63, 64, 65, 114, 255, 256, 511, 512, 513, 700, 1023, 1024, 1025, 1100};
+    unsigned char *buf = (unsigned char *)malloc(1200), *ref = (unsigned char *)malloc(1200);
+    unsigned char *got = (unsigned char *)malloc(1200);
+    for (size_t li = 0; li < sizeof lens / sizeof lens[0]; li++) {
+        size_t n = lens[li];
+        for (size_t i = 0; i < n; i++) { buf[i] = (unsigned char)(i * 13 + 5); ref[i] = buf[i]; }
+        for (size_t off = 0; off < n; off += 64) {
+            uint32_t st[16], x[16];
+            st[0] = 0x61707865u; st[1] = 0x3320646eu; st[2] = 0x79622d32u; st[3] = 0x6b206574u;
+            for (int i = 0; i < 8; i++) st[4 + i] = v23_load32(key + 4 * i);
+            st[12] = 1u + (uint32_t)(off / 64);
+            for (int i = 0; i < 3; i++) st[13 + i] = v23_load32(nonce + 4 * i);
+            memcpy(x, st, sizeof x);
+            for (int r = 0; r < 10; r++) {
+                V23_QR(x[0], x[4], x[8], x[12]); V23_QR(x[1], x[5], x[9], x[13]);
+                V23_QR(x[2], x[6], x[10], x[14]); V23_QR(x[3], x[7], x[11], x[15]);
+                V23_QR(x[0], x[5], x[10], x[15]); V23_QR(x[1], x[6], x[11], x[12]);
+                V23_QR(x[2], x[7], x[8], x[13]); V23_QR(x[3], x[4], x[9], x[14]);
+            }
+            for (int i = 0; i < 16; i++) {
+                uint32_t w = x[i] + st[i];
+                for (int b = 0; b < 4; b++) {
+                    size_t p = off + (size_t)i * 4 + (size_t)b;
+                    if (p < n) ref[p] ^= (unsigned char)(w >> (8 * b));
+                }
+            }
+        }
+        cosmic_chacha20_xor(key, nonce, 1u, buf, got, n);
+        CHECK(memcmp(ref, got, n) == 0);
+    }
+    free(buf); free(ref); free(got);
+
+    unsigned char a[160], b[160];
+    for (size_t i = 0; i < 160; i++) a[i] = b[i] = (unsigned char)(i * 29 + 3);
+    for (size_t n = 0; n <= 129; n++) {
+        CHECK(cosmic_ct_equal(a, b, n) == 1);
+        if (n == 0) continue;
+        size_t step = n > 40 ? 13 : 1;
+        for (size_t k = 0; k < n; k += step) {
+            b[k] ^= 0x40;
+            CHECK(cosmic_ct_equal(a, b, n) == 0);
+            b[k] ^= 0x40;
+        }
+    }
+
+    unsigned char gkey[32], gnonce[12], aad[20];
+    for (int i = 0; i < 32; i++) gkey[i] = (unsigned char)(i * 11 + 7);
+    for (int i = 0; i < 12; i++) gnonce[i] = (unsigned char)(i + 9);
+    for (int i = 0; i < 20; i++) aad[i] = (unsigned char)(i * 3 + 1);
+    static const size_t glens[] = {0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 567, 1000, 4096};
+    unsigned char *pt = (unsigned char *)malloc(4112), *c1 = (unsigned char *)malloc(4112);
+    unsigned char *c2 = (unsigned char *)malloc(4112), *dec = (unsigned char *)malloc(4112);
+    for (size_t li = 0; li < sizeof glens / sizeof glens[0]; li++) {
+        size_t n = glens[li];
+        size_t aadlen = (li % 3 == 0) ? 0 : (li % 3 == 1) ? 20 : 7;
+        for (size_t i = 0; i < n; i++) pt[i] = (unsigned char)(i * 17 + 9);
+        for (int kl = 16; kl <= 32; kl += 16) {
+            int r1, r2, rd;
+#ifdef _WIN32
+            _putenv_s("COSMIC_NO_AESNI", "");
+            r1 = (kl == 16) ? cosmic_aes128_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c1)
+                            : cosmic_aes256_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c1);
+            _putenv_s("COSMIC_NO_AESNI", "1");
+            r2 = (kl == 16) ? cosmic_aes128_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c2)
+                            : cosmic_aes256_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c2);
+            _putenv_s("COSMIC_NO_AESNI", "");
+            rd = (kl == 16) ? cosmic_aes128_gcm_decrypt(gkey, gnonce, aad, aadlen, c1, n + 16, dec)
+                            : cosmic_aes256_gcm_decrypt(gkey, gnonce, aad, aadlen, c1, n + 16, dec);
+#else
+            setenv("COSMIC_NO_AESNI", "", 1);
+            r1 = (kl == 16) ? cosmic_aes128_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c1)
+                            : cosmic_aes256_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c1);
+            setenv("COSMIC_NO_AESNI", "1", 1);
+            r2 = (kl == 16) ? cosmic_aes128_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c2)
+                            : cosmic_aes256_gcm_encrypt(gkey, gnonce, aad, aadlen, pt, n, c2);
+            unsetenv("COSMIC_NO_AESNI");
+            rd = (kl == 16) ? cosmic_aes128_gcm_decrypt(gkey, gnonce, aad, aadlen, c1, n + 16, dec)
+                            : cosmic_aes256_gcm_decrypt(gkey, gnonce, aad, aadlen, c1, n + 16, dec);
+#endif
+            CHECK(r1 == 0 && r2 == 0);
+            CHECK(memcmp(c1, c2, n + 16) == 0);
+            CHECK(rd == 0 && (n == 0 || memcmp(dec, pt, n) == 0));
+            if (n > 0) {
+                c1[n + 15] ^= 1;
+                rd = (kl == 16) ? cosmic_aes128_gcm_decrypt(gkey, gnonce, aad, aadlen, c1, n + 16, dec)
+                                : cosmic_aes256_gcm_decrypt(gkey, gnonce, aad, aadlen, c1, n + 16, dec);
+                CHECK(rd == -1);
+                c1[n + 15] ^= 1;
+            }
+        }
+    }
+    free(pt); free(c1); free(c2); free(dec);
+}
+
 int main(void) {
     test_ct();
     test_rng();
@@ -425,6 +535,7 @@ int main(void) {
     test_curve();
     test_scrypt();
     test_encoding();
+    test_v23_crypto();
     if (failures) {
         fprintf(stderr, "test_crypto: %d failure(s)\n", failures);
         return 1;

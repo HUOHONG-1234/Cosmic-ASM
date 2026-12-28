@@ -62,6 +62,7 @@
 #define CPU_HDR_V1B  2
 #define CPU_HDR_V2   3
 #define CPU_HDR_V2A  4
+#define CPU_HDR_V2B  5
 
 /* capability bitmap (flags field) */
 #define CAP_DLL        0x0001u

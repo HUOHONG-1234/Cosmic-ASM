@@ -34,7 +34,7 @@ static void print_usage(FILE *out) {
         "  -O0|-O1|-O2|-O3|--opt=N optimisation level (default: -O0, byte-identical to stage0)\n"
         "  -O                  same as -O1\n"
         "  --target portable|host  bytecode target (default: portable, runs on every platform)\n"
-        "  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint written to the CBC header\n", out);
+        "  --cpu auto|v1|v1b|v2|v2a|v2b  CosmicCPU tier hint written to the CBC header\n", out);
 }
 
 static void json_escape(const char *s) {

@@ -398,6 +398,11 @@ static void add_func_return(Compiler *c, const char *name, int rid) {
 static int builtin_record_return(Compiler *c, const char *name) {
     static const struct { const char *fn; const char *rec; } tab[] = {
         { "https_request", "HttpResponse" },
+        { "https_get", "HttpResponse" },
+        { "https_post", "HttpResponse" },
+        { "https_session_request", "HttpResponse" },
+        { "https_download", "HttpDownload" },
+        { "url_parse", "UrlInfo" },
         { NULL, NULL }
     };
     for (int i = 0; tab[i].fn; i++) {

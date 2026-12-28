@@ -170,6 +170,27 @@ let pick = gal_choose("选项一\n选项二\n选项三")
 
 `gal_say` 的打字机按 Unicode 码点逐字显示，中文与英文混排正常。
 
+### lib/gl.cos（v23.6，按需导入）
+
+OpenGL 1.1 固定管线便捷层，全部基于原生 `gl_*` 内置函数（不新增 VM 状态）：
+
+```cos
+#%include = "lib/gl.cos"
+gl_open_offscreen(320, 240)
+gl_setup_2d(320, 240)
+gl_color(1.0, 0.2, 0.2)
+gl_triangle(10.0, 10.0, 150.0, 10.0, 80.0, 120.0)
+gl_finish()
+```
+
+- 矩阵/投影：`gl_setup_2d(w, h)`（左上角原点像素坐标，关深度/剔除）、`gl_setup_3d(fov, aspect, near, far)`、
+  `gl_perspective(fov, aspect, near, far)`、`gl_look_at(ex, ey, ez, cx, cy, cz, ux, uy, uz)`。
+- 图元：`gl_triangle`、`gl_quad`、`gl_line`、`gl_rect`、`gl_rect_outline`、`gl_cube`、`gl_cube_solid`、`gl_grid`。
+- 颜色：`gl_rgb(r, g, b)` / `gl_rgba(r, g, b, a)`（0..255）、`gl_color_hex(0xRRGGBB)`。
+
+Windows 上走动态加载的 opengl32/WGL（离屏用隐藏窗口），其它平台 `gl_available() == 0`。详见
+[README-syntax.md](../README-syntax.md) 的 v23.6 章。
+
 ## 验证方式
 
 每个 `lib/*.cos` 都用如下步骤跑过：

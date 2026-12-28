@@ -81,20 +81,20 @@ static DllLib *dll_find(Vm *vm, const char *lib) {
 
 Value vm_dll_calldll(Vm *vm, const char *lib) {
     DllLib *d = dll_find(vm, lib);
-    if (d->loaded) return v_text(d->name);
+    if (d->loaded) return vm_text(vm, d->name);
     void *h = dll_open(lib);
     if (!h) vm_fail(vm, "calldll failed: cannot open library '%s'", lib);
     d->handle = h;
     d->loaded = 1;
     d->unloaded = 0;
-    return v_text(d->name);
+    return vm_text(vm, d->name);
 }
 
 Value vm_dll_cdll_status(Vm *vm, const char *lib) {
     DllLib *d = dll_find(vm, lib);
-    if (d->loaded) return v_text("loaded");
-    if (d->unloaded) return v_text("unloaded");
-    return v_text("missing");
+    if (d->loaded) return vm_text(vm, "loaded");
+    if (d->unloaded) return vm_text(vm, "unloaded");
+    return vm_text(vm, "missing");
 }
 
 Value vm_dll_cdll_out(Vm *vm, const char *lib) {
@@ -104,7 +104,7 @@ Value vm_dll_cdll_out(Vm *vm, const char *lib) {
      * interpreter dropping its handle); just mark it unloaded. */
     d->loaded = 0;
     d->unloaded = 1;
-    return v_text(d->name);
+    return vm_text(vm, d->name);
 }
 
 static ExternDecl *extern_find(Vm *vm, const char *name) {
@@ -371,7 +371,7 @@ Value vm_dll_come(Vm *vm, const char *lib, const char *func, Value *args, int ar
     Value result = v_none();
     const char *rt = e->ret_type;
     if (type_is_void(rt)) {
-        result = v_text("ok");
+        result = vm_text(vm, "ok");
     } else if (type_is_float(rt)) {
         double d = 0;
         memcpy(&d, &out[1], 8);
@@ -382,7 +382,7 @@ Value vm_dll_come(Vm *vm, const char *lib, const char *func, Value *args, int ar
         memcpy(&f, &bits, 4);
         result = v_float((double)f);
     } else if (type_is_str(rt)) {
-        result = v_text(out[0] ? (const char *)(uintptr_t)out[0] : "");
+        result = vm_text(vm, out[0] ? (const char *)(uintptr_t)out[0] : "");
     } else if (str_ieq(rt, "INT32") || str_ieq(rt, "I32")) {
         result = v_int((int64_t)(int32_t)(uint32_t)out[0]);
     } else if (str_ieq(rt, "UINT32") || str_ieq(rt, "U32") || str_ieq(rt, "BOOL")) {

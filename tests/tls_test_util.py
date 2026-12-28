@@ -119,8 +119,32 @@ def _pem_key(key) -> bytes:
         serialization.NoEncryption())
 
 
+GZIP_BODY = "gzip body: " + BODY * 8
+DEFLATE_BODY = "deflate body: " + BODY * 8
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    connections = 0
+
+    def setup(self):  # noqa: D401 - count accepted connections (keep-alive tests)
+        type(self).connections += 1
+        super().setup()
+
+    def _reply(self, status, body=b"", headers=None):  # noqa: D401
+        self.send_response(status)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _redirect(self, status, location):
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):  # noqa: N802
         body = BODY.encode()
@@ -133,20 +157,50 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
             self.wfile.write(b"0\r\n\r\n")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Cosmic-Test", "yes")
-        self.end_headers()
-        self.wfile.write(body)
+        if self.path.startswith("/redir/"):
+            n = int(self.path.rsplit("/", 1)[1])
+            if n <= 0:
+                self._reply(200, body)
+            else:
+                self._redirect(302, f"/redir/{n - 1}")
+            return
+        if self.path == "/redir-abs":
+            port = self.server.server_address[1]
+            self._redirect(301, f"https://localhost:{port}/")
+            return
+        if self.path == "/redir-loop":
+            self._redirect(302, "/redir-loop")
+            return
+        if self.path == "/gzip":
+            import gzip as _gzip
+            self._reply(200, _gzip.compress(GZIP_BODY.encode()),
+                        {"Content-Encoding": "gzip", "Content-Type": "text/plain"})
+            return
+        if self.path == "/deflate":
+            import zlib as _zlib
+            self._reply(200, _zlib.compress(DEFLATE_BODY.encode()),
+                        {"Content-Encoding": "deflate", "Content-Type": "text/plain"})
+            return
+        if self.path == "/method":
+            self._reply(200, self.command.encode())
+            return
+        if self.path == "/big.gz":
+            import gzip as _gzip
+            payload = (b"0123456789abcdef" * 4096)  # 64 KiB
+            self._reply(200, _gzip.compress(payload), {"Content-Encoding": "gzip"})
+            return
+        self._reply(200, body, {"Content-Type": "text/plain", "X-Cosmic-Test": "yes"})
 
     def do_POST(self):  # noqa: N802
         n = int(self.headers.get("Content-Length", "0"))
         data = self.rfile.read(n)
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        if self.path == "/redir303":
+            self._redirect(303, "/method")
+            return
+        if self.path == "/redir307":
+            self._redirect(307, "/echo")
+            return
+        self._reply(200, data)
 
     def log_message(self, *args):
         pass

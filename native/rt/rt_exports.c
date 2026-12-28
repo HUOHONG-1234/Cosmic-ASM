@@ -137,6 +137,7 @@ int cosmic_rt_run(void *vm_ptr, void (*entry)(void *), const uint32_t *pc_map,
     (void)pc_map;
     (void)code_base;
     volatile int rc = 0;
+    GcHeap *gc_prev = vm->gc ? gc_set_current_heap((GcHeap *)vm->gc) : gc_current_heap();
     for (;;) {
         jmp_buf jb;
         vm->err_jmp = &jb;
@@ -176,6 +177,7 @@ int cosmic_rt_run(void *vm_ptr, void (*entry)(void *), const uint32_t *pc_map,
         break;
     }
     vm->err_jmp = NULL;
+    gc_set_current_heap(gc_prev);
     return rc;
 }
 
@@ -215,7 +217,7 @@ void cosmic_rt_dll_push_f32(void *vm_ptr, double v) {
 }
 
 void cosmic_rt_dll_push_str(void *vm_ptr, const char *s) {
-    vm_push((Vm *)vm_ptr, v_text(s ? s : ""));
+    vm_push((Vm *)vm_ptr, vm_text((Vm *)vm_ptr, s ? s : ""));
 }
 
 /* Prepares a call to function index `fi` with `argc` already-pushed arguments.
@@ -228,6 +230,7 @@ int cosmic_rt_dll_call_begin(void *vm_ptr, uint32_t fi, uint32_t argc) {
         return -1;
     }
     vm->pc = vm->code_len;
+    gc_set_current_heap((GcHeap *)vm->gc);
     if (vm_do_call_direct(vm, fi, argc) != 1) {
         dll_set_error("call setup failed (argument count / recursion depth)");
         return -1;

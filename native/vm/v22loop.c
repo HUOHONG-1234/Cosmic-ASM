@@ -4426,7 +4426,7 @@ int v22_emit_nested_collapse(const V22LoopEnv *env, uint32_t outer_start, uint32
         cg.reg_loc = cg0->reg_locals;
         cg.reg_st = cg0->reg_stack;
         cg.tier = cg0->cpu_tier >= COSMIC_CPU_V1 ? cg0->cpu_tier : COSMIC_CPU_V1;
-        if (cg.tier > COSMIC_CPU_V2A) cg.tier = COSMIC_CPU_V2A;
+        if (cg.tier > COSMIC_CPU_V2B) cg.tier = COSMIC_CPU_V2B;
         cg.vex = cg.tier >= COSMIC_CPU_V2;
         cg.fma_ok = cg0->allow_fma && cg.tier >= COSMIC_CPU_V2A;
         cg.stk3 = (cg.reg_loc == X64_R12) ? X64_R14 : X64_R12;
@@ -4524,7 +4524,7 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
     cg.reg_loc = cg0->reg_locals;
     cg.reg_st = cg0->reg_stack;
     cg.tier = cg0->cpu_tier >= COSMIC_CPU_V1 ? cg0->cpu_tier : COSMIC_CPU_V1;
-    if (cg.tier > COSMIC_CPU_V2A) cg.tier = COSMIC_CPU_V2A;
+    if (cg.tier > COSMIC_CPU_V2B) cg.tier = COSMIC_CPU_V2B;
     cg.vex = cg.tier >= COSMIC_CPU_V2;
     cg.fma_ok = cg0->allow_fma && cg.tier >= COSMIC_CPU_V2A;
     cg.stk3 = (cg.reg_loc == X64_R12) ? X64_R14 : X64_R12;

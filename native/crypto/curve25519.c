@@ -11,43 +11,61 @@
 #include <string.h>
 
 /* ================= GF(2^255 - 19) ================= */
-typedef struct { int64_t v[16]; } fe;
+/* v23: 5 x 51-bit limbs in uint64 (was 16 x 16-bit in int64). A multiply is
+ * now 25 widening products instead of 256; the 128-bit accumulators map to
+ * MULX/ADCX-style chains on v2b hosts. */
+typedef struct { uint64_t v[5]; } fe;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+typedef struct { uint64_t lo, hi; } u128;
+static u128 mul128(uint64_t a, uint64_t b) { u128 r; r.lo = _umul128(a, b, &r.hi); return r; }
+static u128 add128(u128 a, u128 b) { u128 r; r.lo = a.lo + b.lo; r.hi = a.hi + b.hi + (r.lo < a.lo); return r; }
+static u128 add128_64(u128 a, uint64_t b) { u128 r; r.lo = a.lo + b; r.hi = a.hi + (r.lo < b); return r; }
+static uint64_t shr128(u128 a, int n) { return (a.lo >> n) | (a.hi << (64 - n)); }
+static uint64_t low128(u128 a) { return a.lo; }
+#else
+typedef unsigned __int128 u128;
+static u128 mul128(uint64_t a, uint64_t b) { return (u128)a * b; }
+static u128 add128(u128 a, u128 b) { return a + b; }
+static u128 add128_64(u128 a, uint64_t b) { return a + (u128)b; }
+static uint64_t shr128(u128 a, int n) { return (uint64_t)(a >> n); }
+static uint64_t low128(u128 a) { return (uint64_t)a; }
+#endif
+
+#define FE_M 0x7ffffffffffffULL
 
 static void fe_zero(fe *h) { memset(h, 0, sizeof *h); }
 static void fe_one(fe *h) { fe_zero(h); h->v[0] = 1; }
 static void fe_from_u64(fe *h, uint64_t x) {
     fe_zero(h);
-    for (int i = 0; i < 16 && x; i++) {
-        h->v[i] = (int64_t)(x & 0xffffu);
-        x >>= 16;
-    }
+    h->v[0] = x & FE_M;
+    h->v[1] = x >> 51;
 }
 
-/* Carry-propagate all limbs to [0, 2^16); overflow above 2^256 folds by 38
- * because 2^256 = 2 * 2^255 == 2 * 19 = 38 (mod p). Fixed number of passes. */
-static void fe_reduce(fe *h) {
-    for (int pass = 0; pass < 4; pass++) {
-        int64_t carry = 0;
-        for (int i = 0; i < 16; i++) {
-            int64_t x = h->v[i] + carry;
-            carry = x >> 16;
-            h->v[i] = x & 0xffff;
-        }
-        h->v[0] += carry * 38;
-    }
+static void fe_carry(fe *h) {
+    uint64_t c;
+    c = h->v[0] >> 51; h->v[0] &= FE_M; h->v[1] += c;
+    c = h->v[1] >> 51; h->v[1] &= FE_M; h->v[2] += c;
+    c = h->v[2] >> 51; h->v[2] &= FE_M; h->v[3] += c;
+    c = h->v[3] >> 51; h->v[3] &= FE_M; h->v[4] += c;
+    c = h->v[4] >> 51; h->v[4] &= FE_M; h->v[0] += c * 19;
+    c = h->v[0] >> 51; h->v[0] &= FE_M; h->v[1] += c;
 }
 
 static void fe_add(fe *h, const fe *f, const fe *g) {
-    for (int i = 0; i < 16; i++) h->v[i] = f->v[i] + g->v[i];
-    fe_reduce(h);
+    for (int i = 0; i < 5; i++) h->v[i] = f->v[i] + g->v[i];
+    fe_carry(h);
 }
 
 static void fe_sub(fe *h, const fe *f, const fe *g) {
-    /* add 2p limbwise so no limb goes negative: 2p = 2^256 - 38 */
-    h->v[0] = f->v[0] + 2 * 0xffed - g->v[0];
-    for (int i = 1; i < 15; i++) h->v[i] = f->v[i] + 2 * 0xffff - g->v[i];
-    h->v[15] = f->v[15] + 2 * 0x7fff - g->v[15];
-    fe_reduce(h);
+    /* add 2p so no limb goes negative; p limbs are (2^51-19, 2^51-1 x4) */
+    h->v[0] = f->v[0] + 2 * (FE_M - 18) - g->v[0];
+    h->v[1] = f->v[1] + 2 * FE_M - g->v[1];
+    h->v[2] = f->v[2] + 2 * FE_M - g->v[2];
+    h->v[3] = f->v[3] + 2 * FE_M - g->v[3];
+    h->v[4] = f->v[4] + 2 * FE_M - g->v[4];
+    fe_carry(h);
 }
 
 static void fe_neg(fe *h, const fe *f) {
@@ -56,69 +74,103 @@ static void fe_neg(fe *h, const fe *f) {
     fe_sub(h, &z, f);
 }
 
-static void fe_mul(fe *h, const fe *f, const fe *g) {
-    int64_t t[31];
-    for (int i = 0; i < 31; i++) t[i] = 0;
-    for (int i = 0; i < 16; i++)
-        for (int j = 0; j < 16; j++)
-            t[i + j] += f->v[i] * g->v[j];
-    for (int i = 0; i < 15; i++) t[i] += 38 * t[i + 16];
-    for (int i = 0; i < 16; i++) h->v[i] = t[i];
-    fe_reduce(h);
+static void fe_reduce128(fe *h, u128 t0, u128 t1, u128 t2, u128 t3, u128 t4) {
+    uint64_t r0 = low128(t0) & FE_M; t1 = add128_64(t1, shr128(t0, 51));
+    uint64_t r1 = low128(t1) & FE_M; t2 = add128_64(t2, shr128(t1, 51));
+    uint64_t r2 = low128(t2) & FE_M; t3 = add128_64(t3, shr128(t2, 51));
+    uint64_t r3 = low128(t3) & FE_M; t4 = add128_64(t4, shr128(t3, 51));
+    uint64_t r4 = low128(t4) & FE_M;
+    uint64_t c = shr128(t4, 51);
+    r0 += c * 19;
+    r1 += r0 >> 51; r0 &= FE_M;
+    h->v[0] = r0; h->v[1] = r1; h->v[2] = r2; h->v[3] = r3; h->v[4] = r4;
 }
 
-static void fe_sq(fe *h, const fe *f) { fe_mul(h, f, f); }
+static void fe_mul(fe *h, const fe *f, const fe *g) {
+    uint64_t f0 = f->v[0], f1 = f->v[1], f2 = f->v[2], f3 = f->v[3], f4 = f->v[4];
+    uint64_t g0 = g->v[0], g1 = g->v[1], g2 = g->v[2], g3 = g->v[3], g4 = g->v[4];
+    u128 t0 = add128(mul128(f0, g0), mul128(f1 * 19, g4));
+    t0 = add128(t0, mul128(f2 * 19, g3));
+    t0 = add128(t0, mul128(f3 * 19, g2));
+    t0 = add128(t0, mul128(f4 * 19, g1));
+    u128 t1 = add128(mul128(f0, g1), mul128(f1, g0));
+    t1 = add128(t1, mul128(f2 * 19, g4));
+    t1 = add128(t1, mul128(f3 * 19, g3));
+    t1 = add128(t1, mul128(f4 * 19, g2));
+    u128 t2 = add128(mul128(f0, g2), mul128(f1, g1));
+    t2 = add128(t2, mul128(f2, g0));
+    t2 = add128(t2, mul128(f3 * 19, g4));
+    t2 = add128(t2, mul128(f4 * 19, g3));
+    u128 t3 = add128(mul128(f0, g3), mul128(f1, g2));
+    t3 = add128(t3, mul128(f2, g1));
+    t3 = add128(t3, mul128(f3, g0));
+    t3 = add128(t3, mul128(f4 * 19, g4));
+    u128 t4 = add128(mul128(f0, g4), mul128(f1, g3));
+    t4 = add128(t4, mul128(f2, g2));
+    t4 = add128(t4, mul128(f3, g1));
+    t4 = add128(t4, mul128(f4, g0));
+    fe_reduce128(h, t0, t1, t2, t3, t4);
+}
+
+static void fe_sq(fe *h, const fe *f) {
+    uint64_t f0 = f->v[0], f1 = f->v[1], f2 = f->v[2], f3 = f->v[3], f4 = f->v[4];
+    u128 t0 = add128(mul128(f0, f0), mul128(f1 * 38, f4));
+    t0 = add128(t0, mul128(f2 * 38, f3));
+    u128 t1 = add128(mul128(f0 * 2, f1), mul128(f2 * 38, f4));
+    t1 = add128(t1, mul128(f3 * 19, f3));
+    u128 t2 = add128(mul128(f0 * 2, f2), mul128(f1, f1));
+    t2 = add128(t2, mul128(f3 * 38, f4));
+    u128 t3 = add128(mul128(f0 * 2, f3), mul128(f1 * 2, f2));
+    t3 = add128(t3, mul128(f4 * 19, f4));
+    u128 t4 = add128(mul128(f0 * 2, f4), mul128(f1 * 2, f3));
+    t4 = add128(t4, mul128(f2, f2));
+    fe_reduce128(h, t0, t1, t2, t3, t4);
+}
+
+static uint64_t fe_load64(const unsigned char *p) {
+    uint64_t r = 0;
+    for (int i = 7; i >= 0; i--) r = (r << 8) | p[i];
+    return r;
+}
+
+static void fe_store64(unsigned char *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
 
 static void fe_frombytes(fe *h, const unsigned char s[32]) {
-    for (int i = 0; i < 16; i++)
-        h->v[i] = (int64_t)s[2 * i] | ((int64_t)s[2 * i + 1] << 8);
-    h->v[15] &= 0x7fff;
+    h->v[0] = fe_load64(s + 0) & FE_M;
+    h->v[1] = (fe_load64(s + 6) >> 3) & FE_M;
+    h->v[2] = (fe_load64(s + 12) >> 6) & FE_M;
+    h->v[3] = (fe_load64(s + 19) >> 1) & FE_M;
+    h->v[4] = (fe_load64(s + 24) >> 12) & FE_M; /* also clears bit 255 */
 }
 
 static void fe_tobytes(unsigned char s[32], const fe *h) {
-    int64_t t[16];
-    for (int i = 0; i < 16; i++) t[i] = h->v[i];
-    /* normalize to 16-bit limbs (folds above 2^256 with factor 38) */
-    for (int pass = 0; pass < 4; pass++) {
-        int64_t carry = 0;
-        for (int i = 0; i < 16; i++) {
-            int64_t x = t[i] + carry;
-            carry = x >> 16;
-            t[i] = x & 0xffff;
-        }
-        t[0] += carry * 38;
-    }
-    /* fold bit 255 (2^255 == 19) twice: result is in [0, 2^255) */
-    for (int pass = 0; pass < 2; pass++) {
-        int64_t hi = t[15] >> 15;
-        t[15] &= 0x7fff;
-        t[0] += hi * 19;
-        for (int p2 = 0; p2 < 4; p2++) {
-            int64_t carry = 0;
-            for (int i = 0; i < 16; i++) {
-                int64_t x = t[i] + carry;
-                carry = x >> 16;
-                t[i] = x & 0xffff;
-            }
-            t[0] += carry * 38;
-        }
-    }
-    /* conditional subtract p (branchless) */
-    int64_t u[16];
-    uint64_t borrow = 0;
-    for (int i = 0; i < 16; i++) {
-        int64_t pi = (i == 0) ? 0xffed : (i == 15 ? 0x7fff : 0xffff);
-        uint64_t d = (uint64_t)(t[i] - pi - (int64_t)borrow);
-        borrow = d >> 63;
-        u[i] = (int64_t)(d & 0xffff);
-    }
-    uint64_t keep = 0u - borrow; /* borrow == 1 -> t < p, keep t */
-    for (int i = 0; i < 16; i++)
-        t[i] = (int64_t)(((uint64_t)t[i] & keep) | ((uint64_t)u[i] & ~keep));
-    for (int i = 0; i < 16; i++) {
-        s[2 * i] = (unsigned char)t[i];
-        s[2 * i + 1] = (unsigned char)(t[i] >> 8);
-    }
+    uint64_t t[5];
+    for (int i = 0; i < 5; i++) t[i] = h->v[i];
+    uint64_t c;
+    c = t[0] >> 51; t[0] &= FE_M; t[1] += c;
+    c = t[1] >> 51; t[1] &= FE_M; t[2] += c;
+    c = t[2] >> 51; t[2] &= FE_M; t[3] += c;
+    c = t[3] >> 51; t[3] &= FE_M; t[4] += c;
+    c = t[4] >> 51; t[4] &= FE_M; t[0] += c * 19;
+    c = t[0] >> 51; t[0] &= FE_M; t[1] += c;
+    /* conditional subtract p: q = 1 iff t + 19 >= 2^255 */
+    uint64_t q = (t[0] + 19) >> 51;
+    q = (t[1] + q) >> 51;
+    q = (t[2] + q) >> 51;
+    q = (t[3] + q) >> 51;
+    q = (t[4] + q) >> 51;
+    t[0] += 19 * q;
+    c = t[0] >> 51; t[0] &= FE_M; t[1] += c;
+    c = t[1] >> 51; t[1] &= FE_M; t[2] += c;
+    c = t[2] >> 51; t[2] &= FE_M; t[3] += c;
+    c = t[3] >> 51; t[3] &= FE_M; t[4] += c;
+    t[4] &= FE_M;
+    fe_store64(s + 0, t[0] | (t[1] << 51));
+    fe_store64(s + 8, (t[1] >> 13) | (t[2] << 38));
+    fe_store64(s + 16, (t[2] >> 26) | (t[3] << 25));
+    fe_store64(s + 24, (t[3] >> 39) | (t[4] << 12));
 }
 
 static int fe_equal(const fe *a, const fe *b) {
@@ -145,9 +197,9 @@ static int fe_isnegative(const fe *f) {
 }
 
 static void fe_cswap(fe *a, fe *b, int swap) {
-    int64_t mask = -(int64_t)swap;
-    for (int i = 0; i < 16; i++) {
-        int64_t t = mask & (a->v[i] ^ b->v[i]);
+    uint64_t mask = 0 - (uint64_t)swap;
+    for (int i = 0; i < 5; i++) {
+        uint64_t t = mask & (a->v[i] ^ b->v[i]);
         a->v[i] ^= t;
         b->v[i] ^= t;
     }
@@ -162,8 +214,8 @@ static void fe_pow(fe *out, const fe *a, const unsigned char exp[32]) {
         fe_sq(&r, &r);
         fe_mul(&prod, &r, &b);
         int e = (exp[bit >> 3] >> (bit & 7)) & 1;
-        int64_t mask = -(int64_t)e;
-        for (int i = 0; i < 16; i++) r.v[i] = (r.v[i] & ~mask) | (prod.v[i] & mask);
+        uint64_t mask = 0 - (uint64_t)e;
+        for (int i = 0; i < 5; i++) r.v[i] = (r.v[i] & ~mask) | (prod.v[i] & mask);
     }
     *out = r;
 }
@@ -339,8 +391,8 @@ static void ed_double(edpoint *R, const edpoint *P) {
 }
 
 static void ed_cmov(edpoint *R, const edpoint *P, int flag) {
-    int64_t mask = -(int64_t)flag;
-    for (int i = 0; i < 16; i++) {
+    uint64_t mask = 0 - (uint64_t)flag;
+    for (int i = 0; i < 5; i++) {
         R->X.v[i] = (R->X.v[i] & ~mask) | (P->X.v[i] & mask);
         R->Y.v[i] = (R->Y.v[i] & ~mask) | (P->Y.v[i] & mask);
         R->Z.v[i] = (R->Z.v[i] & ~mask) | (P->Z.v[i] & mask);

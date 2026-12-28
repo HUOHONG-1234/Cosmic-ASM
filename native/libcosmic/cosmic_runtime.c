@@ -855,7 +855,10 @@ static int spec_from_value(const Value *v, CosmicValueSpec *out, TempAlloc **tmp
     return 0;
 }
 
-static int value_from_spec(const CosmicValueSpec *spec, Value *out) {
+static int value_from_spec(const CosmicValueSpec *spec, Value *out);
+
+/* v23.4: host->VM copies stay untracked (never owned by any VM heap) */
+static int value_from_spec_inner(const CosmicValueSpec *spec, Value *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     *out = v_none();
@@ -906,12 +909,12 @@ static int value_from_spec(const CosmicValueSpec *spec, Value *out) {
         case COSMIC_VK_ARRAY: {
             size_t len = spec->array ? spec->array_len : 0;
             if (len > (size_t)64u * 1024u * 1024u) return -1;
-            ArrayVal *a = (ArrayVal *)xcalloc(1, sizeof(ArrayVal));
+            ArrayVal *a = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
             a->len = len;
             a->rows = 0;
             a->cols = 0;
             a->is_matrix = 0;
-            a->data = (double *)xcalloc(len ? len : 1, sizeof(double));
+            a->data = (double *)gc_data_alloc((len ? len : 1) * sizeof(double), 1);
             if (len && spec->array) memcpy(a->data, spec->array, len * sizeof(double));
             *out = v_array(a);
             return 0;
@@ -919,15 +922,11 @@ static int value_from_spec(const CosmicValueSpec *spec, Value *out) {
         case COSMIC_VK_RECORD: {
             size_t n = spec->fields ? spec->field_count : 0;
             if (n > 1024u * 1024u) return -1;
-            RecordVal *r = (RecordVal *)xcalloc(1, sizeof(RecordVal));
+            RecordVal *r = (RecordVal *)gc_alloc(GC_KIND_RECORD, sizeof(RecordVal));
             r->nfields = (int)n;
-            r->fields = (Value *)xcalloc(n ? n : 1, sizeof(Value));
+            r->fields = (Value *)gc_data_alloc((n ? n : 1) * sizeof(Value), 1);
             for (size_t i = 0; i < n; i++) {
-                if (value_from_spec(&spec->fields[i], &r->fields[i]) != 0) {
-                    free(r->fields);
-                    free(r);
-                    return -1;
-                }
+                if (value_from_spec(&spec->fields[i], &r->fields[i]) != 0) return -1;
             }
             *out = v_record(r);
             return 0;
@@ -935,10 +934,10 @@ static int value_from_spec(const CosmicValueSpec *spec, Value *out) {
         case COSMIC_VK_BYTES: {
             size_t len = spec->bytes ? spec->bytes_len : 0;
             if (len > (size_t)64u * 1024u * 1024u) return -1;
-            BytesVal *b = (BytesVal *)xcalloc(1, sizeof(BytesVal));
+            BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
             b->len = len;
             b->cap = len;
-            b->data = (unsigned char *)xcalloc(len ? len : 1, 1);
+            b->data = (unsigned char *)gc_data_alloc(len ? len : 1, 1);
             if (len && spec->bytes) memcpy(b->data, spec->bytes, len);
             *out = v_bytes(b);
             return 0;
@@ -948,6 +947,13 @@ static int value_from_spec(const CosmicValueSpec *spec, Value *out) {
             *out = v_none();
             return 0;
     }
+}
+
+static int value_from_spec(const CosmicValueSpec *spec, Value *out) {
+    GcHeap *prev = gc_set_current_heap(NULL);
+    int rc = value_from_spec_inner(spec, out);
+    gc_set_current_heap(prev);
+    return rc;
 }
 
 static int arena_spec_from_value(CosmicSessionImpl *s, const Value *v, CosmicValueSpec *out) {

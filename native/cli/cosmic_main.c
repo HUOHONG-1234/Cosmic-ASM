@@ -69,8 +69,8 @@ static int parse_cpu_flag(const char *value, int *tier_out) {
     return 0;
 }
 
-#define COSMIC_VERSION "6.6.0"
-#define COSMIC_CODENAME "Silent Sinner in Red"
+#define COSMIC_VERSION "6.8.6"
+#define COSMIC_CODENAME "Youmu"
 
 /* ---------- terminal colours (TTY only, disabled by --no-color or NO_COLOR) ---------- */
 static int stream_is_tty(FILE *f) {
@@ -150,7 +150,7 @@ static void print_global_help(FILE *out) {
           "\n"
           "Compiler options (run, build, dump):\n"
           "  -O0 | -O1 | -O2 | -O3 | -O | --opt=N   optimisation level (see 'cosmic help build')\n"
-          "  --cpu auto|v1|v1b|v2|v2a               CosmicCPU tier (SSE2 .. AVX2+FMA3; v3 undefined)\n"
+          "  --cpu auto|v1|v1b|v2|v2a|v2b               CosmicCPU tier (SSE2 .. AVX2+FMA3+AES-NI; v3 undefined)\n"
           "  --tolerant                              warning + fallback runtime mode\n"
           "  --no-warnings                           suppress runtime warnings\n"
           "\n"
@@ -173,7 +173,7 @@ static void print_cmd_help(const char *name, FILE *out) {
               "\n"
               "Options:\n"
               "  -O0|-O1|-O2|-O3|-O|--opt=N   optimisation level for .cos sources (default -O2)\n"
-              "  --cpu auto|v1|v1b|v2|v2a  JIT codegen target (default auto = host, capped at v2a)\n"
+              "  --cpu auto|v1|v1b|v2|v2a|v2b  JIT codegen target (default auto = host, capped at v2b)\n"
               "  --no-jit                 disable the loop JIT\n"
               "  --jit                    enable the loop JIT (default)\n"
               "  --jit-threshold N        loop back-edges before compiling (default 200)\n"
@@ -206,7 +206,7 @@ static void print_cmd_help(const char *name, FILE *out) {
               "  --dll                    emit a win-x64 DLL from #export declarations\n"
               "                           (implies --x64; .cos sources only)\n"
               "  --target portable|host   bytecode target header (default portable)\n"
-              "  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint (AOT emits v1 baseline + tier loop)\n"
+              "  --cpu auto|v1|v1b|v2|v2a|v2b  CosmicCPU tier hint (AOT emits v1 baseline + tier loop)\n"
               "  --strict                 enable strict mode (rejects unsafe/empty-value syntax)\n"
               "  --tolerant               enable tolerant mode (warnings + fallback values)\n"
               "  -q, --quiet              suppress the success summary (errors still print)\n"
@@ -271,6 +271,7 @@ static void print_cmd_help(const char *name, FILE *out) {
               "Detect the host CPU instruction-set capabilities and print the CosmicCPU tier:\n"
               "  v1  SSE2 (x86-64 baseline)     v1b SSE4 (SSE4.1/4.2 + POPCNT)\n"
               "  v2  AVX2                       v2a AVX2 + FMA3\n"
+              "  v2b v2a + AES-NI + PCLMULQDQ (crypto/constant-time kernels)\n"
               "  v3  AVX-512: undefined in this build (only detected informationally)\n"
               "\n"
               "--json prints detected tier, capability names and the available tiers.\n"
@@ -1001,7 +1002,7 @@ static int cmd_version(int argc, char **argv) {
                "\"backend\":\"cbc2-vm+loop-jit+x64-aot\","
                "\"features\":[\"cbc2-vm\",\"cbc1-vm\",\"loop-jit\",\"x64-aot\",\"optimizer-v2\",\"cpu-tiers\",\"pyint\",\"tolerant\"],"
                "\"cpu\":{\"tier\":\"%s\",\"level\":%d,\"caps\":\"%s\",\"avx512\":%s,"
-               "\"tiers\":[\"v1\",\"v1b\",\"v2\",\"v2a\"],\"v3\":\"undefined\"}}\n",
+               "\"tiers\":[\"v1\",\"v1b\",\"v2\",\"v2a\",\"v2b\"],\"v3\":\"undefined\"}}\n",
                COSMIC_VERSION, COSMIC_CODENAME,
                cosmic_cpu_tier_name(info->tier), info->tier, caps,
                info->has_avx512 ? "true" : "false");
@@ -1028,14 +1029,14 @@ static int cmd_cpu(int argc, char **argv) {
     cosmic_cpu_caps_text(info->caps, caps, sizeof(caps));
     if (json) {
         printf("{\"detected\":\"%s\",\"level\":%d,\"caps\":\"%s\",\"avx512\":%s,"
-               "\"tiers\":[\"v1\",\"v1b\",\"v2\",\"v2a\"],\"v3\":\"undefined\"}\n",
+               "\"tiers\":[\"v1\",\"v1b\",\"v2\",\"v2a\",\"v2b\"],\"v3\":\"undefined\"}\n",
                cosmic_cpu_tier_name(info->tier), info->tier, caps,
                info->has_avx512 ? "true" : "false");
         return 0;
     }
     printf("CosmicCPU detected: %s\n", cosmic_cpu_tier_name(info->tier));
     printf("capabilities: %s\n", caps);
-    printf("tiers: v1 (SSE2), v1b (SSE4), v2 (AVX2), v2a (AVX2+FMA3); v3 (AVX-512) undefined\n");
+    printf("tiers: v1 (SSE2), v1b (SSE4), v2 (AVX2), v2a (AVX2+FMA3), v2b (+ AES-NI/PCLMULQDQ); v3 (AVX-512) undefined\n");
     printf("legend: v1=SSE2, v1b=SSE4, v2=AVX2, v2a=AVX2+FMA3, v3=unknown territory\n");
     return 0;
 }

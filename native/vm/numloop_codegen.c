@@ -609,7 +609,7 @@ void numloop_codegen_emit(const NumLoopCodegen *in) {
     cg.exit_dispatch = in->label_exit_dispatch;
     cg.deopt_dispatch = in->label_deopt_dispatch;
     cg.tier = (in->cpu_tier >= COSMIC_CPU_V1) ? in->cpu_tier : COSMIC_CPU_V1;
-    if (cg.tier > COSMIC_CPU_V2A) cg.tier = COSMIC_CPU_V2A;
+    if (cg.tier > COSMIC_CPU_V2B) cg.tier = COSMIC_CPU_V2B;
     cg.fma_ok = in->allow_fma && cg.tier >= COSMIC_CPU_V2A && b->allow_fma;
     int spill_slots = L->n_numeric - NUMLOOP_MAX_XMM_LOCALS;
     if (spill_slots < 0) spill_slots = 0;

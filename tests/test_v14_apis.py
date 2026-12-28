@@ -381,7 +381,7 @@ print(mod_inverse(-3, 11))
 def test_math_errors(tmp_path):
     cases = [
         ("print(factorial(-1))\n", "factorial expects a non-negative integer"),
-        ("print(factorial(3001))\n", "factorial argument too large"),
+        ("print(factorial(200001))\n", "factorial argument too large"),
         ("print(comb(2, 3))\n", "comb requires k <= n"),
         ("print(perm(2, 3))\n", "perm requires k <= n"),
         ("print(comb(-1, 0))\n", "comb expects non-negative arguments"),

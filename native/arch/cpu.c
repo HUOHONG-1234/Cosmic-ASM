@@ -54,16 +54,38 @@ static void probe(void) {
     int sse41 = (int)((c >> 19) & 1u);
     int sse42 = (int)((c >> 20) & 1u);
     int popcnt = (int)((c >> 23) & 1u);
+    int aesni = (int)((c >> 25) & 1u);
+    int pclmul = (int)((c >> 1) & 1u);
+    int f16c = (int)((c >> 29) & 1u);
+    int movbe = (int)((c >> 22) & 1u);
+    int rdrand = (int)((c >> 30) & 1u);
     if (sse41) g_info.caps |= CPU_CAP_SSE41;
     if (sse42) g_info.caps |= CPU_CAP_SSE42;
     if (popcnt) g_info.caps |= CPU_CAP_POPCNT;
+    if (f16c) g_info.caps |= CPU_CAP_F16C;
+    if (movbe) g_info.caps |= CPU_CAP_MOVBE;
+    if (rdrand) g_info.caps |= CPU_CAP_RDRAND;
+    /* AES-NI/PCLMULQDQ use the SSE state only, so they need no XCR0 check. */
+    if (aesni) g_info.caps |= CPU_CAP_AESNI;
+    if (pclmul) g_info.caps |= CPU_CAP_PCLMUL;
     uint32_t leaf7a = 0, leaf7b = 0, leaf7c = 0, leaf7d = 0;
     int avx2_hw = 0, avx512_hw = 0;
+    int bmi1_hw = 0, bmi2_hw = 0, sha_hw = 0, rdseed_hw = 0, adx_hw = 0;
     if (max_leaf >= 7) {
         cpuid_raw(7, 0, &leaf7a, &leaf7b, &leaf7c, &leaf7d);
+        bmi1_hw = (int)((leaf7b >> 3) & 1u);
         avx2_hw = (int)((leaf7b >> 5) & 1u);
+        bmi2_hw = (int)((leaf7b >> 8) & 1u);
         avx512_hw = (int)((leaf7b >> 16) & 1u); /* AVX512F */
+        rdseed_hw = (int)((leaf7b >> 18) & 1u);
+        adx_hw = (int)((leaf7b >> 19) & 1u);
+        sha_hw = (int)((leaf7b >> 29) & 1u);
     }
+    if (bmi1_hw) g_info.caps |= CPU_CAP_BMI1;
+    if (bmi2_hw) g_info.caps |= CPU_CAP_BMI2;
+    if (adx_hw) g_info.caps |= CPU_CAP_ADX;
+    if (rdseed_hw) g_info.caps |= CPU_CAP_RDSEED;
+    if (sha_hw) g_info.caps |= CPU_CAP_SHA;
     uint64_t xcr0 = osxsave ? xgetbv0() : 0;
     int ymm_state = osxsave && ((xcr0 & 0x6) == 0x6); /* XMM + YMM state enabled by OS */
     int zmm_state = osxsave && ((xcr0 & 0xE6) == 0xE6);
@@ -83,6 +105,9 @@ static void probe(void) {
         tier = COSMIC_CPU_V2;
     if ((g_info.caps & CPU_CAP_FMA3) && tier >= COSMIC_CPU_V2)
         tier = COSMIC_CPU_V2A;
+    if ((g_info.caps & (CPU_CAP_AESNI | CPU_CAP_PCLMUL)) == (CPU_CAP_AESNI | CPU_CAP_PCLMUL) &&
+        tier >= COSMIC_CPU_V2A)
+        tier = COSMIC_CPU_V2B;
     g_info.tier = tier;
 }
 
@@ -103,6 +128,7 @@ const char *cosmic_cpu_tier_name(int tier) {
         case COSMIC_CPU_V1B: return "v1b";
         case COSMIC_CPU_V2: return "v2";
         case COSMIC_CPU_V2A: return "v2a";
+        case COSMIC_CPU_V2B: return "v2b";
         default: return "unknown";
     }
 }
@@ -114,6 +140,8 @@ int cosmic_cpu_parse(const char *name) {
     if (strcmp(name, "v1b") == 0 || strcmp(name, "sse4") == 0 || strcmp(name, "CosmicCPUv1b") == 0) return COSMIC_CPU_V1B;
     if (strcmp(name, "v2") == 0 || strcmp(name, "avx2") == 0 || strcmp(name, "CosmicCPUv2") == 0) return COSMIC_CPU_V2;
     if (strcmp(name, "v2a") == 0 || strcmp(name, "avx2fma") == 0 || strcmp(name, "CosmicCPUv2a") == 0) return COSMIC_CPU_V2A;
+    if (strcmp(name, "v2b") == 0 || strcmp(name, "avx2fma_aes") == 0 || strcmp(name, "aesni") == 0 ||
+        strcmp(name, "CosmicCPUv2b") == 0) return COSMIC_CPU_V2B;
     return -1;
 }
 
@@ -124,6 +152,10 @@ void cosmic_cpu_caps_text(uint32_t caps, char *out, size_t cap) {
         { CPU_CAP_SSE2, "sse2" }, { CPU_CAP_SSE41, "sse4.1" }, { CPU_CAP_SSE42, "sse4.2" },
         { CPU_CAP_POPCNT, "popcnt" }, { CPU_CAP_AVX, "avx" }, { CPU_CAP_AVX2, "avx2" },
         { CPU_CAP_FMA3, "fma3" }, { CPU_CAP_AVX512, "avx512" },
+        { CPU_CAP_AESNI, "aesni" }, { CPU_CAP_PCLMUL, "pclmul" }, { CPU_CAP_F16C, "f16c" },
+        { CPU_CAP_BMI1, "bmi1" }, { CPU_CAP_BMI2, "bmi2" }, { CPU_CAP_ADX, "adx" },
+        { CPU_CAP_MOVBE, "movbe" }, { CPU_CAP_RDRAND, "rdrand" }, { CPU_CAP_RDSEED, "rdseed" },
+        { CPU_CAP_SHA, "sha" },
     };
     size_t used = 0;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {

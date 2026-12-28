@@ -8,6 +8,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* ---------- v23: CPU-feature fast paths (aesni.c) ----------
+ * cosmic_crypto_caps(): cached cosmic_cpu_detect()->caps.
+ * cosmic_crypto_v2b(): 1 when the host is CosmicCPUv2b or better.
+ * cosmic_aesni_available(): 1 when AES-NI + PCLMULQDQ can be used.
+ * cosmic_aesni_gcm_encrypt/decrypt(): raw AES-NI GCM entry (aes.c dispatches
+ *   to these automatically when available; exposed for bench/tests). */
+unsigned cosmic_crypto_caps(void);
+int cosmic_crypto_v2b(void);
+int cosmic_aesni_available(void);
+int cosmic_aesni_gcm_encrypt(const unsigned char *key, int keylen, const unsigned char nonce[12],
+                             const unsigned char *aad, size_t aadlen,
+                             const unsigned char *pt, size_t ptlen, unsigned char *out);
+int cosmic_aesni_gcm_decrypt(const unsigned char *key, int keylen, const unsigned char nonce[12],
+                             const unsigned char *aad, size_t aadlen,
+                             const unsigned char *ct, size_t ctlen, unsigned char *out);
+
 /* ---------- side-channel primitives (ct.c) ---------- */
 void cosmic_secure_zero(void *p, size_t n);
 int cosmic_ct_equal(const unsigned char *a, const unsigned char *b, size_t n);
@@ -70,6 +86,9 @@ void cosmic_pbkdf2_sha256(const unsigned char *pw, size_t pwlen,
  * is written to `out` in that case). Encryption returns 0 (or -1 on
  * allocation/parameter failure for GCM).
  */
+/* RFC 8439 ChaCha20 stream (counter = initial block counter, typically 1). */
+void cosmic_chacha20_xor(const unsigned char key[32], const unsigned char nonce[12],
+                         uint32_t counter, const unsigned char *in, unsigned char *out, size_t len);
 int cosmic_chacha20_poly1305_encrypt(const unsigned char key[32], const unsigned char nonce[12],
                                      const unsigned char *aad, size_t aadlen,
                                      const unsigned char *pt, size_t ptlen,

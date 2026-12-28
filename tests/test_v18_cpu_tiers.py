@@ -1,4 +1,4 @@
-"""v18.1 tests: CosmicCPU tiers (v1 SSE2, v1b SSE4, v2 AVX2, v2a AVX2+FMA3; v3 undefined)."""
+"""v18.1 tests: CosmicCPU tiers (v1 SSE2, v1b SSE4, v2 AVX2, v2a AVX2+FMA3, v2b +AES-NI/PCLMUL; v3 undefined)."""
 
 from __future__ import annotations
 
@@ -99,9 +99,9 @@ def test_cpu_command_reports_tier_and_caps():
     rj = run([COSMIC, "cpu", "--json"])
     assert rj.returncode == 0
     data = json.loads(rj.stdout)
-    assert data["detected"] in {"v1", "v1b", "v2", "v2a"}
-    assert 1 <= data["level"] <= 4
-    assert data["tiers"] == ["v1", "v1b", "v2", "v2a"]
+    assert data["detected"] in {"v1", "v1b", "v2", "v2a", "v2b"}
+    assert 1 <= data["level"] <= 5
+    assert data["tiers"] == ["v1", "v1b", "v2", "v2a", "v2b"]
     assert data["v3"] == "undefined"
     assert "sse2" in data["caps"]
 
@@ -110,7 +110,7 @@ def test_version_json_includes_cpu():
     r = run([COSMIC, "version", "--json"])
     assert r.returncode == 0
     data = json.loads(r.stdout)
-    assert data["cpu"]["tier"] in {"v1", "v1b", "v2", "v2a"}
+    assert data["cpu"]["tier"] in {"v1", "v1b", "v2", "v2a", "v2b"}
     assert data["cpu"]["v3"] == "undefined"
     assert "cpu-tiers" in data["features"]
     r2 = run([COSMIC, "version"])
@@ -121,7 +121,7 @@ def test_cpu_help_lists_tiers():
     r = run([COSMIC, "help", "cpu"])
     assert r.returncode == 0
     out = r.stdout.decode("utf-8", "replace")
-    for word in ("v1", "v1b", "v2", "v2a", "v3"):
+    for word in ("v1", "v1b", "v2", "v2a", "v2b", "v3"):
         assert word in out
 
 
@@ -144,7 +144,7 @@ def test_v3_message_is_explicit(tmp_path):
 
 def test_cpu_header_byte_and_aliases(tmp_path):
     src = _write(tmp_path, "a.cos", "print(1)\n")
-    expected = {"auto": 0, "v1": 1, "v1b": 2, "v2": 3, "v2a": 4}
+    expected = {"auto": 0, "v1": 1, "v1b": 2, "v2": 3, "v2a": 4, "v2b": 5}
     for name, value in expected.items():
         out = tmp_path / f"{name}.cbc"
         r = run([COSMICC, src, "--cpu", name, "-o", out])
@@ -247,7 +247,7 @@ def test_cpu_builtins(tmp_path):
     src = _write(tmp_path, "cpu_info.cos", "print(cpu_tier())\nprint(cpu_tier_level())\nprint(cpu_caps() > 0)\n")
     tier_name = _run(src, "--no-jit").splitlines()[0]
     lines = _run(src, "--no-jit").splitlines()
-    assert tier_name in {"v1", "v1b", "v2", "v2a"}
+    assert tier_name in {"v1", "v1b", "v2", "v2a", "v2b"}
     assert lines[1] == str(_tier())
     assert lines[2] == "1"
 

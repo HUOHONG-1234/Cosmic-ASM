@@ -409,11 +409,16 @@ static int tls_handshake(TlsConn *c, const char *host, int timeout, char *err, s
     unsigned char fin_s[32], fin_c[32];
     int have_fin = 0;
     int done = 0;
+    int dbg = getenv("COSMIC_TLS_DEBUG") != NULL;
     while (!done) {
         int type = 0;
         unsigned char *payload = NULL;
         size_t plen = 0;
-        if (!rec_read(c, &type, &payload, &plen, timeout, err, errlen)) { buf_free(&hb); return 0; }
+        if (!rec_read(c, &type, &payload, &plen, timeout, err, errlen)) {
+            if (dbg) fprintf(stderr, "[tls] rec_read failed: %s\n", err);
+            buf_free(&hb); return 0;
+        }
+        if (dbg) fprintf(stderr, "[tls] record type=%d len=%zu\n", type, plen);
         if (type == 21) {
             int desc = plen >= 2 ? payload[1] : -1;
             free(payload);
@@ -424,12 +429,15 @@ static int tls_handshake(TlsConn *c, const char *host, int timeout, char *err, s
         if (type != 22) { free(payload); continue; }
         if (!buf_add(&hb, payload, plen)) { free(payload); buf_free(&hb); snprintf(err, errlen, "out of memory"); return 0; }
         free(payload);
+        if (dbg) fprintf(stderr, "[tls] hb.len=%zu first=%02x %02x %02x %02x\n", hb.len,
+                         hb.len > 0 ? hb.p[0] : 0, hb.len > 1 ? hb.p[1] : 0, hb.len > 2 ? hb.p[2] : 0, hb.len > 3 ? hb.p[3] : 0);
 
         size_t pos = 0;
         while (hb.len - pos >= 4) {
             unsigned mtype = hb.p[pos];
             size_t mlen = rd24(hb.p + pos + 1);
             if (hb.len - pos - 4 < mlen) break;
+            if (dbg) fprintf(stderr, "[tls] handshake msg type=%u len=%zu\n", mtype, mlen);
             const unsigned char *msg = hb.p + pos;
             const unsigned char *body = msg + 4;
 
@@ -695,6 +703,12 @@ static int starts_with_ci(const char *s, size_t len, const char *prefix) {
     return 1;
 }
 
+static int str_contains_ci(const char *s, const char *needle) {
+    size_t n = strlen(s), m = strlen(needle);
+    for (size_t i = 0; i + m <= n; i++) if (starts_with_ci(s + i, n - i, needle)) return 1;
+    return 0;
+}
+
 static int header_contains(const char *hdrs, size_t hlen, const char *name, const char *needle) {
     size_t nlen = strlen(name);
     for (size_t i = 0; i + nlen < hlen; i++) {
@@ -787,48 +801,112 @@ static size_t dechunk(unsigned char *b, size_t len) {
     return out;
 }
 
-int cosmic_https_request(const char *url, const char *method, const char *extra_headers,
-                         const unsigned char *body, size_t body_len, int timeout_ms,
-                         HttpsResponse *out) {
-    memset(out, 0, sizeof(*out));
-    if (timeout_ms <= 0) timeout_ms = 15000;
-    if (!url || strncmp(url, "https://", 8) != 0) {
-        snprintf(out->error, sizeof(out->error), "https_request: url must start with 'https://'");
-        return 0;
-    }
+/* v23: parsed https URL + session table for keep-alive (no nonce reuse: the
+ * same TLS handle continues its sequence numbers across requests). */
+typedef struct {
+    char host[256];
+    char port[16];
+    char path[1024];
+} HttpsUrl;
+
+typedef struct {
+    int in_use;
+    void *h;
+    char host[256];
+    char port[16];
+} TlsSession;
+
+static TlsSession g_sessions[16];
+
+static int https_parse_url(const char *url, HttpsUrl *u) {
+    if (!url || strncmp(url, "https://", 8) != 0) return 0;
     const char *p = url + 8;
     const char *slash = strchr(p, '/');
+    const char *q = strchr(p, '?');
+    if (!slash || (q && q < slash)) slash = q;
     size_t hostlen = slash ? (size_t)(slash - p) : strlen(p);
-    const char *path = slash ? slash : "/";
-    char host[256];
-    if (hostlen == 0 || hostlen >= sizeof(host)) {
-        snprintf(out->error, sizeof(out->error), "https_request: invalid host in url");
-        return 0;
-    }
-    memcpy(host, p, hostlen);
-    host[hostlen] = 0;
-    char port[16];
-    snprintf(port, sizeof(port), "443");
-    char *colon = strrchr(host, ':');
+    if (hostlen == 0 || hostlen >= sizeof(u->host)) return 0;
+    memcpy(u->host, p, hostlen);
+    u->host[hostlen] = 0;
+    snprintf(u->port, sizeof(u->port), "443");
+    char *colon = strrchr(u->host, ':');
     if (colon) {
         *colon = 0;
-        snprintf(port, sizeof(port), "%s", colon + 1);
+        snprintf(u->port, sizeof(u->port), "%s", colon + 1);
     }
+    if (slash) {
+        if (*slash == '?') snprintf(u->path, sizeof(u->path), "/%s", slash);
+        else snprintf(u->path, sizeof(u->path), "%s", slash);
+    } else {
+        snprintf(u->path, sizeof(u->path), "/");
+    }
+    return 1;
+}
 
-    void *h = NULL;
-    char err[256];
-    if (!cosmic_tls13_open(host, port, timeout_ms, &h, err, sizeof(err))) {
-        snprintf(out->error, sizeof(out->error), "%s", err)
-        ;
-        return 0;
+static int https_resolve_url(const char *base, const char *loc, char *out, size_t outcap) {
+    if (!loc || !*loc) return 0;
+    if (strncmp(loc, "https://", 8) == 0) {
+        if (strlen(loc) >= outcap) return 0;
+        snprintf(out, outcap, "%s", loc);
+        return 1;
+    }
+    if (strncmp(loc, "http://", 7) == 0) return 0;
+    if (loc[0] == '/' && loc[1] == '/') {
+        if (strlen(loc) + 6 >= outcap) return 0;
+        snprintf(out, outcap, "https:%s", loc);
+        return 1;
+    }
+    const char *p = base + 8;
+    const char *slash = strchr(p, '/');
+    size_t alen = slash ? (size_t)(slash - base) : strlen(base);
+    if (alen + 2 >= outcap) return 0;
+    memcpy(out, base, alen);
+    out[alen] = 0;
+    if (loc[0] == '/') {
+        if (alen + strlen(loc) >= outcap) return 0;
+        strcat(out, loc);
+        return 1;
+    }
+    const char *basepath = slash ? slash : "/";
+    const char *last = strrchr(basepath, '/');
+    size_t dlen = last ? (size_t)(last - basepath + 1) : 1;
+    if (alen + dlen + strlen(loc) >= outcap) return 0;
+    strncat(out, basepath, dlen);
+    strcat(out, loc);
+    return 1;
+}
+
+/* One HTTP exchange over a TLS handle.  When s != NULL the handle is cached in
+ * the session (keep-alive); otherwise it is opened and closed per call. */
+static int https_exchange(TlsSession *s, const HttpsUrl *u, const char *method, const char *extra_headers,
+                          const unsigned char *body, size_t body_len, int timeout_ms, HttpsResponse *out) {
+    memset(out, 0, sizeof(*out));
+    TlsSession local;
+    memset(&local, 0, sizeof local);
+    int keep_alive = s != NULL;
+    if (!s) s = &local;
+    if (s->h && (strcmp(s->host, u->host) != 0 || strcmp(s->port, u->port) != 0)) {
+        cosmic_tls13_close(s->h);
+        s->h = NULL;
+    }
+    if (!s->h) {
+        char err[256];
+        if (!cosmic_tls13_open(u->host, u->port, timeout_ms, &s->h, err, sizeof(err))) {
+            s->h = NULL;
+            snprintf(out->error, sizeof(out->error), "%s", err);
+            return 0;
+        }
+        snprintf(s->host, sizeof(s->host), "%s", u->host);
+        snprintf(s->port, sizeof(s->port), "%s", u->port);
     }
 
     Buf req;
     memset(&req, 0, sizeof(req));
-    char line[600];
+    char line[700];
     const char *m = (method && *method) ? method : (body && body_len ? "POST" : "GET");
-    snprintf(line, sizeof(line), "%s %s HTTP/1.1\r\nHost: %s%s%s\r\nUser-Agent: CosmicASM/6.1\r\nAccept: */*\r\nConnection: close\r\n",
-             m, path, host, strcmp(port, "443") == 0 ? "" : ":", strcmp(port, "443") == 0 ? "" : port);
+    snprintf(line, sizeof(line), "%s %s HTTP/1.1\r\nHost: %s%s%s\r\nUser-Agent: CosmicASM/6.8\r\nAccept: */*\r\nConnection: %s\r\n",
+             m, u->path, u->host, strcmp(u->port, "443") == 0 ? "" : ":", strcmp(u->port, "443") == 0 ? "" : u->port,
+             keep_alive ? "keep-alive" : "close");
     buf_add(&req, line, strlen(line));
     if (body && body_len) {
         snprintf(line, sizeof(line), "Content-Length: %zu\r\n", body_len);
@@ -840,26 +918,29 @@ int cosmic_https_request(const char *url, const char *method, const char *extra_
     }
     buf_add(&req, "\r\n", 2);
     if (body && body_len) buf_add(&req, body, body_len);
-    int ok = cosmic_tls13_write(h, req.p, req.len, timeout_ms);
+    int ok = cosmic_tls13_write(s->h, req.p, req.len, timeout_ms);
     buf_free(&req);
     if (!ok) {
-        cosmic_tls13_close(h);
+        cosmic_tls13_close(s->h);
+        s->h = NULL;
         snprintf(out->error, sizeof(out->error), "failed to send the HTTP request");
         return 0;
     }
 
     Buf resp;
     memset(&resp, 0, sizeof(resp));
+    char err[256];
     size_t hdr_end = 0;
     int have_hdr = 0;
     int body_mode = 0; /* 0 = until close, 1 = Content-Length, 2 = chunked */
     size_t body_want = 0;
     unsigned char tmp[8192];
     for (;;) {
-        int n = cosmic_tls13_read(h, tmp, sizeof(tmp), timeout_ms, err, sizeof(err));
+        int n = cosmic_tls13_read(s->h, tmp, sizeof(tmp), timeout_ms, err, sizeof(err));
         if (n < 0) {
             if (!have_hdr) {
-                cosmic_tls13_close(h);
+                cosmic_tls13_close(s->h);
+                s->h = NULL;
                 buf_free(&resp);
                 snprintf(out->error, sizeof(out->error), "%s", err);
                 return 0;
@@ -899,8 +980,9 @@ int cosmic_https_request(const char *url, const char *method, const char *extra_
         if (have_hdr && body_mode == 2 && chunked_complete(resp.p + hdr_end, resp.len - hdr_end)) break;
         if (resp.len > 64 * 1024 * 1024) break;
     }
-    cosmic_tls13_close(h);
     if (!have_hdr || resp.len < 12) {
+        cosmic_tls13_close(s->h);
+        s->h = NULL;
         buf_free(&resp);
         snprintf(out->error, sizeof(out->error), "malformed HTTP response");
         return 0;
@@ -915,6 +997,8 @@ int cosmic_https_request(const char *url, const char *method, const char *extra_
         sp++;
     }
     if (status < 100 || status > 999) {
+        cosmic_tls13_close(s->h);
+        s->h = NULL;
         buf_free(&resp);
         snprintf(out->error, sizeof(out->error), "malformed HTTP status line");
         return 0;
@@ -945,7 +1029,198 @@ int cosmic_https_request(const char *url, const char *method, const char *extra_
         out->body[blen] = 0;
         out->body_len = blen;
     }
+    int is_http10 = starts_with_ci((const char *)resp.p, 8, "HTTP/1.0");
+    int want_close = header_contains(hdrs, hdr_end, "Connection", "close");
+    int want_ka = header_contains(hdrs, hdr_end, "Connection", "keep-alive");
+    out->connection_close = body_mode == 0 || want_close || (is_http10 && !want_ka);
+    header_value(hdrs, hdr_end, "Location", out->location, sizeof(out->location));
     buf_free(&resp);
+    if (s == &local || out->connection_close) {
+        cosmic_tls13_close(s->h);
+        s->h = NULL;
+    }
     out->ok = 1;
+    return 1;
+}
+
+/* Decodes Content-Encoding: gzip | deflate in place (headers keep the original
+ * encoding).  A decode failure leaves the raw body untouched. */
+static void https_decode_body(HttpsResponse *out) {
+    if (!out->ok || !out->body || !out->headers) return;
+    char ce[64];
+    if (!header_value(out->headers, out->headers_len, "Content-Encoding", ce, sizeof(ce))) return;
+    unsigned char *dec = NULL;
+    size_t dlen = 0;
+    int done = 0;
+    const size_t max_out = 64u * 1024u * 1024u;
+    if (str_contains_ci(ce, "gzip")) {
+        done = cosmic_inflate_alloc(out->body, out->body_len, &dec, &dlen, max_out) == 0;
+    } else if (str_contains_ci(ce, "deflate")) {
+        done = cosmic_inflate_alloc(out->body, out->body_len, &dec, &dlen, max_out) == 0;
+        if (!done) done = cosmic_inflate_deflate(out->body, out->body_len, &dec, &dlen, max_out) == 0;
+    }
+    if (done) {
+        unsigned char *nb = (unsigned char *)malloc(dlen + 1);
+        if (nb) {
+            memcpy(nb, dec, dlen);
+            nb[dlen] = 0;
+            free(out->body);
+            out->body = nb;
+            out->body_len = dlen;
+        }
+        free(dec);
+    }
+}
+
+/* v23: full request with optional keep-alive session (0 = one-shot),
+ * Location following (max 5 hops, loop detected) and Content-Encoding
+ * decoding.  */
+int cosmic_https_request_full(int sid, const char *url, const char *method, const char *extra_headers,
+                              const unsigned char *body, size_t body_len, int timeout_ms,
+                              int follow_redirects, HttpsResponse *out) {
+    memset(out, 0, sizeof(*out));
+    if (timeout_ms <= 0) timeout_ms = 15000;
+    if (!url || strncmp(url, "https://", 8) != 0) {
+        snprintf(out->error, sizeof(out->error), "https_request: url must start with 'https://'");
+        return 0;
+    }
+    TlsSession *sess = NULL;
+    if (sid > 0) {
+        if (sid > 16 || !g_sessions[sid - 1].in_use) {
+            snprintf(out->error, sizeof(out->error), "https_session: invalid session handle");
+            return 0;
+        }
+        sess = &g_sessions[sid - 1];
+    }
+    char cur[2048], next[2048];
+    if (strlen(url) >= sizeof(cur)) {
+        snprintf(out->error, sizeof(out->error), "https_request: url too long");
+        return 0;
+    }
+    strcpy(cur, url);
+    char seen[6][2048];
+    int nseen = 0;
+    const char *m = (method && *method) ? method : NULL;
+    const unsigned char *b = body;
+    size_t blen = body_len;
+    for (int hop = 0; ; hop++) {
+        for (int i = 0; i < nseen; i++) {
+            if (strcmp(seen[i], cur) == 0) {
+                snprintf(out->error, sizeof(out->error), "https_request: redirect loop");
+                if (sess && sess->h) { cosmic_tls13_close(sess->h); sess->h = NULL; }
+                return 0;
+            }
+        }
+        if (nseen < 6) strcpy(seen[nseen++], cur);
+        HttpsUrl u;
+        if (!https_parse_url(cur, &u)) {
+            snprintf(out->error, sizeof(out->error), "https_request: invalid host in url");
+            return 0;
+        }
+        if (!https_exchange(sess, &u, m, extra_headers, b, blen, timeout_ms, out)) return 0;
+        https_decode_body(out);
+        int st = out->status;
+        int redir = (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) &&
+                    out->location[0] != 0 && follow_redirects;
+        if (!redir) return 1;
+        if (hop >= 5) {
+            cosmic_https_response_free(out);
+            memset(out, 0, sizeof(*out));
+            snprintf(out->error, sizeof(out->error), "https_request: too many redirects");
+            return 0;
+        }
+        if (!https_resolve_url(cur, out->location, next, sizeof(next))) {
+            cosmic_https_response_free(out);
+            memset(out, 0, sizeof(*out));
+            snprintf(out->error, sizeof(out->error), "https_request: invalid redirect location");
+            return 0;
+        }
+        if (st == 303 || ((st == 301 || st == 302) && m && strcmp(m, "POST") == 0)) {
+            m = "GET";
+            b = NULL;
+            blen = 0;
+        }
+        strcpy(cur, next);
+        cosmic_https_response_free(out);
+        memset(out, 0, sizeof(*out));
+    }
+}
+
+int cosmic_https_request(const char *url, const char *method, const char *extra_headers,
+                         const unsigned char *body, size_t body_len, int timeout_ms,
+                         HttpsResponse *out) {
+    return cosmic_https_request_full(0, url, method, extra_headers, body, body_len, timeout_ms, 1, out);
+}
+
+int cosmic_https_session_new(void) {
+    for (int i = 0; i < 16; i++) {
+        if (!g_sessions[i].in_use) {
+            memset(&g_sessions[i], 0, sizeof g_sessions[i]);
+            g_sessions[i].in_use = 1;
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+int cosmic_https_session_request(int sid, const char *url, const char *method, const char *extra_headers,
+                                 const unsigned char *body, size_t body_len, int timeout_ms,
+                                 HttpsResponse *out) {
+    return cosmic_https_request_full(sid, url, method, extra_headers, body, body_len, timeout_ms, 1, out);
+}
+
+void cosmic_https_session_free(int sid) {
+    if (sid < 1 || sid > 16) return;
+    if (g_sessions[sid - 1].h) cosmic_tls13_close(g_sessions[sid - 1].h);
+    memset(&g_sessions[sid - 1], 0, sizeof g_sessions[sid - 1]);
+}
+
+/* v23: GET a URL into a file (writes path.part, then renames). */
+int cosmic_https_download(const char *url, const char *path, int timeout_ms, int *status_out,
+                          size_t *bytes_out, char *err, size_t errlen) {
+    HttpsResponse r;
+    if (!cosmic_https_request_full(0, url, "GET", NULL, NULL, 0, timeout_ms, 1, &r)) {
+        if (err) snprintf(err, errlen, "%s", r.error);
+        return 0;
+    }
+    if (r.status < 200 || r.status >= 300) {
+        if (err) snprintf(err, errlen, "HTTP status %d", r.status);
+        if (status_out) *status_out = r.status;
+        cosmic_https_response_free(&r);
+        return 0;
+    }
+    size_t plen = strlen(path) + 8;
+    char *part = (char *)malloc(plen);
+    if (!part) { cosmic_https_response_free(&r); if (err) snprintf(err, errlen, "out of memory"); return 0; }
+    snprintf(part, plen, "%s.part", path);
+    FILE *f = fopen(part, "wb");
+    if (!f) {
+        if (err) snprintf(err, errlen, "cannot write '%s'", part);
+        free(part);
+        cosmic_https_response_free(&r);
+        return 0;
+    }
+    size_t wrote = 0;
+    if (r.body && r.body_len) wrote = fwrite(r.body, 1, r.body_len, f);
+    int bad = (wrote != r.body_len) || (fclose(f) != 0);
+    if (bad) {
+        remove(part);
+        if (err) snprintf(err, errlen, "write failed");
+        free(part);
+        cosmic_https_response_free(&r);
+        return 0;
+    }
+    remove(path);
+    if (rename(part, path) != 0) {
+        remove(part);
+        if (err) snprintf(err, errlen, "cannot rename '%s'", part);
+        free(part);
+        cosmic_https_response_free(&r);
+        return 0;
+    }
+    free(part);
+    if (status_out) *status_out = r.status;
+    if (bytes_out) *bytes_out = r.body_len;
+    cosmic_https_response_free(&r);
     return 1;
 }

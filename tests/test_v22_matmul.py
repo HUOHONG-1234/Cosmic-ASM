@@ -489,3 +489,65 @@ def test_matrix_mul_pool_env_hooks(tmp_path):
     r = subprocess.run([str(COSMIC), "run", "--no-cache", str(src)], capture_output=True, cwd=ROOT, env=env)
     assert r.returncode == 0, err_text(r)
     assert "mm: auto threads=" in err_text(r)
+
+
+FMA_BIG_SRC = """#%math = float64
+#%fma = on
+function fill(seed, n)
+{{
+    let m = matrix_identity(n)
+    let i = 0
+    while (i < n)
+    {{
+        let j = 0
+        while (j < n)
+        {{
+            if (seed == 0)
+            {{
+                set m[i * n + j] = ((i * 7 + j * 3) % 11) * 0.25 - 1.0
+            }}
+            else
+            {{
+                set m[i * n + j] = ((i * 5 + j * 2) % 13) * 0.125 - 0.5
+            }}
+            set j = j + 1
+        }}
+        set i = i + 1
+    }}
+    return m
+}}
+function bench(n)
+{{
+    let A = fill(0, n)
+    let B = fill(1, n)
+    let C = matrix_mul(A, B)
+    print(matrix_at(C, 0, 0))
+    print(matrix_at(C, 0, n - 1))
+    print(matrix_at(C, 3, n - 5))
+    print(matrix_at(C, n - 4, n - 1))
+    print(matrix_at(C, n - 1, 0))
+    print(matrix_at(C, n - 7, 251 % n))
+}}
+bench({n})
+"""
+
+
+def test_matrix_mul_fma_multi_kblock(tmp_path):
+    """v23: #%fma with n > MM_KC (512) crosses k blocks: the first block
+    overwrites the uninitialised result from zero accumulators, later blocks
+    accumulate into it.  Single-thread (full-width packed B) and threaded
+    (shared packed B) must be bit-identical and match the reference at the
+    edges.  A shadowed accumulator declaration in the first-block kernel used
+    to make the second k block read back nothing."""
+    n = 560
+    src = FMA_BIG_SRC.format(n=n)
+    one = _mm_output(tmp_path, "mm_big_t1.cos", src, env={"COSMIC_THREADS": "1"})
+    four = _mm_output(tmp_path, "mm_big_t4.cos", src, env={"COSMIC_THREADS": "4"})
+    assert one == four, (one, four)
+    pts = [(0, 0), (0, n - 1), (3, n - 5), (n - 4, n - 1), (n - 1, 0), (n - 7, 251 % n)]
+    for got_s, (i, j) in zip(one.strip().splitlines(), pts):
+        want = 0.0
+        for k in range(n):
+            want += (((i * 7 + k * 3) % 11) * 0.25 - 1.0) * (((k * 5 + j * 2) % 13) * 0.125 - 0.5)
+        got = float(got_s)
+        assert abs(got - want) <= 1e-9 * max(1.0, abs(want)), (i, j, got, want)

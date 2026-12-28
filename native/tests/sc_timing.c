@@ -10,12 +10,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-static unsigned long long rdtsc_now(void) { return __rdtsc(); }
-#elif defined(__x86_64__) || defined(__i386__) || defined(__amd64__)
-#include <x86intrin.h>
-static unsigned long long rdtsc_now(void) { return __rdtsc(); }
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__) || defined(__amd64__)
+#include <immintrin.h>
+/* Serialize the timestamp: a bare RDTSC can execute before the loop's stores
+ * retire, which biases short (~20-cycle/call) samples. */
+static unsigned long long rdtsc_now(void) {
+    _mm_lfence();
+    unsigned long long t = __rdtsc();
+    _mm_lfence();
+    return t;
+}
 #else
 #include <time.h>
 static unsigned long long rdtsc_now(void) {

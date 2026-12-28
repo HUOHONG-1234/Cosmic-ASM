@@ -1345,11 +1345,11 @@ static int x64_aot_compile_impl(const unsigned char *bytecode, size_t len, const
 
     /* ---- specialised numeric loops (out of line, after the instruction stream) ---- */
     int aot_tier = cosmic_cpu_host_tier();
-    if (aot_tier > COSMIC_CPU_V2A) aot_tier = COSMIC_CPU_V2A;
+    if (aot_tier > COSMIC_CPU_V2B) aot_tier = COSMIC_CPU_V2B;
     if (aot_tier < COSMIC_CPU_V1) aot_tier = COSMIC_CPU_V1;
     /* the CBC header hint (--cpu) caps the AOT target: auto (0) = host;
      * a hint at or below v1 keeps only the v1 baseline loop */
-    if (bc.cpu_tier >= CPU_HDR_V1 && bc.cpu_tier <= CPU_HDR_V2A && bc.cpu_tier < aot_tier)
+    if (bc.cpu_tier >= CPU_HDR_V1 && bc.cpu_tier <= CPU_HDR_V2B && bc.cpu_tier < aot_tier)
         aot_tier = bc.cpu_tier;
     int aot_fma = (bc.flags & CBC_FLAG_FMA) ? 1 : 0;
     int aot_reassoc = (bc.flags & CBC_FLAG_REASSOC) ? 1 : 0;

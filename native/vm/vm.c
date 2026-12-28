@@ -134,16 +134,23 @@ int vm_fail_or_warn(Vm *vm, const char *fmt, ...) {
 
 Value vm_builtin_call(Vm *vm, BuiltinFn fn, Value *args, int argc) {
     if (!vm || !fn) return v_none();
-    if (!vm->tolerant) return fn(vm, args, argc);
+    GcHeap *prev = gc_set_current_heap((GcHeap *)vm->gc);
+    if (!vm->tolerant) {
+        Value r = fn(vm, args, argc);
+        gc_set_current_heap(prev);
+        return r;
+    }
     jmp_buf jb;
     jmp_buf *saved = vm->bi_jmp;
     vm->bi_jmp = &jb;
     if (setjmp(jb) == 0) {
         Value r = fn(vm, args, argc);
         vm->bi_jmp = saved;
+        gc_set_current_heap(prev);
         return r;
     }
     vm->bi_jmp = saved;
+    gc_set_current_heap(prev);
     return v_none();
 }
 
@@ -194,7 +201,7 @@ void vm_gc_world(Vm *vm, int op) {
     if (!vm) return;
     if (op == 0) vm->world_depth++;
     else if (op == 2) { if (vm->world_depth > 0) vm->world_depth--; }
-    /* force (1) is an explicit no-op: native VM values are process-lifetime */
+    else if (op == 1) vm_gc_collect(vm); /* v23.4: The_world(force) really collects */
 }
 
 int vm_gc_pinned_total(const Vm *vm) {
@@ -585,10 +592,10 @@ static Value op_binary_core(Vm *vm, int op, Value a, Value b) {
                     if (y->sign < 0) {
                         if (vm_fail_or_warn(vm, "invalid math expression: invalid bigint exponent")) return v_int(0);
                     }
-                    if (y->len > 3) {
+                    if (y->len > 1 || y->d[0] > (uint64_t)INT64_MAX) {
                         if (vm_fail_or_warn(vm, "invalid math expression: integer result is too large")) return v_int(0);
                     }
-                    int64_t e = y->len == 1 ? y->d[0] : (int64_t)y->d[0] + (int64_t)y->d[1] * 1000000000LL;
+                    int64_t e = (int64_t)y->d[0];
                     int ok = 0;
                     BigInt *r = bi_pow(x, e, &ok);
                     if (!ok) {
@@ -660,13 +667,8 @@ static Value op_binary_core(Vm *vm, int op, Value a, Value b) {
                         if (vm_fail_or_warn(vm, "invalid math expression: integer result is too large"))
                             return v_bigint(bi_from_i64(0));
                     }
-                    if (rr->len == 1) return v_int((int64_t)rr->d[0] * (rr->sign < 0 ? -1 : 1));
-                    if (rr->len <= 3) {
-                        char *s = bi_to_text(rr);
-                        long long v = strtoll(s, NULL, 10);
-                        free(s);
-                        return v_int(v);
-                    }
+                    int64_t iv = 0;
+                    if (bi_fits_i64(rr, &iv)) return v_int(iv);
                     return v_bigint(rr);
                 }
             }
@@ -1108,15 +1110,20 @@ const char *vm_intern_text(Vm *vm, const char *s) {
 }
 
 Value vm_text(Vm *vm, const char *s) {
-    const char *t = vm ? vm_intern_text(vm, s) : NULL;
-    if (t) {
-        Value v;
-        memset(&v, 0, sizeof(v));
-        v.tag = V_TEXT;
-        v.u.s = t;
+    Value v;
+    memset(&v, 0, sizeof(v));
+    v.tag = V_TEXT;
+    const char *t = s ? s : "";
+    if (!vm) {
+        v.u.s = xstrdup(t);
         return v;
     }
-    return vm_text(vm, s);
+    size_t len = strlen(t);
+    char *p = (char *)gc_alloc(GC_KIND_TEXT, len + 1);
+    if (len) memcpy(p, t, len);
+    p[len] = 0;
+    v.u.s = p;
+    return v;
 }
 static const char *const_text(Vm *vm, uint32_t index) {
     return vm_const_text(vm, index);
@@ -1193,7 +1200,9 @@ static Value vm_call_func(Vm *vm, int func_index, Value *args, int argc) {
     vm->pc = fn->entry;
     vm->call_depth++;
     Value ret = v_none();
+    GcHeap *gc_prev = vm->gc ? gc_set_current_heap((GcHeap *)vm->gc) : gc_current_heap();
     exec_loop(vm, 1, &ret, 0);
+    gc_set_current_heap(gc_prev);
     vm->call_depth--;
     vm->locals_pool_used = vm->frames[frame_idx].locals_base;
     vm->nframes--;
@@ -1250,10 +1259,19 @@ int vm_resolve_call(Vm *vm, uint32_t name_idx, int *user_fi, BuiltinFn *bf) {
     return 0;
 }
 
+static void ctx_roots_push(Vm *vm, Ctx *c) {
+    if (vm->nctx_roots == vm->ctx_roots_cap) {
+        vm->ctx_roots_cap = vm->ctx_roots_cap ? vm->ctx_roots_cap * 2 : 8;
+        vm->ctx_roots = xrealloc(vm->ctx_roots, (size_t)vm->ctx_roots_cap * sizeof(Ctx *));
+    }
+    vm->ctx_roots[vm->nctx_roots++] = c;
+}
+
 static void run_block(Vm *vm, int func_index, Ctx *ctx, int loop) {
     FuncInfo *fn = &vm->funcs[func_index];
     size_t save_pc = vm->pc;
     Ctx *prev_ctx = vm->ctx;
+    ctx_roots_push(vm, prev_ctx);
     vm->ctx = ctx;
     int iterations = 0;
     for (;;) {
@@ -1271,6 +1289,7 @@ static void run_block(Vm *vm, int func_index, Ctx *ctx, int loop) {
         iterations++;
     }
     vm->ctx = prev_ctx;
+    if (vm->nctx_roots > 0) vm->nctx_roots--;
     vm->pc = save_pc;
 }
 
@@ -1291,12 +1310,13 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
         if (vm->stop_requested) { vm->stopped = 1; vm->pc = pc; return 0; }
         if (pc >= vm->code_len) { vm->pc = pc; if (until_ret) return 0; return 0; }
         vm->pc = pc;
+        if (vm->gc_due) vm_gc_maybe(vm);
         int op = vm->code[pc++];
         switch (op) {
             case OP_NOP: break;
             case OP_PUSH_I64: { int64_t v = rd_i64(vm, &pc); vm_push(vm, v_int(v)); break; }
             case OP_PUSH_F64: { uint32_t idx = rd_u32(vm, &pc); double fd = const_f64(vm, idx); if (vm->math_mode == MATH_FLOAT32) fd = (double)(float)fd; vm_push(vm, v_float(fd)); break; }
-            case OP_PUSH_TEXT: { uint32_t idx = rd_u32(vm, &pc); vm_push(vm, vm_text(vm, const_text(vm, idx))); break; }
+            case OP_PUSH_TEXT: { uint32_t idx = rd_u32(vm, &pc); vm_push(vm, v_text_borrowed(const_text(vm, idx))); break; }
             case OP_PUSH_BIGINT: { uint32_t idx = rd_u32(vm, &pc); vm_push(vm, v_bigint(bi_from_text(const_text(vm, idx)))); break; }
             case OP_PUSH_NONE: vm_push(vm, v_none()); break;
             case OP_POP: vm_pop(vm); break;
@@ -1642,9 +1662,9 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
             }
             case OP_ARRAY: {
                 uint32_t n = rd_u32(vm, &pc);
-                ArrayVal *a = xcalloc(1, sizeof(ArrayVal));
+                ArrayVal *a = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
                 a->len = n;
-                a->data = xcalloc((size_t)(n ? n : 1), sizeof(double));
+                a->data = (double *)gc_data_alloc((size_t)(n ? n : 1) * sizeof(double), 1);
                 Value *vals = xcalloc((size_t)(n ? n : 1), sizeof(Value));
                 for (int i = (int)n - 1; i >= 0; i--) vals[i] = *vm_pop(vm);
                 for (int i = 0; i < (int)n; i++) {
@@ -1671,10 +1691,10 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
                     if (i == 0) cols = rv[i].u.arr->len;
                     else if (rv[i].u.arr->len != cols) vm_fail(vm, "matrix rows must have equal length");
                 }
-                ArrayVal *m = xcalloc(1, sizeof(ArrayVal));
+                ArrayVal *m = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
                 m->rows = rows; m->cols = cols; m->is_matrix = 1;
                 m->len = rows * cols;
-                m->data = xcalloc((size_t)(m->len ? m->len : 1), sizeof(double));
+                m->data = (double *)gc_data_alloc((size_t)(m->len ? m->len : 1) * sizeof(double), 1);
                 for (int i = 0; i < (int)rows; i++)
                     for (size_t j = 0; j < cols; j++) m->data[i * cols + j] = rv[i].u.arr->data[j];
                 free(rv);
@@ -1683,17 +1703,14 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
             }
             case OP_RECORD_NEW: {
                 uint32_t n = rd_u32(vm, &pc);
-                RecordVal *r = xcalloc(1, sizeof(RecordVal));
+                RecordVal *r = (RecordVal *)gc_alloc(GC_KIND_RECORD, sizeof(RecordVal));
                 r->nfields = (int)n;
-                r->fields = xcalloc((size_t)(n ? n : 1), sizeof(Value));
+                r->fields = (Value *)gc_data_alloc((size_t)(n ? n : 1) * sizeof(Value), 1);
                 for (int i = (int)n - 1; i >= 0; i--) r->fields[i] = *vm_pop(vm);
                 if (vm->strict) {
                     for (int i = 0; i < (int)n; i++) {
-                        if (r->fields[i].tag == V_NONE) {
-                            free(r->fields);
-                            free(r);
+                        if (r->fields[i].tag == V_NONE)
                             vm_fail(vm, "strict mode: record field is empty");
-                        }
                     }
                 }
                 vm_push(vm, v_record(r));
@@ -1734,9 +1751,9 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
                         break;
                     }
                 }
-                RecordVal *nr = xcalloc(1, sizeof(RecordVal));
+                RecordVal *nr = (RecordVal *)gc_alloc(GC_KIND_RECORD, sizeof(RecordVal));
                 nr->nfields = rec.u.rec->nfields;
-                nr->fields = xcalloc((size_t)nr->nfields, sizeof(Value));
+                nr->fields = (Value *)gc_data_alloc((size_t)(nr->nfields ? nr->nfields : 1) * sizeof(Value), 1);
                 memcpy(nr->fields, rec.u.rec->fields, (size_t)nr->nfields * sizeof(Value));
                 nr->fields[idx] = val;
                 vm_push(vm, v_record(nr));
@@ -2225,6 +2242,7 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
  * ============================================================ */
 
 int vm_exec_one(Vm *vm) {
+    if (vm->gc_due) vm_gc_maybe(vm);
     exec_loop(vm, 0, NULL, 1);
     return 0;
 }
@@ -2232,6 +2250,7 @@ int vm_exec_one(Vm *vm) {
 Value vm_op_binary(Vm *vm, int op, Value a, Value b) { return op_binary(vm, op, a, b); }
 
 void vm_do_binary(Vm *vm, int op) {
+    if (vm->gc_due) vm_gc_maybe(vm);
     if (op == OP_NEG) {
         Value a = *vm_pop(vm);
         vm_push(vm, op_binary(vm, OP_NEG, a, a));
@@ -2386,6 +2405,7 @@ void vm_do_match_status(Vm *vm, uint32_t exp_idx) {
  * 返回函数索引；不是用户函数时返回 -1，由调用方回退到 vm_exec_one。
  * 调用前调用方必须已经把 vm->pc 设成 CALL 的下一条指令（帧里记作 ret_pc）。 */
 int vm_do_call_begin(Vm *vm, uint32_t name_idx, uint32_t argc) {
+    if (vm->gc_due) vm_gc_maybe(vm);
     const char *name = const_text(vm, name_idx);
     int fi = -1;
     BuiltinFn cb = NULL;
@@ -2426,6 +2446,7 @@ int vm_do_call_begin(Vm *vm, uint32_t name_idx, uint32_t argc) {
  * (the caller falls back to vm_do_call_begin / the interpreter). */
 int vm_do_call_direct(Vm *vm, uint32_t fi, uint32_t argc) {
     if (!vm || fi >= (uint32_t)vm->nfuncs) return -1;
+    if (vm->gc_due) vm_gc_maybe(vm);
     FuncInfo *fn = &vm->funcs[fi];
     if ((int)argc > (int)fn->argc || (vm->strict && (int)fn->argc != (int)argc)) return -1;
     if (vm->call_depth >= 1024) return -1;
@@ -2462,6 +2483,7 @@ int vm_do_call_direct(Vm *vm, uint32_t fi, uint32_t argc) {
 /* OP_RET / OP_RET_NONE：弹帧并把返回值压回调用者栈；返回下一条指令的 pc。
  * 顶层（没有帧）时与解释器 until_ret=0 的行为一致：只弹出值，继续下一条指令。 */
 uint32_t vm_do_ret(Vm *vm, int has_value) {
+    if (vm->gc_due) vm_gc_maybe(vm);
     Value r = v_none();
     if (has_value) r = *vm_pop(vm);
     if (vm->nframes > 0) {
@@ -2592,6 +2614,7 @@ Vm *vm_load(const unsigned char *data, size_t len, char **err) {
     vm->tolerant = (vm->hdr.flags & CBC_FLAG_TOLERANT) ? 1 : 0;
     vm->cpu_tier = cosmic_cpu_host_tier();
     vm->allow_external_commands = 1;
+    vm->gc = gc_heap_new(vm);
     vm->main_ctx = ctx_new();
     vm->ctx = vm->main_ctx;
     vm->out = stdout;
@@ -2732,12 +2755,16 @@ void vm_free(Vm *vm) {
     free(vm->locals_pool);
     vm->locals_pool = NULL;
     vm->locals_pool_cap = vm->locals_pool_used = 0;
+    if (vm->ctx_roots) { free(vm->ctx_roots); vm->ctx_roots = NULL; vm->nctx_roots = vm->ctx_roots_cap = 0; }
+    gc_heap_free((GcHeap *)vm->gc);
+    vm->gc = NULL;
     /* remaining allocations use the process-lifetime convention */
 }
 
 int vm_run(Vm *vm, int *exit_code, char **err) {
     if (err) *err = NULL;
     volatile int rc = 0;
+    GcHeap *gc_prev = vm->gc ? gc_set_current_heap((GcHeap *)vm->gc) : gc_current_heap();
     for (;;) {
         jmp_buf jb;
         vm->err_jmp = &jb;
@@ -2787,6 +2814,7 @@ int vm_run(Vm *vm, int *exit_code, char **err) {
         break;
     }
     vm->err_jmp = NULL;
+    gc_set_current_heap(gc_prev);
     return rc;
 }
 

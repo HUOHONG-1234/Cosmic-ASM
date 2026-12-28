@@ -1,0 +1,282 @@
+#% lib/gl.cos —— OpenGL 1.1 固定管线便捷层（v23.6 Youmu）
+#%
+#% 纯 Cosmic 封装，全部基于 gl_* 内置函数：
+#%   #%include = "lib/gl.cos"
+#%   gl_open_offscreen(320, 240)
+#%   gl_setup_2d(320, 240)
+#%   gl_color(1.0, 0.0, 0.0)
+#%   gl_triangle(10, 10, 150, 10, 80, 120)
+#%
+#% 约定：gl_setup_2d 采用「左上角原点、y 向下」的像素坐标（正交 0..w / 0..h），
+#% 方便和 d2d 的画布坐标保持一致；gl_setup_3d 使用标准 OpenGL 透视（y 向上）。
+
+#% ------------------------------------------------------------
+#% 矩阵设置
+#% ------------------------------------------------------------
+
+#% 2D 像素坐标：投影 0..w / 0..h，关深度测试与剔除
+function gl_setup_2d(w, h)
+{
+    gl_viewport(0, 0, w, h)
+    gl_matrix_mode("projection")
+    gl_load_identity()
+    gl_ortho(0.0, w, h, 0.0, -1.0, 1.0)
+    gl_matrix_mode("modelview")
+    gl_load_identity()
+    gl_disable("depth_test")
+    gl_disable("cull_face")
+    gl_disable("lighting")
+    gl_disable("texture_2d")
+}
+
+#% 3D 透视场景：投影 + 单位模型视图，开深度测试背向剔除
+function gl_setup_3d(fov, aspect, near, far)
+{
+    gl_viewport(0, 0, gl_width(), gl_height())
+    gl_matrix_mode("projection")
+    gl_load_identity()
+    gl_perspective(fov, aspect, near, far)
+    gl_matrix_mode("modelview")
+    gl_load_identity()
+    gl_enable("depth_test")
+    gl_depth_func("less")
+    gl_depth_write(1)
+    gl_cull_face("back")
+    gl_front_face("ccw")
+    gl_disable("lighting")
+}
+
+#% 透视投影：对当前矩阵右乘 frustum（通常先在 projection 模式下 load_identity）
+function gl_perspective(fov, aspect, near, far)
+{
+    let f = 1.0 / tan(radians(fov) * 0.5)
+    let dy = far - near
+    if (dy <= 0.0)
+    {
+        return 0
+    }
+    if (aspect <= 0.0)
+    {
+        return 0
+    }
+    let top = near / f
+    let right = top * aspect
+    gl_frustum(-right, right, -top, top, near, far)
+    return 1
+}
+
+#% 视图矩阵：eye 看向 center，up 为上方向（列主序 4x4 右乘到当前矩阵）
+function gl_look_at(ex, ey, ez, cx, cy, cz, ux, uy, uz)
+{
+    let fx = cx - ex
+    let fy = cy - ey
+    let fz = cz - ez
+    let fl = sqrt(fx * fx + fy * fy + fz * fz)
+    if (fl <= 0.0)
+    {
+        return 0
+    }
+    set fx = fx / fl
+    set fy = fy / fl
+    set fz = fz / fl
+    #% s = normalize(f x up)
+    let sx = fy * uz - fz * uy
+    let sy = fz * ux - fx * uz
+    let sz = fx * uy - fy * ux
+    let sl = sqrt(sx * sx + sy * sy + sz * sz)
+    if (sl <= 0.0)
+    {
+        return 0
+    }
+    set sx = sx / sl
+    set sy = sy / sl
+    set sz = sz / sl
+    #% u = s x f
+    let ux2 = sy * fz - sz * fy
+    let uy2 = sz * fx - sx * fz
+    let uz2 = sx * fy - sy * fx
+    let m00 = sx
+    let m10 = ux2
+    let m20 = 0.0 - fx
+    let m01 = sy
+    let m11 = uy2
+    let m21 = 0.0 - fy
+    let m02 = sz
+    let m12 = uz2
+    let m22 = 0.0 - fz
+    let m03 = 0.0 - (sx * ex + sy * ey + sz * ez)
+    let m13 = 0.0 - (ux2 * ex + uy2 * ey + uz2 * ez)
+    let m23 = fx * ex + fy * ey + fz * ez
+    gl_matrix_mode("modelview")
+    gl_load_identity()
+    gl_mult_matrix([m00, m10, m20, 0.0, m01, m11, m21, 0.0, m02, m12, m22, 0.0, m03, m13, m23, 1.0])
+    return 1
+}
+
+#% ------------------------------------------------------------
+#% 颜色便利
+#% ------------------------------------------------------------
+
+#% 0..255 整数 → gl_color（0..1）
+function gl_rgb(r, g, b)
+{
+    gl_color(r / 255.0, g / 255.0, b / 255.0)
+}
+
+function gl_rgba(r, g, b, a)
+{
+    gl_color4(r / 255.0, g / 255.0, b / 255.0, a / 255.0)
+}
+
+#% 0xRRGGBB 整数 → gl_color
+function gl_color_hex(rgb)
+{
+    let r = floor(rgb / 65536.0) % 256.0
+    let g = floor(rgb / 256.0) % 256.0
+    let b = rgb % 256.0
+    gl_color(r / 255.0, g / 255.0, b / 255.0)
+}
+
+#% ------------------------------------------------------------
+#% 2D/3D 图元（使用当前颜色，坐标由当前矩阵决定）
+#% ------------------------------------------------------------
+
+function gl_triangle(x1, y1, x2, y2, x3, y3)
+{
+    gl_begin("triangles")
+    gl_vertex(x1, y1)
+    gl_vertex(x2, y2)
+    gl_vertex(x3, y3)
+    gl_end()
+}
+
+function gl_quad(x1, y1, x2, y2, x3, y3, x4, y4)
+{
+    gl_begin("quads")
+    gl_vertex(x1, y1)
+    gl_vertex(x2, y2)
+    gl_vertex(x3, y3)
+    gl_vertex(x4, y4)
+    gl_end()
+}
+
+function gl_line(x1, y1, x2, y2)
+{
+    gl_begin("lines")
+    gl_vertex(x1, y1)
+    gl_vertex(x2, y2)
+    gl_end()
+}
+
+#% 填充矩形（左上角原点像素坐标，或者配合 gl_ortho 任意坐标）
+function gl_rect(x, y, w, h)
+{
+    gl_quad(x, y, x + w, y, x + w, y + h, x, y + h)
+}
+
+#% 空心矩形：四条线，thickness 为线宽（OpenGL 1.1 线宽实现可能被驱动限制为 1）
+function gl_rect_outline(x, y, w, h, thickness)
+{
+    gl_line_width(thickness)
+    gl_begin("line_loop")
+    gl_vertex(x, y)
+    gl_vertex(x + w, y)
+    gl_vertex(x + w, y + h)
+    gl_vertex(x, y + h)
+    gl_end()
+    gl_line_width(1.0)
+}
+
+#% 线框立方体（棱长 size，居中于原点），使用当前颜色
+function gl_cube(size)
+{
+    let a = size * 0.5
+    let b = -size * 0.5
+    gl_begin("lines")
+    #% 后面 (z = b)
+    gl_vertex3(b, b, b)
+    gl_vertex3(a, b, b)
+    gl_vertex3(a, b, b)
+    gl_vertex3(a, a, b)
+    gl_vertex3(a, a, b)
+    gl_vertex3(b, a, b)
+    gl_vertex3(b, a, b)
+    gl_vertex3(b, b, b)
+    #% 前面 (z = a)
+    gl_vertex3(b, b, a)
+    gl_vertex3(a, b, a)
+    gl_vertex3(a, b, a)
+    gl_vertex3(a, a, a)
+    gl_vertex3(a, a, a)
+    gl_vertex3(b, a, a)
+    gl_vertex3(b, a, a)
+    gl_vertex3(b, b, a)
+    #% 四条连接棱
+    gl_vertex3(b, b, b)
+    gl_vertex3(b, b, a)
+    gl_vertex3(a, b, b)
+    gl_vertex3(a, b, a)
+    gl_vertex3(a, a, b)
+    gl_vertex3(a, a, a)
+    gl_vertex3(b, a, b)
+    gl_vertex3(b, a, a)
+    gl_end()
+}
+
+#% 实体立方体（六个面，带法线；不启用光照时使用当前颜色）
+function gl_cube_solid(size)
+{
+    let a = size * 0.5
+    let b = -size * 0.5
+    gl_begin("quads")
+    gl_normal(0.0, 0.0, 1.0)
+    gl_vertex(a, b, a)
+    gl_vertex(a, a, a)
+    gl_vertex(b, a, a)
+    gl_vertex(b, b, a)
+    gl_normal(0.0, 0.0, -1.0)
+    gl_vertex(b, b, b)
+    gl_vertex(b, a, b)
+    gl_vertex(a, a, b)
+    gl_vertex(a, b, b)
+    gl_normal(1.0, 0.0, 0.0)
+    gl_vertex(a, b, b)
+    gl_vertex(a, a, b)
+    gl_vertex(a, a, a)
+    gl_vertex(a, b, a)
+    gl_normal(-1.0, 0.0, 0.0)
+    gl_vertex(b, b, a)
+    gl_vertex(b, a, a)
+    gl_vertex(b, a, b)
+    gl_vertex(b, b, b)
+    gl_normal(0.0, 1.0, 0.0)
+    gl_vertex(b, a, a)
+    gl_vertex(a, a, a)
+    gl_vertex(a, a, b)
+    gl_vertex(b, a, b)
+    gl_normal(0.0, -1.0, 0.0)
+    gl_vertex(b, b, b)
+    gl_vertex(a, b, b)
+    gl_vertex(a, b, a)
+    gl_vertex(b, b, a)
+    gl_end()
+}
+
+#% XZ 平面的方格网：n×n 格，格距 step，居中于原点（适合 3D 场景地面）
+function gl_grid(n, step)
+{
+    let half = n * step * 0.5
+    let k = 0
+    let p = 0.0
+    gl_begin("lines")
+    while (k <= n)
+    {
+        set p = -half + k * step
+        gl_vertex3(-half, 0.0, p)
+        gl_vertex3(half, 0.0, p)
+        gl_vertex3(p, 0.0, -half)
+        gl_vertex3(p, 0.0, half)
+        set k = k + 1
+    }
+    gl_end()
+}

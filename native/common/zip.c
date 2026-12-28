@@ -72,7 +72,11 @@ static int huff_decode(BitReader *br, const Huff *h, int *out) {
     return -1;
 }
 
-static int inflate_raw(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen, size_t expected) {
+/* v23: exposed for gzip/zlib decompression and HTTPS Content-Encoding.
+ * *consumed (optional) receives the number of input bytes used; max_out == 0
+ * means unbounded, otherwise the decode fails once the output would exceed it. */
+int cosmic_inflate_raw(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                       size_t expected, size_t *consumed, size_t max_out) {
     static const short len_base[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
     static const short len_extra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
     static const short dist_base[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
@@ -98,6 +102,7 @@ static int inflate_raw(const unsigned char *in, size_t inlen, unsigned char **ou
             br.pos += 4;
             if ((len ^ 0xFFFF) != nlen) goto fail;
             if (br.pos + len > br.len) goto fail;
+            if (max_out && olen + len > max_out) goto fail;
             while (olen + len + 1 > cap) cap *= 2;
             buf = xrealloc(buf, cap);
             memcpy(buf + olen, br.in + br.pos, len);
@@ -162,6 +167,7 @@ static int inflate_raw(const unsigned char *in, size_t inlen, unsigned char **ou
             int sym;
             if (huff_decode(&br, &lit, &sym) != 0) goto fail;
             if (sym < 256) {
+                if (max_out && olen + 1 > max_out) goto fail;
                 if (olen + 2 > cap) { cap *= 2; buf = xrealloc(buf, cap); }
                 buf[olen++] = (unsigned char)sym;
             } else if (sym == 256) {
@@ -178,6 +184,7 @@ static int inflate_raw(const unsigned char *in, size_t inlen, unsigned char **ou
                 if (br_bits(&br, dist_extra[dsym], &extra) != 0) goto fail;
                 size_t distance = (size_t)(dist_base[dsym] + (short)extra);
                 if (distance > olen) goto fail;
+                if (max_out && olen + length > max_out) goto fail;
                 while (olen + length + 1 > cap) { cap *= 2; buf = xrealloc(buf, cap); }
                 for (size_t k = 0; k < length; k++) {
                     buf[olen] = buf[olen - distance];
@@ -188,6 +195,7 @@ static int inflate_raw(const unsigned char *in, size_t inlen, unsigned char **ou
     }
     *out = buf;
     *outlen = olen;
+    if (consumed) *consumed = br.pos;
     return 0;
 fail:
     free(buf);
@@ -331,7 +339,7 @@ int zip_extract(const char *zip_path, const char *dest_dir, char **err) {
             memcpy(out, data + data_off, uncomp_size);
             outlen = uncomp_size;
         } else if (method == 8) {
-            if (inflate_raw(data + data_off, comp_size, &out, &outlen, uncomp_size) != 0) {
+            if (cosmic_inflate_raw(data + data_off, comp_size, &out, &outlen, uncomp_size, NULL, 0) != 0) {
                 free(target); free(name); free(raw);
                 if (err) *err = xstrdup("invalid DEFLATE data in ZIP member");
                 return -1;
@@ -354,3 +362,234 @@ int zip_extract(const char *zip_path, const char *dest_dir, char **err) {
     free(raw);
     return 0;
 }
+
+/* ------------------------------------------------------------
+ * v23: gzip (RFC 1952) / zlib (RFC 1950) wrappers and a fixed-Huffman
+ * LZ77 DEFLATE encoder (cosmic_gzip_compress / gzip_decompress /
+ * Content-Encoding: gzip|deflate in the HTTPS client).
+ * ------------------------------------------------------------ */
+
+static uint32_t zl_adler32(const unsigned char *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    while (n > 0) {
+        size_t chunk = n > 5552 ? 5552 : n;
+        n -= chunk;
+        while (chunk--) { a += *p++; b += a; }
+        a %= 65521u; b %= 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static uint32_t zl_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Decodes a gzip or zlib stream (detected from its magic/header). */
+int cosmic_inflate_alloc(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                         size_t max_out) {
+    if (!in || inlen < 2) return -1;
+    if (in[0] == 0x1f && in[1] == 0x8b) {
+        if (inlen < 18 || in[2] != 8) return -1;
+        unsigned flg = in[3];
+        size_t p = 10;
+        if (flg & 4) {
+            if (p + 2 > inlen) return -1;
+            size_t xl = (size_t)in[p] | ((size_t)in[p + 1] << 8);
+            p += 2 + xl;
+        }
+        if (flg & 8) { while (p < inlen && in[p]) p++; p++; }
+        if (flg & 16) { while (p < inlen && in[p]) p++; p++; }
+        if (flg & 2) p += 2;
+        if (p >= inlen) return -1;
+        size_t used = 0;
+        if (cosmic_inflate_raw(in + p, inlen - p, out, outlen, 0, &used, max_out) != 0) return -1;
+        size_t t = p + used;
+        if (t + 8 > inlen) { free(*out); *out = NULL; return -1; }
+        uint32_t crc = zl_rd32(in + t), isz = zl_rd32(in + t + 4);
+        if ((uint32_t)crc32_compute(*out, *outlen) != crc || (uint32_t)*outlen != isz) {
+            free(*out); *out = NULL; return -1;
+        }
+        return 0;
+    }
+    if ((in[0] & 0x0f) == 8 && ((((unsigned)in[0] << 8) | in[1]) % 31u) == 0) {
+        size_t p = 2 + ((in[1] & 0x20) ? 4 : 0);
+        if (p >= inlen) return -1;
+        size_t used = 0;
+        if (cosmic_inflate_raw(in + p, inlen - p, out, outlen, 0, &used, max_out) != 0) return -1;
+        size_t t = p + used;
+        if (t + 4 > inlen) { free(*out); *out = NULL; return -1; }
+        uint32_t want = ((uint32_t)in[t] << 24) | ((uint32_t)in[t + 1] << 16) |
+                        ((uint32_t)in[t + 2] << 8) | in[t + 3];
+        if (zl_adler32(*out, *outlen) != want) { free(*out); *out = NULL; return -1; }
+        return 0;
+    }
+    return -1;
+}
+
+/* Raw deflate payload for Content-Encoding: deflate fallbacks. */
+int cosmic_inflate_deflate(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                           size_t max_out) {
+    return cosmic_inflate_raw(in, inlen, out, outlen, 0, NULL, max_out);
+}
+
+/* ---------------- fixed-Huffman LZ77 encoder ---------------- */
+typedef struct {
+    unsigned char *p;
+    size_t len, cap;
+    uint32_t bb;
+    int bc;
+} ZlBW;
+
+static void zl_bw_byte(ZlBW *w, unsigned v) {
+    if (w->len >= w->cap) {
+        size_t nc = w->cap ? w->cap * 2 : 4096;
+        w->p = (unsigned char *)xrealloc(w->p, nc);
+        w->cap = nc;
+    }
+    w->p[w->len++] = (unsigned char)v;
+}
+
+/* LSB-first raw bits. */
+static void zl_bw_bits(ZlBW *w, uint32_t bits, int n) {
+    w->bb |= bits << w->bc;
+    w->bc += n;
+    while (w->bc >= 8) {
+        zl_bw_byte(w, w->bb & 0xffu);
+        w->bb >>= 8;
+        w->bc -= 8;
+    }
+}
+
+/* Huffman codes are defined MSB-first: reverse before writing LSB-first. */
+static void zl_bw_code(ZlBW *w, uint32_t code, int n) {
+    uint32_t r = 0;
+    for (int i = 0; i < n; i++) r |= ((code >> (n - 1 - i)) & 1u) << i;
+    zl_bw_bits(w, r, n);
+}
+
+static void zl_put_fixed(ZlBW *w, int sym) {
+    if (sym <= 143) zl_bw_code(w, (uint32_t)(0x30 + sym), 8);
+    else if (sym <= 255) zl_bw_code(w, (uint32_t)(0x190 + sym - 144), 9);
+    else if (sym <= 279) zl_bw_code(w, (uint32_t)(sym - 256), 7);
+    else zl_bw_code(w, (uint32_t)(0xC0 + sym - 280), 8);
+}
+
+int cosmic_deflate_alloc(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                         int level) {
+    static const short len_base[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static const short len_extra[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static const short dist_base[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static const short dist_extra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    ZlBW w;
+    memset(&w, 0, sizeof w);
+    int depth = level <= 0 ? 0 : (level > 9 ? 9 : level) * 8;
+    zl_bw_bits(&w, 1, 1);   /* BFINAL */
+    zl_bw_bits(&w, 1, 2);   /* BTYPE = 01 (fixed Huffman) */
+    int32_t *head = NULL, *prev = NULL;
+    if (inlen >= 3 && depth > 0) {
+        head = (int32_t *)malloc((1u << 15) * sizeof(int32_t));
+        prev = (int32_t *)malloc(inlen * sizeof(int32_t));
+        if (!head || !prev) { free(head); free(prev); head = prev = NULL; }
+        else {
+            memset(head, 0xFF, (1u << 15) * sizeof(int32_t));
+            memset(prev, 0xFF, inlen * sizeof(int32_t));
+        }
+    }
+    size_t pos = 0;
+    while (pos < inlen) {
+        size_t best_len = 0, best_dist = 0;
+        if (head && pos + 3 <= inlen) {
+            uint32_t h = (((uint32_t)in[pos] << 10) ^ ((uint32_t)in[pos + 1] << 5) ^ in[pos + 2]) & 0x7fffu;
+            int32_t cur = head[h];
+            prev[pos] = cur;
+            head[h] = (int32_t)pos;
+            size_t maxlen = inlen - pos;
+            if (maxlen > 258) maxlen = 258;
+            int steps = depth;
+            while (cur >= 0 && steps-- > 0) {
+                size_t d = pos - (size_t)cur;
+                if (d > 32768) break;
+                if (best_len == 0 || in[(size_t)cur + best_len] == in[pos + best_len]) {
+                    size_t l = 0;
+                    while (l < maxlen && in[(size_t)cur + l] == in[pos + l]) l++;
+                    if (l > best_len) {
+                        best_len = l;
+                        best_dist = d;
+                        if (l == maxlen) break;
+                    }
+                }
+                cur = prev[cur];
+            }
+        }
+        if (best_len >= 3) {
+            int li = 28;
+            while (li > 0 && (size_t)len_base[li] > best_len) li--;
+            zl_put_fixed(&w, 257 + li);
+            if (len_extra[li]) zl_bw_bits(&w, (uint32_t)(best_len - (size_t)len_base[li]), len_extra[li]);
+            int di = 29;
+            while (di > 0 && (size_t)dist_base[di] > best_dist) di--;
+            zl_bw_code(&w, (uint32_t)di, 5);
+            if (dist_extra[di]) zl_bw_bits(&w, (uint32_t)(best_dist - (size_t)dist_base[di]), dist_extra[di]);
+            if (head) {
+                for (size_t q = pos + 1; q + 3 <= inlen && q < pos + best_len; q++) {
+                    uint32_t h = (((uint32_t)in[q] << 10) ^ ((uint32_t)in[q + 1] << 5) ^ in[q + 2]) & 0x7fffu;
+                    prev[q] = head[h];
+                    head[h] = (int32_t)q;
+                }
+            }
+            pos += best_len;
+        } else {
+            zl_put_fixed(&w, in[pos]);
+            pos++;
+        }
+    }
+    zl_put_fixed(&w, 256);
+    if (w.bc > 0) zl_bw_byte(&w, w.bb & 0xffu);
+    free(head);
+    free(prev);
+    if (!w.p) { w.p = (unsigned char *)xmalloc(1); }
+    *out = w.p;
+    *outlen = w.len;
+    return 0;
+}
+
+int cosmic_gzip_compress(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                         int level) {
+    unsigned char *body = NULL;
+    size_t blen = 0;
+    if (cosmic_deflate_alloc(in, inlen, &body, &blen, level) != 0) return -1;
+    unsigned char *buf = (unsigned char *)malloc(10 + blen + 8);
+    if (!buf) { free(body); return -1; }
+    static const unsigned char hdr[10] = {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3};
+    memcpy(buf, hdr, 10);
+    memcpy(buf + 10, body, blen);
+    free(body);
+    uint32_t crc = crc32_compute(in, inlen);
+    uint32_t isz = (uint32_t)inlen;
+    unsigned char *t = buf + 10 + blen;
+    for (int i = 0; i < 4; i++) t[i] = (unsigned char)(crc >> (8 * i));
+    for (int i = 0; i < 4; i++) t[4 + i] = (unsigned char)(isz >> (8 * i));
+    *out = buf;
+    *outlen = 10 + blen + 8;
+    return 0;
+}
+
+int cosmic_zlib_compress(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen) {
+    unsigned char *body = NULL;
+    size_t blen = 0;
+    if (cosmic_deflate_alloc(in, inlen, &body, &blen, 6) != 0) return -1;
+    unsigned char *buf = (unsigned char *)malloc(2 + blen + 4);
+    if (!buf) { free(body); return -1; }
+    buf[0] = 0x78;
+    buf[1] = 0x01;
+    memcpy(buf + 2, body, blen);
+    free(body);
+    uint32_t ad = zl_adler32(in, inlen);
+    unsigned char *t = buf + 2 + blen;
+    t[0] = (unsigned char)(ad >> 24); t[1] = (unsigned char)(ad >> 16);
+    t[2] = (unsigned char)(ad >> 8); t[3] = (unsigned char)ad;
+    *out = buf;
+    *outlen = 2 + blen + 4;
+    return 0;
+}
+

@@ -51,10 +51,12 @@ if(WIN32 OR (UNIX AND NOT APPLE))
 
   if(WIN32)
     add_executable(cosmicrt
-      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_https_stubs.c
-      vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
+      rt/rt_exports.c rt/rt_jit_stubs.c
+      vm/tls13.c vm/tls_sig.c vm/tls_x509.c vm/tls_net.c
+      vm/vm.c vm/value.c vm/bigint.c vm/gc.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
       arch/cpu.c arch/x64.c
       ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
+    target_link_libraries(cosmicrt PRIVATE ws2_32 crypt32)
     target_include_directories(cosmicrt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/isa
       ${CMAKE_CURRENT_SOURCE_DIR}/vm ${CMAKE_CURRENT_SOURCE_DIR}/gui ${CMAKE_CURRENT_SOURCE_DIR}/crypto
       ${CMAKE_CURRENT_SOURCE_DIR}/arch)
@@ -74,8 +76,9 @@ if(WIN32 OR (UNIX AND NOT APPLE))
     # compiler copies its PT_LOAD segments verbatim into the output ELF at the
     # same virtual addresses and points the config slot at the generated code.
     add_executable(cosmicrt
-      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_https_stubs.c rt/rt_elf_main.c
-      vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
+      rt/rt_exports.c rt/rt_jit_stubs.c rt/rt_elf_main.c
+      vm/tls13.c vm/tls_sig.c vm/tls_x509.c vm/tls_net.c
+      vm/vm.c vm/value.c vm/bigint.c vm/gc.c vm/builtins.c vm/dll.c vm/task.c vm/numloop.c vm/feedback.c
       arch/cpu.c arch/x64.c
       ${COMMON_SOURCES} ${CRYPTO_SOURCES} ${GUI_SOURCES})
     target_include_directories(cosmicrt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common ${CMAKE_CURRENT_SOURCE_DIR}/isa
@@ -169,7 +172,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(EMBED_SOURCES
   embed/cosmic_vm.c
-  vm/vm.c vm/value.c vm/builtins.c vm/dll.c vm/task.c vm/jit.c vm/numloop.c vm/numloop_codegen.c vm/nir.c vm/pbqp.c vm/feedback.c vm/v22loop.c
+  vm/vm.c vm/value.c vm/bigint.c vm/gc.c vm/builtins.c vm/dll.c vm/task.c vm/jit.c vm/numloop.c vm/numloop_codegen.c vm/nir.c vm/pbqp.c vm/feedback.c vm/v22loop.c
   vm/tls_sig.c vm/tls_x509.c vm/tls_net.c vm/tls13.c
   arch/x64.c arch/cpu.c
   back/disasm.c

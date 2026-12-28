@@ -2,7 +2,15 @@
  * XChaCha20-Poly1305. All operations are branchless with respect to
  * secret data; no lookup tables indexed by secrets. */
 #include "crypto.h"
+#include "../arch/cpu.h"
 #include <string.h>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define COSMIC_X86_CC 1
+#include <immintrin.h>
+#else
+#define COSMIC_X86_CC 0
+#endif
 
 static uint32_t load_le32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -51,9 +59,97 @@ static void chacha_block(const uint32_t st[16], unsigned char out[64]) {
     cosmic_secure_zero(x, sizeof x);
 }
 
+#if COSMIC_X86_CC
+#if defined(__GNUC__) || defined(__clang__)
+#define CC_AVX2 __attribute__((target("avx2")))
+#else
+#define CC_AVX2
+#endif
+
+#define CC_ROTL(x, n) _mm256_or_si256(_mm256_slli_epi32((x), (n)), _mm256_srli_epi32((x), 32 - (n)))
+#define CC_QR(a, b, c, d) do { \
+    a = _mm256_add_epi32(a, b); d = _mm256_xor_si256(d, a); d = _mm256_shuffle_epi8(d, rot16); \
+    c = _mm256_add_epi32(c, d); b = _mm256_xor_si256(b, c); b = CC_ROTL(b, 12); \
+    a = _mm256_add_epi32(a, b); d = _mm256_xor_si256(d, a); d = _mm256_shuffle_epi8(d, rot8); \
+    c = _mm256_add_epi32(c, d); b = _mm256_xor_si256(b, c); b = CC_ROTL(b, 7); \
+} while (0)
+
+/* 8 blocks (512 bytes) in parallel: 16 ymm state words, 8 lanes = block index. */
+CC_AVX2 static size_t chacha20_xor_avx2(const unsigned char key[32], const unsigned char nonce[12],
+                                        uint32_t counter, const unsigned char *in, unsigned char *out,
+                                        size_t len) {
+    const __m256i rot16 = _mm256_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                                           2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m256i rot8 = _mm256_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14,
+                                          3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    const uint32_t c0 = 0x61707865u, c1 = 0x3320646eu, c2 = 0x79622d32u, c3 = 0x6b206574u;
+    uint32_t kw[8];
+    for (int i = 0; i < 8; i++) kw[i] = load_le32(key + 4 * i);
+    uint32_t nw[3] = { load_le32(nonce), load_le32(nonce + 4), load_le32(nonce + 8) };
+    size_t off = 0;
+    while (off + 512 <= len) {
+        __m256i x[16];
+        x[0] = _mm256_set1_epi32((int)c0);
+        x[1] = _mm256_set1_epi32((int)c1);
+        x[2] = _mm256_set1_epi32((int)c2);
+        x[3] = _mm256_set1_epi32((int)c3);
+        for (int i = 0; i < 8; i++) x[4 + i] = _mm256_set1_epi32((int)kw[i]);
+        __m256i ctrv = _mm256_setr_epi32((int)counter, (int)(counter + 1), (int)(counter + 2), (int)(counter + 3),
+                                         (int)(counter + 4), (int)(counter + 5), (int)(counter + 6), (int)(counter + 7));
+        x[12] = ctrv;
+        x[13] = _mm256_set1_epi32((int)nw[0]);
+        x[14] = _mm256_set1_epi32((int)nw[1]);
+        x[15] = _mm256_set1_epi32((int)nw[2]);
+        for (int r = 0; r < 10; r++) {
+            CC_QR(x[0], x[4], x[8], x[12]);
+            CC_QR(x[1], x[5], x[9], x[13]);
+            CC_QR(x[2], x[6], x[10], x[14]);
+            CC_QR(x[3], x[7], x[11], x[15]);
+            /* diagonal round: the row rotation is just a different argument order
+             * in this transposed layout (one vector per state word) */
+            CC_QR(x[0], x[5], x[10], x[15]);
+            CC_QR(x[1], x[6], x[11], x[12]);
+            CC_QR(x[2], x[7], x[8], x[13]);
+            CC_QR(x[3], x[4], x[9], x[14]);
+        }
+        x[0] = _mm256_add_epi32(x[0], _mm256_set1_epi32((int)c0));
+        x[1] = _mm256_add_epi32(x[1], _mm256_set1_epi32((int)c1));
+        x[2] = _mm256_add_epi32(x[2], _mm256_set1_epi32((int)c2));
+        x[3] = _mm256_add_epi32(x[3], _mm256_set1_epi32((int)c3));
+        for (int i = 0; i < 8; i++) x[4 + i] = _mm256_add_epi32(x[4 + i], _mm256_set1_epi32((int)kw[i]));
+        x[12] = _mm256_add_epi32(x[12], ctrv);
+        x[13] = _mm256_add_epi32(x[13], _mm256_set1_epi32((int)nw[0]));
+        x[14] = _mm256_add_epi32(x[14], _mm256_set1_epi32((int)nw[1]));
+        x[15] = _mm256_add_epi32(x[15], _mm256_set1_epi32((int)nw[2]));
+        uint32_t w[16][8];
+        for (int i = 0; i < 16; i++) _mm256_storeu_si256((__m256i *)w[i], x[i]);
+        for (int j = 0; j < 8; j++) {
+            unsigned char *p = out + off + 64 * (size_t)j;
+            const unsigned char *q = in + off + 64 * (size_t)j;
+            for (int i = 0; i < 16; i++) {
+                uint32_t qv;
+                memcpy(&qv, q + 4 * i, 4);
+                qv ^= w[i][j];
+                memcpy(p + 4 * i, &qv, 4);
+            }
+        }
+        counter += 8;
+        off += 512;
+    }
+    return off;
+}
+#endif
+
 static void chacha20_xor(const unsigned char key[32], const unsigned char nonce[12],
                          uint32_t counter, const unsigned char *in, unsigned char *out, size_t len) {
     unsigned char block[64];
+#if COSMIC_X86_CC
+    if (len >= 512 && (cosmic_cpu_detect()->caps & CPU_CAP_AVX2) != 0) {
+        size_t done = chacha20_xor_avx2(key, nonce, counter, in, out, len);
+        counter += (uint32_t)(done / 64);
+        in += done; out += done; len -= done;
+    }
+#endif
     while (len > 0) {
         uint32_t st[16];
         chacha_init(st, key, nonce, counter);
@@ -76,52 +172,126 @@ static void hchacha20(const unsigned char key[32], const unsigned char nonce16[1
     cosmic_secure_zero(x, sizeof x);
 }
 
-/* ---------- Poly1305 (poly1305-donna 32-bit limbs, streaming) ---------- */
+/* ---------- Poly1305 (radix 2^44, 3 limbs; v23) ----------
+ * 9 widening products per block (was 25) and 4-block aggregation with
+ * precomputed r^2..r^4: (((h+m0)r + m1)r + m2)r + m3)r. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+typedef struct { uint64_t lo, hi; } u128;
+static u128 mul128(uint64_t a, uint64_t b) { u128 r; r.lo = _umul128(a, b, &r.hi); return r; }
+static u128 add128(u128 a, u128 b) { u128 r; r.lo = a.lo + b.lo; r.hi = a.hi + b.hi + (r.lo < a.lo); return r; }
+static u128 add128_64(u128 a, uint64_t b) { u128 r; r.lo = a.lo + b; r.hi = a.hi + (r.lo < b); return r; }
+static uint64_t shr128(u128 a, int n) { return (a.lo >> n) | (a.hi << (64 - n)); }
+static uint64_t low128(u128 a) { return a.lo; }
+#else
+typedef unsigned __int128 u128;
+static u128 mul128(uint64_t a, uint64_t b) { return (u128)a * b; }
+static u128 add128(u128 a, u128 b) { return a + b; }
+static u128 add128_64(u128 a, uint64_t b) { return a + (u128)b; }
+static uint64_t shr128(u128 a, int n) { return (uint64_t)(a >> n); }
+static uint64_t low128(u128 a) { return (uint64_t)a; }
+#endif
+
+#define PM44 0xfffffffffffULL
+#define PM42 0x3ffffffffffULL
+
 typedef struct {
-    uint32_t r[5];
-    uint32_t h[5];
-    uint32_t pad[4];
+    uint64_t r[3], r2[3], r3[3], r4[3];
+    uint64_t h[3];
+    uint64_t pad0, pad1;
     unsigned char buf[16];
     size_t buflen;
 } Poly1305Ctx;
 
+static uint64_t pm_le64(const unsigned char *p) {
+    uint64_t r = 0;
+    for (int i = 7; i >= 0; i--) r = (r << 8) | p[i];
+    return r;
+}
+
+static void pm_store64(unsigned char *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+
+static void poly_mul3(uint64_t out[3], const uint64_t a[3], const uint64_t b[3]) {
+    u128 c0 = add128(mul128(a[0], b[0]), mul128(a[1] * 20, b[2]));
+    c0 = add128(c0, mul128(a[2] * 20, b[1]));
+    u128 c1 = add128(mul128(a[0], b[1]), mul128(a[1], b[0]));
+    c1 = add128(c1, mul128(a[2] * 20, b[2]));
+    u128 c2 = add128(mul128(a[0], b[2]), mul128(a[1], b[1]));
+    c2 = add128(c2, mul128(a[2], b[0]));
+    uint64_t r0 = low128(c0) & PM44; c1 = add128_64(c1, shr128(c0, 44));
+    uint64_t r1 = low128(c1) & PM44; c2 = add128_64(c2, shr128(c1, 44));
+    uint64_t r2 = low128(c2) & PM44;
+    uint64_t c = shr128(c2, 44);
+    r0 += c * 20; r1 += r0 >> 44; r0 &= PM44;
+    out[0] = r0; out[1] = r1; out[2] = r2;
+}
+
+static void poly_load3(uint64_t out[3], const unsigned char blk[16], uint64_t hibit) {
+    out[0] = pm_le64(blk) & PM44;
+    out[1] = (pm_le64(blk + 5) >> 4) & PM44;
+    out[2] = ((pm_le64(blk + 8) >> 24) & 0xffffffffffULL) | hibit;
+}
+
 static void poly1305_init(Poly1305Ctx *c, const unsigned char key[32]) {
-    c->r[0] = load_le32(key + 0) & 0x3ffffffu;
-    c->r[1] = (load_le32(key + 3) >> 2) & 0x3ffff03u;
-    c->r[2] = (load_le32(key + 6) >> 4) & 0x3ffc0ffu;
-    c->r[3] = (load_le32(key + 9) >> 6) & 0x3f03fffu;
-    c->r[4] = (load_le32(key + 12) >> 8) & 0x00fffffu;
-    c->pad[0] = load_le32(key + 16);
-    c->pad[1] = load_le32(key + 20);
-    c->pad[2] = load_le32(key + 24);
-    c->pad[3] = load_le32(key + 28);
-    c->h[0] = c->h[1] = c->h[2] = c->h[3] = c->h[4] = 0;
+    unsigned char rb[16];
+    memcpy(rb, key, 16);
+    rb[3] &= 15; rb[7] &= 15; rb[11] &= 15; rb[15] &= 15;
+    rb[4] &= 252; rb[8] &= 252; rb[12] &= 252;
+    c->r[0] = pm_le64(rb) & PM44;
+    c->r[1] = (pm_le64(rb + 5) >> 4) & PM44;
+    c->r[2] = (pm_le64(rb + 8) >> 24) & PM42;
+    poly_mul3(c->r2, c->r, c->r);
+    poly_mul3(c->r3, c->r2, c->r);
+    poly_mul3(c->r4, c->r3, c->r);
+    c->pad0 = pm_le64(key + 16);
+    c->pad1 = pm_le64(key + 24);
+    c->h[0] = c->h[1] = c->h[2] = 0;
     c->buflen = 0;
 }
 
-static void poly1305_block(Poly1305Ctx *c, const unsigned char blk[16], uint32_t hibit) {
-    uint32_t r0 = c->r[0], r1 = c->r[1], r2 = c->r[2], r3 = c->r[3], r4 = c->r[4];
-    uint32_t s1 = r1 * 5u, s2 = r2 * 5u, s3 = r3 * 5u, s4 = r4 * 5u;
-    uint32_t h0 = c->h[0] + (load_le32(blk + 0) & 0x3ffffffu);
-    uint32_t h1 = c->h[1] + ((load_le32(blk + 3) >> 2) & 0x3ffffffu);
-    uint32_t h2 = c->h[2] + ((load_le32(blk + 6) >> 4) & 0x3ffffffu);
-    uint32_t h3 = c->h[3] + ((load_le32(blk + 9) >> 6) & 0x3ffffffu);
-    uint32_t h4 = c->h[4] + ((load_le32(blk + 12) >> 8) | hibit);
-    uint64_t d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 + (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
-    uint64_t d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 + (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
-    uint64_t d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 + (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
-    uint64_t d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 + (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
-    uint64_t d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 + (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
-    uint32_t carry;
-    carry = (uint32_t)(d0 >> 26); h0 = (uint32_t)d0 & 0x3ffffffu;
-    d1 += carry; carry = (uint32_t)(d1 >> 26); h1 = (uint32_t)d1 & 0x3ffffffu;
-    d2 += carry; carry = (uint32_t)(d2 >> 26); h2 = (uint32_t)d2 & 0x3ffffffu;
-    d3 += carry; carry = (uint32_t)(d3 >> 26); h3 = (uint32_t)d3 & 0x3ffffffu;
-    d4 += carry; carry = (uint32_t)(d4 >> 26); h4 = (uint32_t)d4 & 0x3ffffffu;
-    h0 += carry * 5u; carry = h0 >> 26; h0 &= 0x3ffffffu;
-    h1 += carry;
-    c->h[0] = h0; c->h[1] = h1; c->h[2] = h2; c->h[3] = h3; c->h[4] = h4;
+static void poly1305_block(Poly1305Ctx *c, const unsigned char blk[16], uint64_t hibit) {
+    uint64_t m[3], a[3];
+    poly_load3(m, blk, hibit);
+    a[0] = c->h[0] + m[0]; a[1] = c->h[1] + m[1]; a[2] = c->h[2] + m[2];
+    poly_mul3(c->h, a, c->r);
 }
+
+#define PACC(A, R) do { \
+    c0 = add128(c0, mul128((A)[0], (R)[0])); \
+    c0 = add128(c0, mul128((A)[1] * 20, (R)[2])); \
+    c0 = add128(c0, mul128((A)[2] * 20, (R)[1])); \
+    c1 = add128(c1, mul128((A)[0], (R)[1])); \
+    c1 = add128(c1, mul128((A)[1], (R)[0])); \
+    c1 = add128(c1, mul128((A)[2] * 20, (R)[2])); \
+    c2 = add128(c2, mul128((A)[0], (R)[2])); \
+    c2 = add128(c2, mul128((A)[1], (R)[1])); \
+    c2 = add128(c2, mul128((A)[2], (R)[0])); \
+} while (0)
+
+static void poly1305_blocks4(Poly1305Ctx *c, const unsigned char *m, size_t chunks) {
+    uint64_t h0 = c->h[0], h1 = c->h[1], h2 = c->h[2];
+    while (chunks--) {
+        uint64_t a[3];
+        u128 c0 = 0, c1 = 0, c2 = 0;
+        poly_load3(a, m, 1ULL << 40);
+        a[0] += h0; a[1] += h1; a[2] += h2;
+        PACC(a, c->r4);
+        poly_load3(a, m + 16, 1ULL << 40); PACC(a, c->r3);
+        poly_load3(a, m + 32, 1ULL << 40); PACC(a, c->r2);
+        poly_load3(a, m + 48, 1ULL << 40); PACC(a, c->r);
+        uint64_t r0 = low128(c0) & PM44; c1 = add128_64(c1, shr128(c0, 44));
+        uint64_t r1 = low128(c1) & PM44; c2 = add128_64(c2, shr128(c1, 44));
+        uint64_t r2 = low128(c2) & PM44;
+        uint64_t cc = shr128(c2, 44);
+        r0 += cc * 20; r1 += r0 >> 44; r0 &= PM44;
+        h0 = r0; h1 = r1; h2 = r2;
+        m += 64;
+    }
+    c->h[0] = h0; c->h[1] = h1; c->h[2] = h2;
+}
+#undef PACC
 
 static void poly1305_update(Poly1305Ctx *c, const unsigned char *m, size_t len) {
     if (c->buflen) {
@@ -131,12 +301,18 @@ static void poly1305_update(Poly1305Ctx *c, const unsigned char *m, size_t len) 
         c->buflen += take;
         m += take; len -= take;
         if (c->buflen == 16) {
-            poly1305_block(c, c->buf, 1u << 24);
+            poly1305_block(c, c->buf, 1ULL << 40);
             c->buflen = 0;
         }
     }
+    if (len >= 64) {
+        size_t chunks = len >> 6;
+        poly1305_blocks4(c, m, chunks);
+        m += chunks << 6;
+        len -= chunks << 6;
+    }
     while (len >= 16) {
-        poly1305_block(c, m, 1u << 24);
+        poly1305_block(c, m, 1ULL << 40);
         m += 16; len -= 16;
     }
     if (len) {
@@ -155,40 +331,28 @@ static void poly1305_final(Poly1305Ctx *c, unsigned char out[16]) {
         cosmic_secure_zero(mp, sizeof mp);
         c->buflen = 0;
     }
-    uint32_t h0 = c->h[0], h1 = c->h[1], h2 = c->h[2], h3 = c->h[3], h4 = c->h[4];
-    uint32_t g0, g1, g2, g3, g4, carry, mask;
-    carry = h1 >> 26; h1 &= 0x3ffffffu;
-    h2 += carry; carry = h2 >> 26; h2 &= 0x3ffffffu;
-    h3 += carry; carry = h3 >> 26; h3 &= 0x3ffffffu;
-    h4 += carry; carry = h4 >> 26; h4 &= 0x3ffffffu;
-    h0 += carry * 5u; carry = h0 >> 26; h0 &= 0x3ffffffu;
-    h1 += carry;
-    g0 = h0 + 5u; carry = g0 >> 26; g0 &= 0x3ffffffu;
-    g1 = h1 + carry; carry = g1 >> 26; g1 &= 0x3ffffffu;
-    g2 = h2 + carry; carry = g2 >> 26; g2 &= 0x3ffffffu;
-    g3 = h3 + carry; carry = g3 >> 26; g3 &= 0x3ffffffu;
-    g4 = h4 + carry - (1u << 26);
-    mask = (g4 >> 31) - 1u;
-    g0 &= mask; g1 &= mask; g2 &= mask; g3 &= mask; g4 &= mask;
-    mask = ~mask;
-    h0 = (h0 & mask) | g0;
-    h1 = (h1 & mask) | g1;
-    h2 = (h2 & mask) | g2;
-    h3 = (h3 & mask) | g3;
-    h4 = (h4 & mask) | g4;
-    h0 = (h0 | (h1 << 26)) & 0xffffffffu;
-    h1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffffu;
-    h2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffffu;
-    h3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffffu;
-    uint64_t f;
-    f = (uint64_t)h0 + c->pad[0]; h0 = (uint32_t)f;
-    f = (uint64_t)h1 + c->pad[1] + (f >> 32); h1 = (uint32_t)f;
-    f = (uint64_t)h2 + c->pad[2] + (f >> 32); h2 = (uint32_t)f;
-    f = (uint64_t)h3 + c->pad[3] + (f >> 32); h3 = (uint32_t)f;
-    store_le32(out + 0, h0);
-    store_le32(out + 4, h1);
-    store_le32(out + 8, h2);
-    store_le32(out + 12, h3);
+    uint64_t h0 = c->h[0], h1 = c->h[1], h2 = c->h[2];
+    uint64_t cc;
+    for (int i = 0; i < 4; i++) {
+        cc = h0 >> 44; h0 &= PM44; h1 += cc;
+        cc = h1 >> 44; h1 &= PM44; h2 += cc;
+        cc = h2 >> 42; h2 &= PM42; h0 += cc * 5;
+    }
+    /* branchless conditional subtract p: g = h + 5; sel if it overflows 2^130 */
+    uint64_t g0 = h0 + 5, g1 = h1, g2 = h2;
+    cc = g0 >> 44; g0 &= PM44; g1 += cc;
+    cc = g1 >> 44; g1 &= PM44; g2 += cc;
+    uint64_t sel = 0 - (g2 >> 42);
+    g2 &= PM42;
+    h0 = (h0 & ~sel) | (g0 & sel);
+    h1 = (h1 & ~sel) | (g1 & sel);
+    h2 = (h2 & ~sel) | (g2 & sel);
+    uint64_t w0 = h0 | (h1 << 44);
+    uint64_t w1 = (h1 >> 20) | (h2 << 24);
+    uint64_t f0 = w0 + c->pad0;
+    uint64_t f1 = w1 + c->pad1 + (f0 < w0 ? 1 : 0);
+    pm_store64(out, f0);
+    pm_store64(out + 8, f1);
 }
 
 /* ---------- AEAD construction (RFC 8439 §2.8) ---------- */
@@ -246,6 +410,11 @@ static int aead_open(const unsigned char key[32], const unsigned char nonce[12],
     cosmic_secure_zero(poly_key, sizeof poly_key);
     cosmic_secure_zero(tag, sizeof tag);
     return ok ? 0 : -1;
+}
+
+void cosmic_chacha20_xor(const unsigned char key[32], const unsigned char nonce[12],
+                         uint32_t counter, const unsigned char *in, unsigned char *out, size_t len) {
+    chacha20_xor(key, nonce, counter, in, out, len);
 }
 
 int cosmic_chacha20_poly1305_encrypt(const unsigned char key[32], const unsigned char nonce[12],

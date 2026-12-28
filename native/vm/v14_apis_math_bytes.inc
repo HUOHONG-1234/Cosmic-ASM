@@ -116,18 +116,30 @@ static Value bi_random_float(Vm *vm, Value *args, int argc) {
     return v_float((double)(r >> 11) * (1.0 / 9007199254740992.0));
 }
 
+/* v23.4: balanced product tree for lo..hi (inclusive); every factor fits u32 */
+static BigInt *v14_prod_range(int64_t lo, int64_t hi) {
+    if (lo > hi) return bi_from_i64(1);
+    if (hi - lo < 24) {
+        BigInt *r = bi_from_i64(lo);
+        for (int64_t i = lo + 1; i <= hi; i++) r = bi_mul_small(r, (uint32_t)i);
+        return r;
+    }
+    int64_t mid = lo + (hi - lo) / 2;
+    BigInt *left = v14_prod_range(lo, mid);
+    BigInt *right = v14_prod_range(mid + 1, hi);
+    return bi_mul(left, right);
+}
 static Value bi_factorial(Vm *vm, Value *args, int argc) {
     if (argc != 1) vm_fail_or_warn(vm, "factorial expects 1 argument");
     int64_t n = v14_arg_i64(vm, args, argc, 0, "factorial");
     if (n < 0) vm_fail_or_warn(vm, "factorial expects a non-negative integer");
-    if (n > 3000) vm_fail(vm, "factorial argument too large");
+    if (n > 200000) vm_fail(vm, "factorial argument too large");
     if (n <= 20) {
         uint64_t r = 1;
         for (int64_t i = 2; i <= n; i++) r *= (uint64_t)i;
         return v_int((int64_t)r);
     }
-    BigInt *r = bi_from_i64(1);
-    for (int64_t i = 2; i <= n; i++) r = bi_mul_small(r, (uint32_t)i);
+    BigInt *r = v14_prod_range(2, n);
     return v14_bigint_value(r);
 }
 static Value v14_comb_perm(Vm *vm, Value *args, int argc, const char *who, int is_perm) {
@@ -141,17 +153,15 @@ static Value v14_comb_perm(Vm *vm, Value *args, int argc, const char *who, int i
         if (k > n) vm_fail_or_warn(vm, "%s requires k <= n", who);
         if (k > n - k) k = n - k;
     }
-    if (n > 5000 || k > 5000) vm_fail(vm, "%s argument too large", who);
-    BigInt *r = bi_from_i64(1);
-    if (is_perm) {
-        for (int64_t i = 0; i < k; i++) r = bi_mul_small(r, (uint32_t)(n - i));
-    } else {
-        for (int64_t i = 1; i <= k; i++) {
-            r = bi_mul_small(r, (uint32_t)(n - k + i));
-            BigInt *d = bi_from_i64(i);
-            BigInt *rem = NULL;
-            r = bi_divmod(r, d, &rem, 1);
-        }
+    if (n > 200000 || k > 200000) vm_fail(vm, "%s argument too large", who);
+    BigInt *r;
+    if (k == 0) r = bi_from_i64(1);
+    else if (is_perm) r = v14_prod_range(n - k + 1, n);
+    else {
+        BigInt *num = v14_prod_range(n - k + 1, n);
+        BigInt *den = v14_prod_range(2, k);
+        BigInt *rem = NULL;
+        r = bi_divmod(num, den, &rem, 0);
     }
     return v14_bigint_value(r);
 }

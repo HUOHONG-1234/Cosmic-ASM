@@ -2,6 +2,7 @@
 #include "cpu.h"
 #include "task.h"
 #include "d2d.h"
+#include "gl.h"
 #include "audio.h"
 #include "gui.h"
 #include "crypto.h"
@@ -29,6 +30,11 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
+
+/* v23.5: SIMD helpers for scalar double loops (defined next to the matrix
+ * section, used by the early array builtins too). */
+static double kd_dot(const Vm *vm, const double *a, const double *b, size_t n);
+static double kd_sum(const Vm *vm, const double *a, size_t n);
 
 /* ============================================================
  * Argument helpers
@@ -115,10 +121,10 @@ static void bin_release(BinArg *b) {
     b->data = NULL; b->len = 0;
 }
 static Value bytes_new(const unsigned char *data, size_t len) {
-    BytesVal *b = xcalloc(1, sizeof(BytesVal));
+    BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
     b->len = len;
     b->cap = len;
-    b->data = (unsigned char *)xcalloc(len ? len : 1, 1);
+    b->data = (unsigned char *)gc_data_alloc(len ? len : 1, 1);
     if (len) memcpy(b->data, data, len);
     return v_bytes(b);
 }
@@ -306,7 +312,7 @@ static Value builtin_pow(Vm *vm, Value *args, int argc) {
             return v_bigint(bi_from_i64(0));
         }
         int64_t e = 0;
-        if (!bi_fits_i64(expb, &e) || e > 100000) {
+        if (!bi_fits_i64(expb, &e)) {
             vm_fail_or_warn(vm, "pow: integer result is too large");
             return v_int(0);
         }
@@ -389,7 +395,7 @@ static BigInt *atan_inv_scaled(int x, int digits) {
     BigInt *sum = bi_from_i64(0);
     BigInt *x2 = bi_from_i64((int64_t)x * x);
     int sign = 1, k = 0;
-    while (!bi_is_zero(p) && k < 10000) {
+    while (!bi_is_zero(p) && k < 30000) {
         BigInt *denom = bi_from_i64(2 * k + 1);
         BigInt *term = bi_divmod(p, denom, NULL, 0);
         sum = sign > 0 ? bi_add(sum, term) : bi_sub(sum, term);
@@ -415,7 +421,7 @@ static BigInt *e_scaled(int n) {
     BigInt *scale = pow10_big(digits);
     BigInt *sum = scale;
     BigInt *term = scale;
-    for (int k = 1; k < 4000; k++) {
+    for (int k = 1; k < 20000; k++) {
         term = bi_divmod(term, bi_from_i64(k), NULL, 0);
         if (bi_is_zero(term)) break;
         sum = bi_add(sum, term);
@@ -464,7 +470,7 @@ static char *fixed_str(BigInt *v, int n) {
 static int digits_arg(Vm *vm, Value *args, int argc, const char *who) {
     if (argc != 1) vm_fail_or_warn(vm, "%s expects 1 argument", who);
     int64_t n = arg_int(vm, args, argc, 0, who);
-    if (n < 0 || n > 1000) vm_fail_or_warn(vm, "%s requires n in 0..1000", who);
+    if (n < 0 || n > 10000) vm_fail_or_warn(vm, "%s requires n in 0..10000", who);
     return (int)n;
 }
 static Value bi_pi_digits(Vm *vm, Value *args, int argc) { int n = digits_arg(vm, args, argc, "pi_digits"); return v_bigint(pi_scaled(n)); }
@@ -530,15 +536,12 @@ static Value bi_random_bytes(Vm *vm, Value *args, int argc) {
     if (argc != 1) vm_fail_or_warn(vm, "random_bytes expects 1 argument");
     int64_t n = arg_int(vm, args, argc, 0, "random_bytes");
     if (n < 0 || n > 1024 * 1024) vm_fail_or_warn(vm, "random_bytes size out of range");
-    BytesVal *b = xcalloc(1, sizeof(BytesVal));
+    BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
     b->len = (size_t)n;
-    b->data = xcalloc((size_t)(n ? n : 1), 1);
+    b->data = (unsigned char *)gc_data_alloc((size_t)(n ? n : 1), 1);
     b->cap = b->len;
-    if (n > 0 && cosmic_random_bytes(b->data, (size_t)n) != 0) {
-        free(b->data);
-        free(b);
+    if (n > 0 && cosmic_random_bytes(b->data, (size_t)n) != 0)
         vm_fail(vm, "random_bytes: OS randomness unavailable");
-    }
     return v_bytes(b);
 }
 static Value bi_ct_equal_bytes(Vm *vm, Value *args, int argc) {
@@ -1009,9 +1012,9 @@ static Value bi_write_text(Vm *vm, Value *args, int argc) {
  * Array builtins
  * ============================================================ */
 static ArrayVal *array_new(size_t len) {
-    ArrayVal *a = xcalloc(1, sizeof(ArrayVal));
+    ArrayVal *a = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
     a->len = len;
-    a->data = xcalloc((size_t)(len ? len : 1), sizeof(double));
+    a->data = (double *)gc_data_alloc((size_t)(len ? len : 1) * sizeof(double), 1);
     return a;
 }
 static Value bi_array_len(Vm *vm, Value *args, int argc) {
@@ -1028,15 +1031,13 @@ static Value bi_array_at(Vm *vm, Value *args, int argc) {
 }
 static Value bi_array_sum(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "array_sum");
-    double s = 0;
-    for (size_t i = 0; i < a->len; i++) s += a->data[i];
-    return v_float(s);
+    return v_float(kd_sum(vm, a->data, a->len));
 }
 static Value bi_array_push(Vm *vm, Value *args, int argc) {
     if (argc != 2) vm_fail_or_warn(vm, "array_push expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "array_push");
     double v = arg_num(vm, args, argc, 1, "array_push");
-    a->data = xrealloc(a->data, (a->len + 1) * sizeof(double));
+    a->data = (double *)gc_data_realloc(a->data, a->len * sizeof(double), (a->len + 1) * sizeof(double), 0);
     a->data[a->len++] = v;
     a->is_matrix = 0;
     return args[0];
@@ -1094,9 +1095,7 @@ static Value bi_dot(Vm *vm, Value *args, int argc) {
     if (argc != 2) vm_fail_or_warn(vm, "dot expects 2 arguments");
     ArrayVal *a = arg_arr(vm, args, argc, 0, "dot"), *b = arg_arr(vm, args, argc, 1, "dot");
     if (a->len != b->len) vm_fail_or_warn(vm, "dot requires arrays of equal length");
-    double s = 0;
-    for (size_t i = 0; i < a->len; i++) s += a->data[i] * b->data[i];
-    return v_float(s);
+    return v_float(kd_dot(vm, a->data, b->data, a->len));
 }
 static Value bi_mean(Vm *vm, Value *args, int argc) {
     ArrayVal *a = arg_arr(vm, args, argc, 0, "mean");
@@ -1277,22 +1276,29 @@ static void matmul_scalar(double *__restrict c, const double *__restrict a,
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-/* v22.4: blocked + packed matmul.  The 4x8 microkernel keeps 8 YMM
- * accumulators, 4 broadcast A values and 2 B vectors (14 of 16 YMM) and
- * reaches the 8 mult-adds/cycle FMA peak (4/cycle for the strict mul+add
- * variant).  A panels are packed to [ir][k][4] and B panels to [jr][k][8] so
- * every inner-loop load is contiguous; k blocks run in ascending order, so
- * the result stays bit-identical to the scalar k-ascending loop (FMA only
- * with #%fma). */
+/* v23: blocked + packed matmul with a 4x12 microkernel.  Twelve YMM
+ * accumulators, three B vectors and one rotating A broadcast fill all 16 YMM
+ * registers; each k needs 3 vector loads + 4 broadcasts for 12 FMAs (the old
+ * 4x8 needed 2 + 4 for 8).  The k loop is unrolled by 2 and runs in ascending
+ * order, so the result stays bit-identical to the scalar k-ascending loop
+ * (FMA only with #%fma).  A panels are packed to [ir][k][4] with a 4x4 AVX
+ * transpose, B panels to [jr][k][12].  One call runs every (jr, ir) tile of a
+ * packed block: the Windows x64 ABI makes ymm6-15 callee-saved, so a call per
+ * tile cost ~50 extra instructions each.  Column remainders of an NC block
+ * use 4x8 / 4x4 kernels and a scalar tail for fewer than 4 columns. */
 #define MM_MR 4
-#define MM_NR 8
+#define MM_NR 12
 #define MM_MC 32
-#define MM_KC 128
+#define MM_KC 512
 /* v22.5: NC 64 -> 512.  A packed panel is reused across the whole NC block;
  * with NC=64 an n=1024 matmul repacked A 16 times (0.085 ns/op), with 512 it
  * repacks twice (0.053 ns/op); the B panel stays small enough for L2. */
 #define MM_NC 512
 
+static double *mm_alloc_aligned(size_t doubles);
+static void mm_free_aligned(void *p);
+
+__attribute__((target("avx2")))
 static void mm_pack_a(double *__restrict ap, const double *__restrict a,
                       size_t lda, size_t rows, size_t kc) {
     size_t ir, k;
@@ -1300,26 +1306,520 @@ static void mm_pack_a(double *__restrict ap, const double *__restrict a,
         const double *r0 = a + (ir + 0) * lda, *r1 = a + (ir + 1) * lda;
         const double *r2 = a + (ir + 2) * lda, *r3 = a + (ir + 3) * lda;
         double *d = ap + ir * kc;
-        for (k = 0; k < kc; k++) {
-            d[k * 4 + 0] = r0[k];
-            d[k * 4 + 1] = r1[k];
-            d[k * 4 + 2] = r2[k];
-            d[k * 4 + 3] = r3[k];
+        for (k = 0; k + 4 <= kc; k += 4) {
+            __m256d v0 = _mm256_loadu_pd(r0 + k), v1 = _mm256_loadu_pd(r1 + k);
+            __m256d v2 = _mm256_loadu_pd(r2 + k), v3 = _mm256_loadu_pd(r3 + k);
+            __m256d t0 = _mm256_unpacklo_pd(v0, v1), t1 = _mm256_unpackhi_pd(v0, v1);
+            __m256d t2 = _mm256_unpacklo_pd(v2, v3), t3 = _mm256_unpackhi_pd(v2, v3);
+            _mm256_storeu_pd(d + (k + 0) * 4, _mm256_permute2f128_pd(t0, t2, 0x20));
+            _mm256_storeu_pd(d + (k + 1) * 4, _mm256_permute2f128_pd(t1, t3, 0x20));
+            _mm256_storeu_pd(d + (k + 2) * 4, _mm256_permute2f128_pd(t0, t2, 0x31));
+            _mm256_storeu_pd(d + (k + 3) * 4, _mm256_permute2f128_pd(t1, t3, 0x31));
+        }
+        for (; k < kc; k++)
+            _mm256_storeu_pd(d + k * 4, _mm256_set_pd(r3[k], r2[k], r1[k], r0[k]));
+    }
+}
+
+__attribute__((target("avx2")))
+static void mm_pack_b12_range(double *__restrict bp, const double *__restrict b,
+                              size_t ldb, size_t kc, size_t s0, size_t s1) {
+    size_t s, k, k0;
+    /* v23: pack in 32-row k blocks (strip outer, k inner within the block).
+     * A 32-row block of B is small enough to stay cached while every strip
+     * reads it, and adjacent strips share the cache line that holds the 12/8
+     * double boundary; the old k-inner-full-column order walked rows with an
+     * ldb stride (a fresh page for every row).  Kernel-side layout unchanged. */
+    for (k0 = 0; k0 < kc; k0 += 32) {
+        size_t kend = k0 + 32 < kc ? k0 + 32 : kc;
+        for (s = s0; s < s1; s++) {
+            const double *src = b + s * MM_NR;
+            double *d = bp + s * kc * MM_NR;
+            for (k = k0; k < kend; k++) {
+                const double *r = src + k * ldb;
+                _mm256_storeu_pd(d + k * MM_NR + 0, _mm256_loadu_pd(r + 0));
+                _mm256_storeu_pd(d + k * MM_NR + 4, _mm256_loadu_pd(r + 4));
+                _mm256_storeu_pd(d + k * MM_NR + 8, _mm256_loadu_pd(r + 8));
+            }
         }
     }
 }
 
-static void mm_pack_b(double *__restrict bp, const double *__restrict b,
-                      size_t ldb, size_t kc, size_t cols) {
-    size_t jr, k;
-    for (jr = 0; jr < cols; jr += MM_NR) {
-        double *d = bp + jr * kc;
-        for (k = 0; k < kc; k++) {
-            const double *s = b + k * ldb + jr;
-            d[k * 8 + 0] = s[0]; d[k * 8 + 1] = s[1];
-            d[k * 8 + 2] = s[2]; d[k * 8 + 3] = s[3];
-            d[k * 8 + 4] = s[4]; d[k * 8 + 5] = s[5];
-            d[k * 8 + 6] = s[6]; d[k * 8 + 7] = s[7];
+__attribute__((target("avx2")))
+static void mm_pack_b12(double *__restrict bp, const double *__restrict b,
+                        size_t ldb, size_t kc, size_t strips) {
+    mm_pack_b12_range(bp, b, ldb, kc, 0, strips);
+}
+
+__attribute__((target("avx2")))
+static void mm_pack_bn(double *__restrict bp, const double *__restrict b,
+                       size_t ldb, size_t kc, size_t nr) {
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        const double *r = b + k * ldb;
+        double *d = bp + k * nr;
+        _mm256_storeu_pd(d, _mm256_loadu_pd(r));
+        if (nr == 8) _mm256_storeu_pd(d + 4, _mm256_loadu_pd(r + 4));
+    }
+}
+
+#define MM_K12_FMA(AP, B0, B1, B2, K) do { \
+    const double *ap_ = (AP); \
+    __m256d a_; \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 0]); \
+    d00 = _mm256_fmadd_pd(a_, (B0), d00); d01 = _mm256_fmadd_pd(a_, (B1), d01); d02 = _mm256_fmadd_pd(a_, (B2), d02); \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 1]); \
+    d10 = _mm256_fmadd_pd(a_, (B0), d10); d11 = _mm256_fmadd_pd(a_, (B1), d11); d12 = _mm256_fmadd_pd(a_, (B2), d12); \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 2]); \
+    d20 = _mm256_fmadd_pd(a_, (B0), d20); d21 = _mm256_fmadd_pd(a_, (B1), d21); d22 = _mm256_fmadd_pd(a_, (B2), d22); \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 3]); \
+    d30 = _mm256_fmadd_pd(a_, (B0), d30); d31 = _mm256_fmadd_pd(a_, (B1), d31); d32 = _mm256_fmadd_pd(a_, (B2), d32); \
+} while (0)
+
+#define MM_K12_MUL(AP, B0, B1, B2, K) do { \
+    const double *ap_ = (AP); \
+    __m256d a_; \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 0]); \
+    d00 = _mm256_add_pd(d00, _mm256_mul_pd(a_, (B0))); d01 = _mm256_add_pd(d01, _mm256_mul_pd(a_, (B1))); d02 = _mm256_add_pd(d02, _mm256_mul_pd(a_, (B2))); \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 1]); \
+    d10 = _mm256_add_pd(d10, _mm256_mul_pd(a_, (B0))); d11 = _mm256_add_pd(d11, _mm256_mul_pd(a_, (B1))); d12 = _mm256_add_pd(d12, _mm256_mul_pd(a_, (B2))); \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 2]); \
+    d20 = _mm256_add_pd(d20, _mm256_mul_pd(a_, (B0))); d21 = _mm256_add_pd(d21, _mm256_mul_pd(a_, (B1))); d22 = _mm256_add_pd(d22, _mm256_mul_pd(a_, (B2))); \
+    a_ = _mm256_set1_pd(ap_[(K) * 4 + 3]); \
+    d30 = _mm256_add_pd(d30, _mm256_mul_pd(a_, (B0))); d31 = _mm256_add_pd(d31, _mm256_mul_pd(a_, (B1))); d32 = _mm256_add_pd(d32, _mm256_mul_pd(a_, (B2))); \
+} while (0)
+
+#if defined(__GNUC__) || defined(__clang__)
+/* v23: explicit-register 4x12 kernel for GCC/clang.  The 12 accumulators are
+ * the "+x" operands (ymm0-11); ymm12-15 hold B0/B1/B2 and the rotating A
+ * broadcast.  Left to itself GCC folds the B loads into 16 memory-operand
+ * FMAs (B0/B1 reloaded for every row: 13 load uops per k-step = 6.5 cycles of
+ * load-port pressure against 6 cycles of FMA work); pinned this way a k-step
+ * is 3 B loads + 4 broadcasts = 7 load uops (3.5 cycles), so the 12 FMAs run
+ * at the FMA-port limit.  The k loop is unrolled by 2; an odd kc does one
+ * extra k in C (same ascending-k FMA order, bit-identical to the scalar
+ * loop).  x64 MSVC has no inline asm, so it keeps the intrinsics kernel. */
+__attribute__((target("avx2,fma")))
+static void mm_panel4x12_fma(double *__restrict cbase, size_t ldc,
+                                 const double *__restrict ap, const double *__restrict bp,
+                                 size_t mfull, size_t n12, size_t kc, size_t bstride, int init) {
+    size_t jr, ir;
+    for (jr = 0; jr < n12; jr += 12) {
+        for (ir = 0; ir < mfull; ir += 4) {
+            double *c = cbase + ir * ldc + jr;
+            const double *a = ap + ir * kc;
+            const double *b = bp + jr * bstride;
+            __m256d d00, d01, d02, d10, d11, d12, d20, d21, d22, d30, d31, d32;
+            if (init) {
+                d00 = d01 = d02 = d10 = d11 = d12 = _mm256_setzero_pd();
+                d20 = d21 = d22 = d30 = d31 = d32 = _mm256_setzero_pd();
+            } else {
+                d00 = _mm256_loadu_pd(c);
+                d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+                d02 = _mm256_loadu_pd(c + 0 * ldc + 8);
+                d10 = _mm256_loadu_pd(c + 1 * ldc + 0);
+                d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+                d12 = _mm256_loadu_pd(c + 1 * ldc + 8);
+                d20 = _mm256_loadu_pd(c + 2 * ldc + 0);
+                d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+                d22 = _mm256_loadu_pd(c + 2 * ldc + 8);
+                d30 = _mm256_loadu_pd(c + 3 * ldc + 0);
+                d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+                d32 = _mm256_loadu_pd(c + 3 * ldc + 8);
+            }
+            long long pairs = (long long)(kc >> 1);
+            if (pairs > 0) {
+                __asm__ __volatile__(
+                    "1:\n\t"
+                /* prefetch 16 k of A and 12-27 k of B ahead: both packed panels
+                 * stream from L2/L3; without these the panel ran ~10% slower. */
+                "prefetcht0 1024(%[a])\n\t"
+                "prefetcht0 1536(%[b])\n\t"
+                "prefetcht0 2048(%[b])\n\t"
+                "prefetcht0 2560(%[b])\n\t"
+                "vmovupd 0(%[b]), %%ymm12\n\t"
+                "vmovupd 32(%[b]), %%ymm13\n\t"
+                "vmovupd 64(%[b]), %%ymm14\n\t"
+                "vbroadcastsd 0(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d00]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d01]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d02]\n\t"
+                "vbroadcastsd 8(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d10]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d11]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d12]\n\t"
+                "vbroadcastsd 16(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d20]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d21]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d22]\n\t"
+                "vbroadcastsd 24(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d30]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d31]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d32]\n\t"
+                "vmovupd 96(%[b]), %%ymm12\n\t"
+                "vmovupd 128(%[b]), %%ymm13\n\t"
+                "vmovupd 160(%[b]), %%ymm14\n\t"
+                "vbroadcastsd 32(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d00]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d01]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d02]\n\t"
+                "vbroadcastsd 40(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d10]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d11]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d12]\n\t"
+                "vbroadcastsd 48(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d20]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d21]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d22]\n\t"
+                "vbroadcastsd 56(%[a]), %%ymm15\n\t"
+                "vfmadd231pd %%ymm12, %%ymm15, %[d30]\n\t"
+                "vfmadd231pd %%ymm13, %%ymm15, %[d31]\n\t"
+                "vfmadd231pd %%ymm14, %%ymm15, %[d32]\n\t"
+                    "addq $64, %[a]\n\t"
+                    "addq $192, %[b]\n\t"
+                    "decq %[cnt]\n\t"
+                    "jnz 1b\n\t"
+                    : [d00] "+x" (d00), [d01] "+x" (d01), [d02] "+x" (d02), [d10] "+x" (d10), [d11] "+x" (d11), [d12] "+x" (d12), [d20] "+x" (d20), [d21] "+x" (d21), [d22] "+x" (d22), [d30] "+x" (d30), [d31] "+x" (d31), [d32] "+x" (d32), [a] "+r" (a), [b] "+r" (b), [cnt] "+r" (pairs)
+                    :
+                    : "ymm12", "ymm13", "ymm14", "ymm15", "cc", "memory");
+            }
+            if (kc & 1) {
+                __m256d tb0 = _mm256_loadu_pd(b + 0), tb1 = _mm256_loadu_pd(b + 4), tb2 = _mm256_loadu_pd(b + 8);
+                MM_K12_FMA(a, tb0, tb1, tb2, 0);
+            }
+            _mm256_storeu_pd(c, d00);
+            _mm256_storeu_pd(c + 0 * ldc + 4, d01);
+            _mm256_storeu_pd(c + 0 * ldc + 8, d02);
+            _mm256_storeu_pd(c + 1 * ldc + 0, d10);
+            _mm256_storeu_pd(c + 1 * ldc + 4, d11);
+            _mm256_storeu_pd(c + 1 * ldc + 8, d12);
+            _mm256_storeu_pd(c + 2 * ldc + 0, d20);
+            _mm256_storeu_pd(c + 2 * ldc + 4, d21);
+            _mm256_storeu_pd(c + 2 * ldc + 8, d22);
+            _mm256_storeu_pd(c + 3 * ldc + 0, d30);
+            _mm256_storeu_pd(c + 3 * ldc + 4, d31);
+            _mm256_storeu_pd(c + 3 * ldc + 8, d32);
+        }
+    }
+}
+
+/* v23: the same 4x12 kernel reading A straight from four row pointers instead
+ * of from a packed panel.  The microkernel only ever broadcasts single
+ * elements of A, so packing A ([k][4] transposed) was pure overhead: it cost
+ * ~5% of a 256-cube and bought nothing (the same 4 rows are re-read per column
+ * strip from L2 either way, since each line of a row feeds 8 consecutive k).
+ * One pointer per row, advancing 8 bytes per k; B stays packed (bstep 96
+ * bytes per k).  Prefetch only B: four sequential A streams are picked up by
+ * the hardware prefetcher. */
+__attribute__((target("avx2,fma")))
+static void mm_panel4x12_fma_direct(double *__restrict cbase, size_t ldc,
+                                    const double *__restrict a, size_t lda,
+                                    const double *__restrict bp,
+                                    size_t mfull, size_t n12, size_t kc, size_t bstride, int init) {
+    size_t jr, ir;
+    for (jr = 0; jr < n12; jr += 12) {
+        for (ir = 0; ir < mfull; ir += 4) {
+            double *c = cbase + ir * ldc + jr;
+            const double *a0 = a + (ir + 0) * lda;
+            const double *a1 = a + (ir + 1) * lda;
+            const double *a2 = a + (ir + 2) * lda;
+            const double *a3 = a + (ir + 3) * lda;
+            const double *b = bp + jr * bstride;
+            __m256d d00, d01, d02, d10, d11, d12, d20, d21, d22, d30, d31, d32;
+            if (init) {
+                d00 = d01 = d02 = d10 = d11 = d12 = _mm256_setzero_pd();
+                d20 = d21 = d22 = d30 = d31 = d32 = _mm256_setzero_pd();
+            } else {
+                d00 = _mm256_loadu_pd(c);
+                d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+                d02 = _mm256_loadu_pd(c + 0 * ldc + 8);
+                d10 = _mm256_loadu_pd(c + 1 * ldc + 0);
+                d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+                d12 = _mm256_loadu_pd(c + 1 * ldc + 8);
+                d20 = _mm256_loadu_pd(c + 2 * ldc + 0);
+                d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+                d22 = _mm256_loadu_pd(c + 2 * ldc + 8);
+                d30 = _mm256_loadu_pd(c + 3 * ldc + 0);
+                d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+                d32 = _mm256_loadu_pd(c + 3 * ldc + 8);
+            }
+            long long pairs = (long long)(kc >> 1);
+            if (pairs > 0) {
+                /* 12 "+x" accumulators count as 24 asm operands against GCC's
+                 * 30-operand limit, so the four row pointers are passed through
+                 * a small array and held in r8-r11 (declared clobbered). */
+                const double *ap4[4] = { a0, a1, a2, a3 };
+                __asm__ __volatile__(
+                    "movq 0(%[ap4]), %%r8\n\t"
+                    "movq 8(%[ap4]), %%r9\n\t"
+                    "movq 16(%[ap4]), %%r10\n\t"
+                    "movq 24(%[ap4]), %%r11\n\t"
+                    "1:\n\t"
+                    "prefetcht0 1536(%[b])\n\t"
+                    "prefetcht0 2048(%[b])\n\t"
+                    "prefetcht0 2560(%[b])\n\t"
+                    "vmovupd 0(%[b]), %%ymm12\n\t"
+                    "vmovupd 32(%[b]), %%ymm13\n\t"
+                    "vmovupd 64(%[b]), %%ymm14\n\t"
+                    "vbroadcastsd 0(%%r8), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d00]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d01]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d02]\n\t"
+                    "vbroadcastsd 0(%%r9), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d10]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d11]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d12]\n\t"
+                    "vbroadcastsd 0(%%r10), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d20]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d21]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d22]\n\t"
+                    "vbroadcastsd 0(%%r11), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d30]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d31]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d32]\n\t"
+                    "vmovupd 96(%[b]), %%ymm12\n\t"
+                    "vmovupd 128(%[b]), %%ymm13\n\t"
+                    "vmovupd 160(%[b]), %%ymm14\n\t"
+                    "vbroadcastsd 8(%%r8), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d00]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d01]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d02]\n\t"
+                    "vbroadcastsd 8(%%r9), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d10]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d11]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d12]\n\t"
+                    "vbroadcastsd 8(%%r10), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d20]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d21]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d22]\n\t"
+                    "vbroadcastsd 8(%%r11), %%ymm15\n\t"
+                    "vfmadd231pd %%ymm12, %%ymm15, %[d30]\n\t"
+                    "vfmadd231pd %%ymm13, %%ymm15, %[d31]\n\t"
+                    "vfmadd231pd %%ymm14, %%ymm15, %[d32]\n\t"
+                    "addq $16, %%r8\n\t"
+                    "addq $16, %%r9\n\t"
+                    "addq $16, %%r10\n\t"
+                    "addq $16, %%r11\n\t"
+                    "addq $192, %[b]\n\t"
+                    "decq %[cnt]\n\t"
+                    "jnz 1b\n\t"
+                    : [d00] "+x" (d00), [d01] "+x" (d01), [d02] "+x" (d02), [d10] "+x" (d10), [d11] "+x" (d11), [d12] "+x" (d12), [d20] "+x" (d20), [d21] "+x" (d21), [d22] "+x" (d22), [d30] "+x" (d30), [d31] "+x" (d31), [d32] "+x" (d32), [b] "+r" (b), [cnt] "+r" (pairs)
+                    : [ap4] "r" (ap4)
+                    : "r8", "r9", "r10", "r11", "ymm12", "ymm13", "ymm14", "ymm15", "cc", "memory");
+            }
+            if (kc & 1) {
+                /* the asm loop advanced only registers r8-r11, so index the
+                 * last k through the untouched C pointers; b already points
+                 * at it (one pair = 2 k = 192 bytes). */
+                __m256d tb0 = _mm256_loadu_pd(b + 0), tb1 = _mm256_loadu_pd(b + 4), tb2 = _mm256_loadu_pd(b + 8);
+                size_t kl = kc - 1;
+                __m256d va = _mm256_set1_pd(a0[kl]);
+                d00 = _mm256_fmadd_pd(va, tb0, d00); d01 = _mm256_fmadd_pd(va, tb1, d01); d02 = _mm256_fmadd_pd(va, tb2, d02);
+                va = _mm256_set1_pd(a1[kl]);
+                d10 = _mm256_fmadd_pd(va, tb0, d10); d11 = _mm256_fmadd_pd(va, tb1, d11); d12 = _mm256_fmadd_pd(va, tb2, d12);
+                va = _mm256_set1_pd(a2[kl]);
+                d20 = _mm256_fmadd_pd(va, tb0, d20); d21 = _mm256_fmadd_pd(va, tb1, d21); d22 = _mm256_fmadd_pd(va, tb2, d22);
+                va = _mm256_set1_pd(a3[kl]);
+                d30 = _mm256_fmadd_pd(va, tb0, d30); d31 = _mm256_fmadd_pd(va, tb1, d31); d32 = _mm256_fmadd_pd(va, tb2, d32);
+            }
+            _mm256_storeu_pd(c, d00);
+            _mm256_storeu_pd(c + 0 * ldc + 4, d01);
+            _mm256_storeu_pd(c + 0 * ldc + 8, d02);
+            _mm256_storeu_pd(c + 1 * ldc + 0, d10);
+            _mm256_storeu_pd(c + 1 * ldc + 4, d11);
+            _mm256_storeu_pd(c + 1 * ldc + 8, d12);
+            _mm256_storeu_pd(c + 2 * ldc + 0, d20);
+            _mm256_storeu_pd(c + 2 * ldc + 4, d21);
+            _mm256_storeu_pd(c + 2 * ldc + 8, d22);
+            _mm256_storeu_pd(c + 3 * ldc + 0, d30);
+            _mm256_storeu_pd(c + 3 * ldc + 4, d31);
+            _mm256_storeu_pd(c + 3 * ldc + 8, d32);
+        }
+    }
+}
+#else
+/* Intrinsics 4x12 kernel (MSVC fallback; same arithmetic as the asm one). */
+__attribute__((target("avx2,fma")))
+static void mm_panel4x12_fma(double *__restrict cbase, size_t ldc,
+                             const double *__restrict ap, const double *__restrict bp,
+                             size_t mfull, size_t n12, size_t kc, size_t bstride, int init) {
+    size_t jr, ir;
+    for (jr = 0; jr < n12; jr += MM_NR) {
+        for (ir = 0; ir < mfull; ir += MM_MR) {
+            double *__restrict c = cbase + ir * ldc + jr;
+            const double *__restrict a = ap + ir * kc;
+            const double *__restrict b = bp + jr * bstride;
+            __m256d d00, d01, d02, d10, d11, d12, d20, d21, d22, d30, d31, d32;
+            if (init) {
+                d00 = d01 = d02 = d10 = d11 = d12 = _mm256_setzero_pd();
+                d20 = d21 = d22 = d30 = d31 = d32 = _mm256_setzero_pd();
+            } else {
+                d00 = _mm256_loadu_pd(c + 0 * ldc + 0); d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+                d02 = _mm256_loadu_pd(c + 0 * ldc + 8);
+                d10 = _mm256_loadu_pd(c + 1 * ldc + 0); d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+                d12 = _mm256_loadu_pd(c + 1 * ldc + 8);
+                d20 = _mm256_loadu_pd(c + 2 * ldc + 0); d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+                d22 = _mm256_loadu_pd(c + 2 * ldc + 8);
+                d30 = _mm256_loadu_pd(c + 3 * ldc + 0); d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+                d32 = _mm256_loadu_pd(c + 3 * ldc + 8);
+            }
+            size_t k = 0;
+            for (; k + 2 <= kc; k += 2) {
+                __m256d b0 = _mm256_loadu_pd(b + k * 12 + 0), b1 = _mm256_loadu_pd(b + k * 12 + 4),
+                        b2 = _mm256_loadu_pd(b + k * 12 + 8);
+                MM_K12_FMA(a, b0, b1, b2, k);
+                b0 = _mm256_loadu_pd(b + (k + 1) * 12 + 0);
+                b1 = _mm256_loadu_pd(b + (k + 1) * 12 + 4);
+                b2 = _mm256_loadu_pd(b + (k + 1) * 12 + 8);
+                MM_K12_FMA(a, b0, b1, b2, k + 1);
+            }
+            for (; k < kc; k++) {
+                __m256d b0 = _mm256_loadu_pd(b + k * 12 + 0), b1 = _mm256_loadu_pd(b + k * 12 + 4),
+                        b2 = _mm256_loadu_pd(b + k * 12 + 8);
+                MM_K12_FMA(a, b0, b1, b2, k);
+            }
+            _mm256_storeu_pd(c + 0 * ldc + 0, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01); _mm256_storeu_pd(c + 0 * ldc + 8, d02);
+            _mm256_storeu_pd(c + 1 * ldc + 0, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11); _mm256_storeu_pd(c + 1 * ldc + 8, d12);
+            _mm256_storeu_pd(c + 2 * ldc + 0, d20); _mm256_storeu_pd(c + 2 * ldc + 4, d21); _mm256_storeu_pd(c + 2 * ldc + 8, d22);
+            _mm256_storeu_pd(c + 3 * ldc + 0, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31); _mm256_storeu_pd(c + 3 * ldc + 8, d32);
+        }
+    }
+}
+
+/* Intrinsics version of the direct-A kernel (MSVC fallback). */
+__attribute__((target("avx2,fma")))
+static void mm_panel4x12_fma_direct(double *__restrict cbase, size_t ldc,
+                                    const double *__restrict a, size_t lda,
+                                    const double *__restrict bp,
+                                    size_t mfull, size_t n12, size_t kc, size_t bstride, int init) {
+    size_t jr, ir;
+    for (jr = 0; jr < n12; jr += MM_NR) {
+        for (ir = 0; ir < mfull; ir += MM_MR) {
+            double *__restrict c = cbase + ir * ldc + jr;
+            const double *__restrict a0 = a + (ir + 0) * lda;
+            const double *__restrict a1 = a + (ir + 1) * lda;
+            const double *__restrict a2 = a + (ir + 2) * lda;
+            const double *__restrict a3 = a + (ir + 3) * lda;
+            const double *__restrict b = bp + jr * bstride;
+            __m256d d00, d01, d02, d10, d11, d12, d20, d21, d22, d30, d31, d32;
+            if (init) {
+                d00 = d01 = d02 = d10 = d11 = d12 = _mm256_setzero_pd();
+                d20 = d21 = d22 = d30 = d31 = d32 = _mm256_setzero_pd();
+            } else {
+                d00 = _mm256_loadu_pd(c + 0 * ldc + 0); d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+                d02 = _mm256_loadu_pd(c + 0 * ldc + 8);
+                d10 = _mm256_loadu_pd(c + 1 * ldc + 0); d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+                d12 = _mm256_loadu_pd(c + 1 * ldc + 8);
+                d20 = _mm256_loadu_pd(c + 2 * ldc + 0); d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+                d22 = _mm256_loadu_pd(c + 2 * ldc + 8);
+                d30 = _mm256_loadu_pd(c + 3 * ldc + 0); d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+                d32 = _mm256_loadu_pd(c + 3 * ldc + 8);
+            }
+            size_t k;
+            for (k = 0; k < kc; k++) {
+                __m256d b0 = _mm256_loadu_pd(b + k * 12 + 0), b1 = _mm256_loadu_pd(b + k * 12 + 4),
+                        b2 = _mm256_loadu_pd(b + k * 12 + 8);
+                __m256d va = _mm256_set1_pd(a0[k]);
+                d00 = _mm256_fmadd_pd(va, b0, d00); d01 = _mm256_fmadd_pd(va, b1, d01); d02 = _mm256_fmadd_pd(va, b2, d02);
+                va = _mm256_set1_pd(a1[k]);
+                d10 = _mm256_fmadd_pd(va, b0, d10); d11 = _mm256_fmadd_pd(va, b1, d11); d12 = _mm256_fmadd_pd(va, b2, d12);
+                va = _mm256_set1_pd(a2[k]);
+                d20 = _mm256_fmadd_pd(va, b0, d20); d21 = _mm256_fmadd_pd(va, b1, d21); d22 = _mm256_fmadd_pd(va, b2, d22);
+                va = _mm256_set1_pd(a3[k]);
+                d30 = _mm256_fmadd_pd(va, b0, d30); d31 = _mm256_fmadd_pd(va, b1, d31); d32 = _mm256_fmadd_pd(va, b2, d32);
+            }
+            _mm256_storeu_pd(c + 0 * ldc + 0, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01); _mm256_storeu_pd(c + 0 * ldc + 8, d02);
+            _mm256_storeu_pd(c + 1 * ldc + 0, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11); _mm256_storeu_pd(c + 1 * ldc + 8, d12);
+            _mm256_storeu_pd(c + 2 * ldc + 0, d20); _mm256_storeu_pd(c + 2 * ldc + 4, d21); _mm256_storeu_pd(c + 2 * ldc + 8, d22);
+            _mm256_storeu_pd(c + 3 * ldc + 0, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31); _mm256_storeu_pd(c + 3 * ldc + 8, d32);
+        }
+    }
+}
+#endif
+
+/* v23: column-tail kernels reading A straight from rows (companion to
+ * mm_panel4x12_fma_direct; same arithmetic order as the packed ones). */
+__attribute__((target("avx2,fma")))
+static void mm_kernel4x8_fma_direct(double *__restrict c, size_t ldc,
+                                    const double *__restrict a, size_t lda,
+                                    const double *__restrict bp, size_t kc) {
+    const double *a0 = a, *a1 = a + lda, *a2 = a + 2 * lda, *a3 = a + 3 * lda;
+    __m256d d00 = _mm256_loadu_pd(c + 0 * ldc), d01 = _mm256_loadu_pd(c + 0 * ldc + 4);
+    __m256d d10 = _mm256_loadu_pd(c + 1 * ldc), d11 = _mm256_loadu_pd(c + 1 * ldc + 4);
+    __m256d d20 = _mm256_loadu_pd(c + 2 * ldc), d21 = _mm256_loadu_pd(c + 2 * ldc + 4);
+    __m256d d30 = _mm256_loadu_pd(c + 3 * ldc), d31 = _mm256_loadu_pd(c + 3 * ldc + 4);
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        __m256d b0 = _mm256_loadu_pd(bp + k * 8), b1 = _mm256_loadu_pd(bp + k * 8 + 4);
+        __m256d v0 = _mm256_set1_pd(a0[k]), v1 = _mm256_set1_pd(a1[k]);
+        __m256d v2 = _mm256_set1_pd(a2[k]), v3 = _mm256_set1_pd(a3[k]);
+        d00 = _mm256_fmadd_pd(v0, b0, d00); d01 = _mm256_fmadd_pd(v0, b1, d01);
+        d10 = _mm256_fmadd_pd(v1, b0, d10); d11 = _mm256_fmadd_pd(v1, b1, d11);
+        d20 = _mm256_fmadd_pd(v2, b0, d20); d21 = _mm256_fmadd_pd(v2, b1, d21);
+        d30 = _mm256_fmadd_pd(v3, b0, d30); d31 = _mm256_fmadd_pd(v3, b1, d31);
+    }
+    _mm256_storeu_pd(c + 0 * ldc, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01);
+    _mm256_storeu_pd(c + 1 * ldc, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11);
+    _mm256_storeu_pd(c + 2 * ldc, d20); _mm256_storeu_pd(c + 2 * ldc + 4, d21);
+    _mm256_storeu_pd(c + 3 * ldc, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31);
+}
+
+__attribute__((target("avx2,fma")))
+static void mm_kernel4x4_fma_direct(double *__restrict c, size_t ldc,
+                                    const double *__restrict a, size_t lda,
+                                    const double *__restrict bp, size_t kc) {
+    const double *a0 = a, *a1 = a + lda, *a2 = a + 2 * lda, *a3 = a + 3 * lda;
+    __m256d d0 = _mm256_loadu_pd(c + 0 * ldc), d1 = _mm256_loadu_pd(c + 1 * ldc);
+    __m256d d2 = _mm256_loadu_pd(c + 2 * ldc), d3 = _mm256_loadu_pd(c + 3 * ldc);
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        __m256d b0 = _mm256_loadu_pd(bp + k * 4);
+        d0 = _mm256_fmadd_pd(_mm256_set1_pd(a0[k]), b0, d0);
+        d1 = _mm256_fmadd_pd(_mm256_set1_pd(a1[k]), b0, d1);
+        d2 = _mm256_fmadd_pd(_mm256_set1_pd(a2[k]), b0, d2);
+        d3 = _mm256_fmadd_pd(_mm256_set1_pd(a3[k]), b0, d3);
+    }
+    _mm256_storeu_pd(c + 0 * ldc, d0); _mm256_storeu_pd(c + 1 * ldc, d1);
+    _mm256_storeu_pd(c + 2 * ldc, d2); _mm256_storeu_pd(c + 3 * ldc, d3);
+}
+
+__attribute__((target("avx2")))
+static void mm_panel4x12(double *__restrict cbase, size_t ldc,
+                         const double *__restrict ap, const double *__restrict bp,
+                         size_t mfull, size_t n12, size_t kc, size_t bstride) {
+    size_t jr, ir;
+    for (jr = 0; jr < n12; jr += MM_NR) {
+        for (ir = 0; ir < mfull; ir += MM_MR) {
+            double *__restrict c = cbase + ir * ldc + jr;
+            const double *__restrict a = ap + ir * kc;
+            const double *__restrict b = bp + jr * bstride;
+            __m256d d00 = _mm256_loadu_pd(c + 0 * ldc + 0), d01 = _mm256_loadu_pd(c + 0 * ldc + 4),
+                    d02 = _mm256_loadu_pd(c + 0 * ldc + 8);
+            __m256d d10 = _mm256_loadu_pd(c + 1 * ldc + 0), d11 = _mm256_loadu_pd(c + 1 * ldc + 4),
+                    d12 = _mm256_loadu_pd(c + 1 * ldc + 8);
+            __m256d d20 = _mm256_loadu_pd(c + 2 * ldc + 0), d21 = _mm256_loadu_pd(c + 2 * ldc + 4),
+                    d22 = _mm256_loadu_pd(c + 2 * ldc + 8);
+            __m256d d30 = _mm256_loadu_pd(c + 3 * ldc + 0), d31 = _mm256_loadu_pd(c + 3 * ldc + 4),
+                    d32 = _mm256_loadu_pd(c + 3 * ldc + 8);
+            size_t k = 0;
+            for (; k + 2 <= kc; k += 2) {
+                __m256d b0 = _mm256_loadu_pd(b + k * 12 + 0), b1 = _mm256_loadu_pd(b + k * 12 + 4),
+                        b2 = _mm256_loadu_pd(b + k * 12 + 8);
+                MM_K12_MUL(a, b0, b1, b2, k);
+                b0 = _mm256_loadu_pd(b + (k + 1) * 12 + 0);
+                b1 = _mm256_loadu_pd(b + (k + 1) * 12 + 4);
+                b2 = _mm256_loadu_pd(b + (k + 1) * 12 + 8);
+                MM_K12_MUL(a, b0, b1, b2, k + 1);
+            }
+            for (; k < kc; k++) {
+                __m256d b0 = _mm256_loadu_pd(b + k * 12 + 0), b1 = _mm256_loadu_pd(b + k * 12 + 4),
+                        b2 = _mm256_loadu_pd(b + k * 12 + 8);
+                MM_K12_MUL(a, b0, b1, b2, k);
+            }
+            _mm256_storeu_pd(c + 0 * ldc + 0, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01); _mm256_storeu_pd(c + 0 * ldc + 8, d02);
+            _mm256_storeu_pd(c + 1 * ldc + 0, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11); _mm256_storeu_pd(c + 1 * ldc + 8, d12);
+            _mm256_storeu_pd(c + 2 * ldc + 0, d20); _mm256_storeu_pd(c + 2 * ldc + 4, d21); _mm256_storeu_pd(c + 2 * ldc + 8, d22);
+            _mm256_storeu_pd(c + 3 * ldc + 0, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31); _mm256_storeu_pd(c + 3 * ldc + 8, d32);
         }
     }
 }
@@ -1335,18 +1835,16 @@ static void mm_kernel4x8(double *__restrict c, size_t ldc,
     for (k = 0; k < kc; k++) {
         __m256d b0 = _mm256_loadu_pd(bp + k * 8);
         __m256d b1 = _mm256_loadu_pd(bp + k * 8 + 4);
-        __m256d a0 = _mm256_set1_pd(ap[k * 4 + 0]);
-        __m256d a1 = _mm256_set1_pd(ap[k * 4 + 1]);
-        __m256d a2 = _mm256_set1_pd(ap[k * 4 + 2]);
-        __m256d a3 = _mm256_set1_pd(ap[k * 4 + 3]);
-        d00 = _mm256_add_pd(d00, _mm256_mul_pd(a0, b0));
-        d01 = _mm256_add_pd(d01, _mm256_mul_pd(a0, b1));
-        d10 = _mm256_add_pd(d10, _mm256_mul_pd(a1, b0));
-        d11 = _mm256_add_pd(d11, _mm256_mul_pd(a1, b1));
-        d20 = _mm256_add_pd(d20, _mm256_mul_pd(a2, b0));
-        d21 = _mm256_add_pd(d21, _mm256_mul_pd(a2, b1));
-        d30 = _mm256_add_pd(d30, _mm256_mul_pd(a3, b0));
-        d31 = _mm256_add_pd(d31, _mm256_mul_pd(a3, b1));
+        __m256d v0 = _mm256_set1_pd(ap[k * 4 + 0]), v1 = _mm256_set1_pd(ap[k * 4 + 1]);
+        __m256d v2 = _mm256_set1_pd(ap[k * 4 + 2]), v3 = _mm256_set1_pd(ap[k * 4 + 3]);
+        d00 = _mm256_add_pd(d00, _mm256_mul_pd(v0, b0));
+        d01 = _mm256_add_pd(d01, _mm256_mul_pd(v0, b1));
+        d10 = _mm256_add_pd(d10, _mm256_mul_pd(v1, b0));
+        d11 = _mm256_add_pd(d11, _mm256_mul_pd(v1, b1));
+        d20 = _mm256_add_pd(d20, _mm256_mul_pd(v2, b0));
+        d21 = _mm256_add_pd(d21, _mm256_mul_pd(v2, b1));
+        d30 = _mm256_add_pd(d30, _mm256_mul_pd(v3, b0));
+        d31 = _mm256_add_pd(d31, _mm256_mul_pd(v3, b1));
     }
     _mm256_storeu_pd(c + 0 * ldc, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01);
     _mm256_storeu_pd(c + 1 * ldc, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11);
@@ -1365,18 +1863,16 @@ static void mm_kernel4x8_fma(double *__restrict c, size_t ldc,
     for (k = 0; k < kc; k++) {
         __m256d b0 = _mm256_loadu_pd(bp + k * 8);
         __m256d b1 = _mm256_loadu_pd(bp + k * 8 + 4);
-        __m256d a0 = _mm256_set1_pd(ap[k * 4 + 0]);
-        __m256d a1 = _mm256_set1_pd(ap[k * 4 + 1]);
-        __m256d a2 = _mm256_set1_pd(ap[k * 4 + 2]);
-        __m256d a3 = _mm256_set1_pd(ap[k * 4 + 3]);
-        d00 = _mm256_fmadd_pd(a0, b0, d00);
-        d01 = _mm256_fmadd_pd(a0, b1, d01);
-        d10 = _mm256_fmadd_pd(a1, b0, d10);
-        d11 = _mm256_fmadd_pd(a1, b1, d11);
-        d20 = _mm256_fmadd_pd(a2, b0, d20);
-        d21 = _mm256_fmadd_pd(a2, b1, d21);
-        d30 = _mm256_fmadd_pd(a3, b0, d30);
-        d31 = _mm256_fmadd_pd(a3, b1, d31);
+        __m256d v0 = _mm256_set1_pd(ap[k * 4 + 0]), v1 = _mm256_set1_pd(ap[k * 4 + 1]);
+        __m256d v2 = _mm256_set1_pd(ap[k * 4 + 2]), v3 = _mm256_set1_pd(ap[k * 4 + 3]);
+        d00 = _mm256_fmadd_pd(v0, b0, d00);
+        d01 = _mm256_fmadd_pd(v0, b1, d01);
+        d10 = _mm256_fmadd_pd(v1, b0, d10);
+        d11 = _mm256_fmadd_pd(v1, b1, d11);
+        d20 = _mm256_fmadd_pd(v2, b0, d20);
+        d21 = _mm256_fmadd_pd(v2, b1, d21);
+        d30 = _mm256_fmadd_pd(v3, b0, d30);
+        d31 = _mm256_fmadd_pd(v3, b1, d31);
     }
     _mm256_storeu_pd(c + 0 * ldc, d00); _mm256_storeu_pd(c + 0 * ldc + 4, d01);
     _mm256_storeu_pd(c + 1 * ldc, d10); _mm256_storeu_pd(c + 1 * ldc + 4, d11);
@@ -1384,22 +1880,192 @@ static void mm_kernel4x8_fma(double *__restrict c, size_t ldc,
     _mm256_storeu_pd(c + 3 * ldc, d30); _mm256_storeu_pd(c + 3 * ldc + 4, d31);
 }
 
-/* Remainders of a block that the 4x8 microkernel does not cover (fewer than
- * 4 rows or fewer than 8 columns).  Scalar, k ascending, same rounding. */
-static void mm_tails(double *__restrict c, const double *__restrict a, const double *__restrict b,
-                     size_t inner, size_t cols, size_t ic, size_t mcb, size_t jc, size_t ncb,
-                     size_t pc, size_t kcb, size_t mfull, size_t nfull) {
+__attribute__((target("avx2")))
+static void mm_kernel4x4(double *__restrict c, size_t ldc,
+                         const double *__restrict ap, const double *__restrict bp, size_t kc) {
+    __m256d d0 = _mm256_loadu_pd(c + 0 * ldc), d1 = _mm256_loadu_pd(c + 1 * ldc);
+    __m256d d2 = _mm256_loadu_pd(c + 2 * ldc), d3 = _mm256_loadu_pd(c + 3 * ldc);
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        __m256d b0 = _mm256_loadu_pd(bp + k * 4);
+        d0 = _mm256_add_pd(d0, _mm256_mul_pd(_mm256_set1_pd(ap[k * 4 + 0]), b0));
+        d1 = _mm256_add_pd(d1, _mm256_mul_pd(_mm256_set1_pd(ap[k * 4 + 1]), b0));
+        d2 = _mm256_add_pd(d2, _mm256_mul_pd(_mm256_set1_pd(ap[k * 4 + 2]), b0));
+        d3 = _mm256_add_pd(d3, _mm256_mul_pd(_mm256_set1_pd(ap[k * 4 + 3]), b0));
+    }
+    _mm256_storeu_pd(c + 0 * ldc, d0); _mm256_storeu_pd(c + 1 * ldc, d1);
+    _mm256_storeu_pd(c + 2 * ldc, d2); _mm256_storeu_pd(c + 3 * ldc, d3);
+}
+
+__attribute__((target("avx2,fma")))
+static void mm_kernel4x4_fma(double *__restrict c, size_t ldc,
+                             const double *__restrict ap, const double *__restrict bp, size_t kc) {
+    __m256d d0 = _mm256_loadu_pd(c + 0 * ldc), d1 = _mm256_loadu_pd(c + 1 * ldc);
+    __m256d d2 = _mm256_loadu_pd(c + 2 * ldc), d3 = _mm256_loadu_pd(c + 3 * ldc);
+    size_t k;
+    for (k = 0; k < kc; k++) {
+        __m256d b0 = _mm256_loadu_pd(bp + k * 4);
+        d0 = _mm256_fmadd_pd(_mm256_set1_pd(ap[k * 4 + 0]), b0, d0);
+        d1 = _mm256_fmadd_pd(_mm256_set1_pd(ap[k * 4 + 1]), b0, d1);
+        d2 = _mm256_fmadd_pd(_mm256_set1_pd(ap[k * 4 + 2]), b0, d2);
+        d3 = _mm256_fmadd_pd(_mm256_set1_pd(ap[k * 4 + 3]), b0, d3);
+    }
+    _mm256_storeu_pd(c + 0 * ldc, d0); _mm256_storeu_pd(c + 1 * ldc, d1);
+    _mm256_storeu_pd(c + 2 * ldc, d2); _mm256_storeu_pd(c + 3 * ldc, d3);
+}
+
+/* v23 GEMV (#%fma tier): 4 rows at a time, 4-wide k accumulation per row
+ * plus a horizontal sum.  One x vector load feeds four row FMAs. */
+__attribute__((target("avx2,fma")))
+static double gemv_hsum(__m256d v) {
+    __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+    s = _mm_add_sd(s, _mm_unpackhi_pd(s, s));
+    return _mm_cvtsd_f64(s);
+}
+
+__attribute__((target("avx2,fma")))
+static void gemv_avx2_fma_v0(double *__restrict y, const double *__restrict a,
+                          const double *__restrict x, size_t rows, size_t cols) {
+    size_t i = 0, k;
+    for (; i + 4 <= rows; i += 4) {
+        const double *a0 = a + (i + 0) * cols, *a1 = a + (i + 1) * cols;
+        const double *a2 = a + (i + 2) * cols, *a3 = a + (i + 3) * cols;
+        __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+        __m256d t0 = s0, t1 = s0, t2 = s0, t3 = s0;
+        for (k = 0; k + 8 <= cols; k += 8) {
+            __m256d xa = _mm256_loadu_pd(x + k), xb = _mm256_loadu_pd(x + k + 4);
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + k), xa, s0);
+            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a1 + k), xa, s1);
+            s2 = _mm256_fmadd_pd(_mm256_loadu_pd(a2 + k), xa, s2);
+            s3 = _mm256_fmadd_pd(_mm256_loadu_pd(a3 + k), xa, s3);
+            t0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + k + 4), xb, t0);
+            t1 = _mm256_fmadd_pd(_mm256_loadu_pd(a1 + k + 4), xb, t1);
+            t2 = _mm256_fmadd_pd(_mm256_loadu_pd(a2 + k + 4), xb, t2);
+            t3 = _mm256_fmadd_pd(_mm256_loadu_pd(a3 + k + 4), xb, t3);
+        }
+        for (; k + 4 <= cols; k += 4) {
+            __m256d xv = _mm256_loadu_pd(x + k);
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + k), xv, s0);
+            s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a1 + k), xv, s1);
+            s2 = _mm256_fmadd_pd(_mm256_loadu_pd(a2 + k), xv, s2);
+            s3 = _mm256_fmadd_pd(_mm256_loadu_pd(a3 + k), xv, s3);
+        }
+        s0 = _mm256_add_pd(s0, t0); s1 = _mm256_add_pd(s1, t1);
+        s2 = _mm256_add_pd(s2, t2); s3 = _mm256_add_pd(s3, t3);
+        double r0 = gemv_hsum(s0), r1 = gemv_hsum(s1), r2 = gemv_hsum(s2), r3 = gemv_hsum(s3);
+        for (; k < cols; k++) {
+            double xv = x[k];
+            r0 += a0[k] * xv; r1 += a1[k] * xv; r2 += a2[k] * xv; r3 += a3[k] * xv;
+        }
+        y[i + 0] = r0; y[i + 1] = r1; y[i + 2] = r2; y[i + 3] = r3;
+    }
+    for (; i < rows; i++) {
+        const double *a0 = a + i * cols;
+        __m256d s0 = _mm256_setzero_pd();
+        for (k = 0; k + 4 <= cols; k += 4)
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + k), _mm256_loadu_pd(x + k), s0);
+        double r0 = gemv_hsum(s0);
+        for (; k < cols; k++) r0 += a0[k] * x[k];
+        y[i] = r0;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void gemv_avx2_fma(double *__restrict y, const double *__restrict a,
+                             const double *__restrict x, size_t rows, size_t cols) {
+    if (cols & 3) { gemv_avx2_fma_v0(y, a, x, rows, cols); return; }
+    size_t i = 0, k;
+    size_t head = ((32u - ((uintptr_t)a & 31u)) & 31u) / 8u;
+    if (head > cols) head = 0;
+    for (; i + 4 <= rows; i += 4) {
+        const double *a0 = a + (i + 0) * cols, *a1 = a + (i + 1) * cols;
+        const double *a2 = a + (i + 2) * cols, *a3 = a + (i + 3) * cols;
+        __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+        __m256d t0 = s0, t1 = s0, t2 = s0, t3 = s0;
+        double h0 = 0.0, h1 = 0.0, h2 = 0.0, h3 = 0.0;
+        for (k = 0; k < head; k++) {
+            double xv = x[k];
+            h0 += a0[k] * xv; h1 += a1[k] * xv; h2 += a2[k] * xv; h3 += a3[k] * xv;
+        }
+        for (; k + 16 <= cols; k += 16) {
+            /* gbench: explicit prefetches cost ~2% here; the 4 row streams are
+             * picked up by the hardware prefetcher. */
+            __m256d xa = _mm256_loadu_pd(x + k), xb = _mm256_loadu_pd(x + k + 4);
+            __m256d xc = _mm256_loadu_pd(x + k + 8), xd = _mm256_loadu_pd(x + k + 12);
+            s0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k), xa, s0);
+            s1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k), xa, s1);
+            s2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k), xa, s2);
+            s3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k), xa, s3);
+            t0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k + 4), xb, t0);
+            t1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k + 4), xb, t1);
+            t2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k + 4), xb, t2);
+            t3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k + 4), xb, t3);
+            s0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k + 8), xc, s0);
+            s1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k + 8), xc, s1);
+            s2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k + 8), xc, s2);
+            s3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k + 8), xc, s3);
+            t0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k + 12), xd, t0);
+            t1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k + 12), xd, t1);
+            t2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k + 12), xd, t2);
+            t3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k + 12), xd, t3);
+        }
+        for (; k + 8 <= cols; k += 8) {
+            __m256d xa = _mm256_loadu_pd(x + k), xb = _mm256_loadu_pd(x + k + 4);
+            s0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k), xa, s0);
+            s1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k), xa, s1);
+            s2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k), xa, s2);
+            s3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k), xa, s3);
+            t0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k + 4), xb, t0);
+            t1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k + 4), xb, t1);
+            t2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k + 4), xb, t2);
+            t3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k + 4), xb, t3);
+        }
+        for (; k + 4 <= cols; k += 4) {
+            __m256d xv = _mm256_loadu_pd(x + k);
+            s0 = _mm256_fmadd_pd(_mm256_load_pd(a0 + k), xv, s0);
+            s1 = _mm256_fmadd_pd(_mm256_load_pd(a1 + k), xv, s1);
+            s2 = _mm256_fmadd_pd(_mm256_load_pd(a2 + k), xv, s2);
+            s3 = _mm256_fmadd_pd(_mm256_load_pd(a3 + k), xv, s3);
+        }
+        s0 = _mm256_add_pd(s0, t0); s1 = _mm256_add_pd(s1, t1);
+        s2 = _mm256_add_pd(s2, t2); s3 = _mm256_add_pd(s3, t3);
+        double r0 = gemv_hsum(s0) + h0, r1 = gemv_hsum(s1) + h1;
+        double r2 = gemv_hsum(s2) + h2, r3 = gemv_hsum(s3) + h3;
+        for (; k < cols; k++) {
+            double xv = x[k];
+            r0 += a0[k] * xv; r1 += a1[k] * xv; r2 += a2[k] * xv; r3 += a3[k] * xv;
+        }
+        y[i + 0] = r0; y[i + 1] = r1; y[i + 2] = r2; y[i + 3] = r3;
+    }
+    for (; i < rows; i++) {
+        const double *a0 = a + i * cols;
+        __m256d s0 = _mm256_setzero_pd();
+        for (k = 0; k + 4 <= cols; k += 4)
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a0 + k), _mm256_loadu_pd(x + k), s0);
+        double r0 = gemv_hsum(s0);
+        for (; k < cols; k++) r0 += a0[k] * x[k];
+        y[i] = r0;
+    }
+}
+
+
+
+/* Scalar remainders of an (ic, jc) block: rows below mfull for the kernel
+ * columns [0, nvec), then columns [nvec, ncb) for all rows.  k ascending. */
+static void mm_tail_scalar(double *__restrict c, const double *__restrict a, const double *__restrict b,
+                           size_t inner, size_t cols, size_t ic, size_t mcb, size_t jc,
+                           size_t pc, size_t kcb, size_t mfull, size_t nvec, size_t ncb) {
     size_t i, j, k;
     for (i = mfull; i < mcb; i++) {
         double *ci = c + (ic + i) * cols + jc;
         const double *ai = a + (ic + i) * inner + pc;
-        for (j = 0; j < nfull; j++) {
+        for (j = 0; j < nvec; j++) {
             double s = ci[j];
             for (k = 0; k < kcb; k++) s += ai[k] * b[(pc + k) * cols + jc + j];
             ci[j] = s;
         }
     }
-    for (j = nfull; j < ncb; j++) {
+    for (j = nvec; j < ncb; j++) {
         size_t gj = jc + j;
         for (i = 0; i < mcb; i++) {
             double *cp = c + (ic + i) * cols + gj;
@@ -1419,71 +2085,354 @@ static void matmul_avx2(double *__restrict c, const double *__restrict a,
                         const double *__restrict b, size_t rows, size_t inner, size_t cols,
                         double *ap, double *bp) {
     if (rows == 0 || inner == 0 || cols == 0) return;
-
     int own = 0;
     if (!ap || !bp) {
-        double *a2 = (double *)malloc((size_t)MM_MC * MM_KC * sizeof(double));
-        double *b2 = (double *)malloc((size_t)MM_NC * MM_KC * sizeof(double));
-        if (!a2 || !b2) { free(a2); free(b2); matmul_scalar(c, a, b, rows, inner, cols); return; }
+        double *a2 = mm_alloc_aligned((size_t)MM_MC * MM_KC);
+        double *b2 = mm_alloc_aligned((size_t)MM_NC * MM_KC);
+        if (!a2 || !b2) { mm_free_aligned(a2); mm_free_aligned(b2); matmul_scalar(c, a, b, rows, inner, cols); return; }
         ap = a2; bp = b2; own = 1;
     }
-    size_t jc, pc, ic, jr, ir;
+    size_t jc, pc, ic, ir;
     for (jc = 0; jc < cols; jc += MM_NC) {
         size_t ncb = cols - jc < MM_NC ? cols - jc : MM_NC;
-        size_t nfull = (ncb / MM_NR) * MM_NR;
+        size_t n12 = (ncb / MM_NR) * MM_NR;
+        size_t rem = ncb - n12;
+        size_t t8 = rem >= 8 ? 8 : 0;
+        size_t t4 = (rem - t8) >= 4 ? 4 : 0;
+        size_t nvec = n12 + t8 + t4;
         for (pc = 0; pc < inner; pc += MM_KC) {
             size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
-            if (nfull) mm_pack_b(bp, b + pc * cols + jc, cols, kcb, nfull);
+            if (n12) mm_pack_b12(bp, b + pc * cols + jc, cols, kcb, n12 / MM_NR);
+            if (t8) mm_pack_bn(bp + n12 * kcb, b + pc * cols + jc + n12, cols, kcb, 8);
+            if (t4) mm_pack_bn(bp + (n12 + t8) * kcb, b + pc * cols + jc + n12 + t8, cols, kcb, 4);
             for (ic = 0; ic < rows; ic += MM_MC) {
                 size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
                 size_t mfull = (mcb / MM_MR) * MM_MR;
-                if (mfull && nfull) mm_pack_a(ap, a + ic * inner + pc, inner, mfull, kcb);
-                for (jr = 0; jr < nfull; jr += MM_NR)
-                    for (ir = 0; ir < mfull; ir += MM_MR)
-                        mm_kernel4x8(c + (ic + ir) * cols + jc + jr, cols,
-                                     ap + ir * kcb, bp + jr * kcb, kcb);
-                if (mfull < mcb || nfull < ncb)
-                    mm_tails(c, a, b, inner, cols, ic, mcb, jc, ncb, pc, kcb, mfull, nfull);
+                if (mfull) {
+                    mm_pack_a(ap, a + ic * inner + pc, inner, mfull, kcb);
+                    if (n12)
+                        mm_panel4x12(c + ic * cols + jc, cols, ap, bp, mfull, n12, kcb, kcb);
+                    if (t8)
+                        for (ir = 0; ir < mfull; ir += MM_MR)
+                            mm_kernel4x8(c + (ic + ir) * cols + jc + n12, cols,
+                                         ap + ir * kcb, bp + n12 * kcb, kcb);
+                    if (t4)
+                        for (ir = 0; ir < mfull; ir += MM_MR)
+                            mm_kernel4x4(c + (ic + ir) * cols + jc + n12 + t8, cols,
+                                         ap + ir * kcb, bp + (n12 + t8) * kcb, kcb);
+                }
+                if (mfull < mcb || nvec < ncb)
+                    mm_tail_scalar(c, a, b, inner, cols, ic, mcb, jc, pc, kcb, mfull, nvec, ncb);
             }
         }
     }
-    if (own) { free(ap); free(bp); }
+    if (own) { mm_free_aligned(ap); mm_free_aligned(bp); }
 }
 
 __attribute__((target("avx2,fma")))
 static void matmul_avx2_fma(double *__restrict c, const double *__restrict a,
                             const double *__restrict b, size_t rows, size_t inner, size_t cols,
-                            double *ap, double *bp) {
+                            double *ap, double *bp, int init) {
     if (rows == 0 || inner == 0 || cols == 0) return;
-
     int own = 0;
     if (!ap || !bp) {
-        double *a2 = (double *)malloc((size_t)MM_MC * MM_KC * sizeof(double));
-        double *b2 = (double *)malloc((size_t)MM_NC * MM_KC * sizeof(double));
-        if (!a2 || !b2) { free(a2); free(b2); matmul_scalar(c, a, b, rows, inner, cols); return; }
+        double *a2 = mm_alloc_aligned((size_t)MM_MC * MM_KC);
+        double *b2 = mm_alloc_aligned((size_t)MM_NC * MM_KC);
+        if (!a2 || !b2) {
+            mm_free_aligned(a2); mm_free_aligned(b2);
+            if (init) memset(c, 0, rows * cols * sizeof(double));
+            matmul_scalar(c, a, b, rows, inner, cols);
+            return;
+        }
         ap = a2; bp = b2; own = 1;
     }
-    size_t jc, pc, ic, jr, ir;
+    size_t jc, pc, ic, ir;
     for (jc = 0; jc < cols; jc += MM_NC) {
         size_t ncb = cols - jc < MM_NC ? cols - jc : MM_NC;
-        size_t nfull = (ncb / MM_NR) * MM_NR;
+        size_t n12 = (ncb / MM_NR) * MM_NR;
+        size_t rem = ncb - n12;
+        size_t t8 = rem >= 8 ? 8 : 0;
+        size_t t4 = (rem - t8) >= 4 ? 4 : 0;
+        size_t nvec = n12 + t8 + t4;
         for (pc = 0; pc < inner; pc += MM_KC) {
             size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
-            if (nfull) mm_pack_b(bp, b + pc * cols + jc, cols, kcb, nfull);
+            int pinit = init && pc == 0;
+            if (pinit && n12 < ncb) {
+                /* v23: C comes from malloc (not calloc); the 4x12 tiles are
+                 * overwritten from zero accumulators, so only the 4x8/4x4
+                 * column tail and the scalar remainders need zeroing. */
+                size_t rr;
+                for (rr = 0; rr < rows; rr++)
+                    memset(c + rr * cols + jc + n12, 0, (ncb - n12) * sizeof(double));
+            }
+            if (n12) mm_pack_b12(bp, b + pc * cols + jc, cols, kcb, n12 / MM_NR);
+            if (t8) mm_pack_bn(bp + n12 * kcb, b + pc * cols + jc + n12, cols, kcb, 8);
+            if (t4) mm_pack_bn(bp + (n12 + t8) * kcb, b + pc * cols + jc + n12 + t8, cols, kcb, 4);
             for (ic = 0; ic < rows; ic += MM_MC) {
                 size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
                 size_t mfull = (mcb / MM_MR) * MM_MR;
-                if (mfull && nfull) mm_pack_a(ap, a + ic * inner + pc, inner, mfull, kcb);
-                for (jr = 0; jr < nfull; jr += MM_NR)
-                    for (ir = 0; ir < mfull; ir += MM_MR)
-                        mm_kernel4x8_fma(c + (ic + ir) * cols + jc + jr, cols,
-                                         ap + ir * kcb, bp + jr * kcb, kcb);
-                if (mfull < mcb || nfull < ncb)
-                    mm_tails(c, a, b, inner, cols, ic, mcb, jc, ncb, pc, kcb, mfull, nfull);
+                if (pinit && mfull < mcb) {
+                    size_t rr;
+                    for (rr = mfull; rr < mcb; rr++)
+                        memset(c + (ic + rr) * cols + jc, 0, ncb * sizeof(double));
+                }
+                if (mfull) {
+                    mm_pack_a(ap, a + ic * inner + pc, inner, mfull, kcb);
+                    if (n12)
+                        mm_panel4x12_fma(c + ic * cols + jc, cols, ap, bp, mfull, n12, kcb, kcb, pinit);
+                    if (t8)
+                        for (ir = 0; ir < mfull; ir += MM_MR)
+                            mm_kernel4x8_fma(c + (ic + ir) * cols + jc + n12, cols,
+                                             ap + ir * kcb, bp + n12 * kcb, kcb);
+                    if (t4)
+                        for (ir = 0; ir < mfull; ir += MM_MR)
+                            mm_kernel4x4_fma(c + (ic + ir) * cols + jc + n12 + t8, cols,
+                                             ap + ir * kcb, bp + (n12 + t8) * kcb, kcb);
+                }
+                if (mfull < mcb || nvec < ncb)
+                    mm_tail_scalar(c, a, b, inner, cols, ic, mcb, jc, pc, kcb, mfull, nvec, ncb);
             }
         }
     }
-    if (own) { free(ap); free(bp); }
+    if (own) { mm_free_aligned(ap); mm_free_aligned(bp); }
+}
+
+/* v23: FMA GEMM against a B matrix packed once for the whole call by the main
+ * thread: strips of 12 columns are laid out [strip][k=0..inner)[12], the 8/4
+ * column tails follow after them.  Every worker reads the same packed buffer
+ * (read-only), so the per-worker 1 MB bp scratch and the 6x redundant packing
+ * of B are gone; only A is packed per worker (its own row band).
+ * Column loop order: k blocks outer, then MC row blocks; each MC block packs
+ * A and runs the whole column width in one panel call. */
+static void mm_bpack_icpc(double *__restrict c, const double *__restrict a,
+                          const double *__restrict b, size_t inner, size_t cols,
+                          const double *__restrict bpack, double *ap,
+                          size_t ic, size_t mcb, size_t mfull,
+                          size_t pc, size_t kcb, int pinit,
+                          size_t n12, size_t t8, size_t t4, size_t nvec) {
+    size_t ir;
+    if (pinit && mfull < mcb) {
+        size_t rr;
+        for (rr = mfull; rr < mcb; rr++)
+            memset(c + (ic + rr) * cols, 0, cols * sizeof(double));
+    }
+    if (mfull) {
+        /* v23: A is read straight from its rows when the row stride is
+         * not a multiple of 4 KB — the A panel packing is pure overhead then
+         * (measured +2% at 256x256).  With a 4 KB stride (inner = 512, 1024)
+         * the four rows of a tile land in the same L1 set as each other and
+         * as the C rows, and the direct kernel measured 2.7% slower than the
+         * packed one, so those sizes keep packing A into the contiguous
+         * [k][4] panel. */
+        int a_direct = (inner % 512) != 0 || ap == NULL;
+        const double *ab = a + ic * inner + pc;
+        if (a_direct) {
+            if (n12)
+                mm_panel4x12_fma_direct(c + ic * cols, cols, ab, inner, bpack + pc * 12,
+                                        mfull, n12, kcb, inner, pinit);
+            if (t8) {
+                const double *b8 = bpack + n12 * inner + pc * 8;
+                for (ir = 0; ir < mfull; ir += MM_MR)
+                    mm_kernel4x8_fma_direct(c + (ic + ir) * cols + n12, cols,
+                                            ab + ir * inner, inner, b8, kcb);
+            }
+            if (t4) {
+                const double *b4 = bpack + n12 * inner + t8 * inner + pc * 4;
+                for (ir = 0; ir < mfull; ir += MM_MR)
+                    mm_kernel4x4_fma_direct(c + (ic + ir) * cols + n12 + t8, cols,
+                                            ab + ir * inner, inner, b4, kcb);
+            }
+        } else {
+            mm_pack_a(ap, ab, inner, mfull, kcb);
+            if (n12)
+                mm_panel4x12_fma(c + ic * cols, cols, ap, bpack + pc * 12, mfull, n12, kcb, inner, pinit);
+            if (t8) {
+                const double *b8 = bpack + n12 * inner + pc * 8;
+                for (ir = 0; ir < mfull; ir += MM_MR)
+                    mm_kernel4x8_fma(c + (ic + ir) * cols + n12, cols, ap + ir * kcb, b8, kcb);
+            }
+            if (t4) {
+                const double *b4 = bpack + n12 * inner + t8 * inner + pc * 4;
+                for (ir = 0; ir < mfull; ir += MM_MR)
+                    mm_kernel4x4_fma(c + (ic + ir) * cols + n12 + t8, cols, ap + ir * kcb, b4, kcb);
+            }
+        }
+    }
+    if (mfull < mcb || nvec < cols)
+        mm_tail_scalar(c, a, b, inner, cols, ic, mcb, 0, pc, kcb, mfull, nvec, cols);
+}
+
+/* Column-blocked GEMM for a large B (cols*inner >= 64K, e.g. 256^3 and up).
+ * With the full width in one pass the 8 MB packed B and the 8 MB C both stream
+ * through the 9 MB L3 and every row block refetches B and reloads C between KC
+ * blocks (measured ~25% slower than OpenBLAS at 1024).  Blocking columns to
+ * NC=204 (17 strips) makes the packed B panel and the C panel L3-resident
+ * across the row blocks.  Each (nc x kc) B tile is packed just before it is
+ * used and every row block consumes it while it is still cache-resident; the
+ * kbench harness A/B measured nc=204, mc=16, kc=512 as the best combination.
+ * A is read straight from its rows (packing A measured slower).  The < 12
+ * column tail is computed inside the last panel's k loop so A is not re-read
+ * for it.  Per-element k order is unchanged (pc ascending, k ascending inside
+ * the kernel) -> bit-identical. */
+#define MM_NC_LARGE 204
+#define MM_NC_MC 16
+
+static size_t mm_kc_override(void) {
+    static int cached = -1;
+    static size_t width = 0;
+    if (cached < 0) {
+        const char *e = getenv("COSMIC_MM_KC");
+        cached = 0;
+        if (e && *e) {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            if (end && !*end && v >= 32 && v <= 4096) { width = (size_t)v; cached = 1; }
+        }
+    }
+    return cached ? width : 0;
+}
+
+/* v23.5: pack rows [k0, k0+kc) of strips [s0, s1) into bp[(s-s0)*kc*12 + k*12].
+ * Same 32-row k blocking as mm_pack_b12_range, but with a k origin and a
+ * kc-sized strip stride, so one (nc x kc) tile can be packed into scratch,
+ * consumed by every row block while it is cache-resident, and then dropped. */
+__attribute__((target("avx2")))
+static void mm_pack_b12_tile(double *__restrict bp, const double *__restrict b,
+                             size_t ldb, size_t k0, size_t kc, size_t s0, size_t s1) {
+    size_t s, k, kb;
+    for (kb = 0; kb < kc; kb += 32) {
+        size_t kend = kb + 32 < kc ? kb + 32 : kc;
+        for (s = s0; s < s1; s++) {
+            const double *src = b + s * MM_NR + k0 * ldb;
+            double *d = bp + (s - s0) * kc * MM_NR;
+            for (k = kb; k < kend; k++) {
+                const double *r = src + k * ldb;
+                _mm256_storeu_pd(d + k * MM_NR + 0, _mm256_loadu_pd(r + 0));
+                _mm256_storeu_pd(d + k * MM_NR + 4, _mm256_loadu_pd(r + 4));
+                _mm256_storeu_pd(d + k * MM_NR + 8, _mm256_loadu_pd(r + 8));
+            }
+        }
+    }
+}
+
+static void mm_bpack_nc_direct(double *__restrict c, const double *__restrict a,
+                               const double *__restrict b, size_t rows, size_t inner, size_t cols,
+                               double *__restrict bpack, int init, size_t nc) {
+    size_t n12 = (cols / MM_NR) * MM_NR;
+    nc = (nc / MM_NR) * MM_NR;
+    if (!nc || nc > n12) nc = n12;
+    size_t kc_tile = mm_kc_override();
+    if (!kc_tile) kc_tile = MM_KC;
+    size_t rem = cols - n12;
+    size_t t8 = rem >= 8 ? 8 : 0;
+    size_t t4 = (rem - t8) >= 4 ? 4 : 0;
+    size_t ntail = t8 + t4;
+    for (size_t nc0 = 0; nc0 < n12; nc0 += nc) {
+        size_t ncb = n12 - nc0 < nc ? n12 - nc0 : nc;
+        int last = (nc0 + ncb >= n12);
+        for (size_t pc = 0; pc < inner; pc += kc_tile) {
+            size_t kcb = inner - pc < kc_tile ? inner - pc : kc_tile;
+            int pinit = init && pc == 0;
+            mm_pack_b12_tile(bpack, b + nc0, cols, pc, kcb, 0, ncb / MM_NR);
+            for (size_t ic = 0; ic < rows; ic += MM_NC_MC) {
+                size_t mcb = rows - ic < MM_NC_MC ? rows - ic : MM_NC_MC;
+                size_t mfull = (mcb / MM_MR) * MM_MR;
+                if (pinit && mfull < mcb) {
+                    size_t rr;
+                    for (rr = mfull; rr < mcb; rr++)
+                        memset(c + (ic + rr) * cols + nc0, 0, ncb * sizeof(double));
+                }
+                if (mfull) {
+                    mm_panel4x12_fma_direct(c + ic * cols + nc0, cols, a + ic * inner + pc, inner,
+                                            bpack, mfull, ncb, kcb, kcb, pinit);
+                    /* v23.5: the < 12 column tail is computed here, while this
+                     * row chunk of A is already hot from the panel kernel,
+                     * instead of a separate pass that re-read the whole A. */
+                    if (last && rem) {
+                        const double *ab = a + ic * inner + pc;
+                        size_t ir;
+                        if (t8) {
+                            const double *b8 = bpack + n12 * inner + pc * 8;
+                            for (ir = 0; ir < mfull; ir += MM_MR)
+                                mm_kernel4x8_fma_direct(c + (ic + ir) * cols + n12, cols,
+                                                        ab + ir * inner, inner, b8, kcb);
+                        }
+                        if (t4) {
+                            const double *b4 = bpack + n12 * inner + t8 * inner + pc * 4;
+                            for (ir = 0; ir < mfull; ir += MM_MR)
+                                mm_kernel4x4_fma_direct(c + (ic + ir) * cols + n12 + t8, cols,
+                                                        ab + ir * inner, inner, b4, kcb);
+                        }
+                    }
+                }
+                if (mfull < mcb) {
+                    if (last && rem) {
+                        if (pinit) {
+                            size_t rr;
+                            for (rr = mfull; rr < mcb; rr++)
+                                memset(c + (ic + rr) * cols + n12, 0, rem * sizeof(double));
+                        }
+                        mm_tail_scalar(c, a, b, inner, cols, ic, mcb, n12, pc, kcb, mfull, ntail, rem);
+                    }
+                    mm_tail_scalar(c, a, b, inner, cols, ic, mcb, nc0, pc, kcb, mfull, ncb, ncb);
+                }
+            }
+        }
+    }
+}
+
+static size_t mm_nc_override(void) {
+    static int cached = -1;
+    static size_t width = 0;
+    if (cached < 0) {
+        const char *e = getenv("COSMIC_MM_NC");
+        cached = 0;
+        if (e && *e) {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            if (end && !*end && v >= 12 && v <= 1000000) { width = (size_t)v; cached = 1; }
+        }
+    }
+    return cached ? width : 0;
+}
+
+static int mm_bpack_is_large(size_t cols, size_t inner) {
+    size_t n12 = (cols / MM_NR) * MM_NR;
+    if (!n12) return 0;
+    if (mm_nc_override() || mm_kc_override()) return 1;
+    return (size_t)cols * inner >= 65536u;
+}
+
+__attribute__((target("avx2,fma")))
+static void matmul_avx2_fma_bpack(double *__restrict c, const double *__restrict a,
+                                  const double *__restrict b, size_t rows, size_t inner, size_t cols,
+                                  const double *__restrict bpack, double *ap, int init) {
+    if (rows == 0 || inner == 0 || cols == 0) return;
+    size_t n12 = (cols / MM_NR) * MM_NR;
+    size_t rem = cols - n12;
+    size_t t8 = rem >= 8 ? 8 : 0;
+    size_t t4 = (rem - t8) >= 4 ? 4 : 0;
+    size_t nvec = n12 + t8 + t4;
+    if (mm_bpack_is_large(cols, inner)) {
+        size_t ncv = mm_nc_override();
+        mm_bpack_nc_direct(c, a, b, rows, inner, cols, (double *)bpack, init, ncv ? ncv : MM_NC_LARGE);
+        return;
+    }
+    size_t pc, ic;
+    if (init && n12 < cols) {
+        size_t rr;
+        for (rr = 0; rr < rows; rr++)
+            memset(c + rr * cols + n12, 0, (cols - n12) * sizeof(double));
+    }
+    for (pc = 0; pc < inner; pc += MM_KC) {
+        size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
+        int pinit = init && pc == 0;
+        for (ic = 0; ic < rows; ic += MM_MC) {
+            size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
+            size_t mfull = (mcb / MM_MR) * MM_MR;
+            mm_bpack_icpc(c, a, b, inner, cols, bpack, ap, ic, mcb, mfull, pc, kcb, pinit, n12, t8, t4, nvec);
+        }
+    }
 }
 #endif
 
@@ -1493,6 +2442,8 @@ static void matmul_avx2_fma(double *__restrict c, const double *__restrict a,
  * one.  The count comes from #%threads = N (0 = auto), overridden by the
  * COSMIC_THREADS environment variable. */
 static int mm_num_cpus(void) {
+    static int cached = 0;
+    if (cached > 0) return cached;
 #ifdef _WIN32
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -1502,6 +2453,7 @@ static int mm_num_cpus(void) {
 #endif
     if (n < 1) n = 1;
     if (n > 64) n = 64;
+    cached = n;
     return n;
 }
 
@@ -1599,6 +2551,10 @@ static double mm_proc_cpu_secs(void) {
 static volatile mm_atomic_t g_mm_calib_ready;
 static volatile mm_atomic_t g_mm_calib_go;
 static volatile mm_atomic_t g_mm_calib_done;
+/* v23: set when the scaling calibration finds fewer effective cores than host
+ * (the machine is loaded by other processes); the thread pool then backs off
+ * its spin waiting so the scarce cores go to the workers, not to spinners. */
+static volatile mm_atomic_t g_mm_loaded;
 
 static void mm_calib_helper(void) {
     volatile unsigned long long sink = 0x9E3779B97F4A7C15ULL;
@@ -1680,6 +2636,7 @@ static int mm_calibrate(int host) {
     if (n > host) n = host;
     const char *dbg = getenv("COSMIC_MM_DEBUG");
     if (dbg && *dbg) fprintf(stderr, "mm: calibrate host=%d E=%.2f -> %d\n", host, eff_best, n);
+    mm_atomic_store(&g_mm_loaded, n < host ? 1 : 0);
     return n;
 }
 
@@ -1690,6 +2647,16 @@ typedef struct MmJob {
     size_t rows, inner, cols;
     int mode; /* 0 = scalar, 1 = AVX2, 2 = AVX2+FMA */
     double *ap, *bp; /* v22.5: pack scratch (pool-owned, or NULL = allocate) */
+    const double *bpack; /* v23: B packed once for the whole call (shared by workers), or NULL */
+    int init;            /* v23: C is uninitialised (malloc); first k block overwrites it */
+    int dyn;             /* v23: workers pull row chunks from g_mm_pool.dyn_next */
+    size_t dyn_chunk;    /* rows per pulled chunk */
+    int strip_mode;      /* v23.5: workers pull 12-column strips, pack and compute them */
+    size_t strip_chunk;  /* v23.5: strips per pulled task */
+    int do_tail;         /* v23.5: this job also computes the < 12 column tail */
+    double *tail_bp;     /* v23.5: packed 8/4-column tail scratch (main thread only) */
+    int band_mode;       /* v23.5: cooperative full-width pack + row-band NC compute */
+    int tidx, nthreads;  /* v23.5: band-mode thread index / thread count */
 } MmJob;
 
 /* v22.3: persistent worker pool.  The workers are created once and reused;
@@ -1718,15 +2685,46 @@ static struct {
     volatile mm_atomic_t worker_last[63];
     volatile mm_atomic_t busy;          /* one threaded call at a time */
     volatile mm_atomic_t auto_nworkers; /* calibrated auto thread count */
+    volatile mm_atomic_t dyn_next;      /* v23: next dynamic row chunk */
+    volatile mm_atomic_t pack_next;     /* v23.5: next strip to pack (band mode) */
+    volatile mm_atomic_t pack_done;     /* v23.5: threads finished packing (band mode) */
+    volatile mm_atomic_t last_dispatch; /* v23.5: low 32 bits of rdtsc at last wake */
     int spin_limit;
+    int join_spin_limit; /* v23.5: shorter spin in mm_join so a cold pool blocks promptly */
     double *w_ap[63];                   /* per-worker pack scratch */
     double *w_bp[63];
     double *m_ap;                       /* main-caller pack scratch */
     double *m_bp;
+    double *shared_bp;                  /* v23: B packed once for all workers (threaded FMA GEMM) */
+    size_t shared_bp_cap;
+    double *bpack_ap;                   /* v23.5: A panel scratch for the 1t packed-B GEMM (MC*1024) */
 } g_mm_pool;
 
+static double *mm_alloc_aligned(size_t doubles) {
+    unsigned char *raw = (unsigned char *)malloc(doubles * sizeof(double) + 72);
+    if (!raw) return NULL;
+    uintptr_t p = ((uintptr_t)raw + sizeof(void *) + 63u) & ~(uintptr_t)63u;
+    ((void **)p)[-1] = raw;
+    return (double *)p;
+}
+
+static void mm_free_aligned(void *p) {
+    if (p) free(((void **)p)[-1]);
+}
+
 static double *mm_scratch(double **slot, size_t doubles) {
-    if (!*slot) *slot = (double *)malloc(doubles * sizeof(double));
+    if (!*slot) *slot = mm_alloc_aligned(doubles);
+    return *slot;
+}
+
+static double *mm_scratch_cap(double **slot, size_t *cap, size_t doubles) {
+    if (*cap < doubles) {
+        double *p = mm_alloc_aligned(doubles);
+        if (!p) return NULL;
+        if (*slot) mm_free_aligned(*slot);
+        *slot = p;
+        *cap = doubles;
+    }
     return *slot;
 }
 
@@ -1734,7 +2732,14 @@ static int mm_auto_threads(int host) {
     long v = mm_atomic_load(&g_mm_pool.auto_nworkers);
     if (v > 0) return (int)v;
     if (mm_atomic_cas(&g_mm_pool.auto_nworkers, 0, -1)) {
-        int n = mm_calibrate(host);
+        /* v23: auto uses every host core by default.  The v22.5 T1/Tn scaling
+         * calibration only ran once per process; on a machine with background
+         * load it could lock the process to 2-3 threads while OpenBLAS scaled
+         * back up as soon as the machine freed up (host threads measured 1.6-
+         * 2x faster at 256/512 in the windows where the calibration undershot).
+         * It is still available explicitly with COSMIC_MM_CALIBRATE=1. */
+        const char *e = getenv("COSMIC_MM_CALIBRATE");
+        int n = (e && e[0] == '1' && e[1] == 0) ? mm_calibrate(host) : host;
         const char *dbg = getenv("COSMIC_MM_DEBUG");
         if (dbg && *dbg) fprintf(stderr, "mm: auto threads=%d (host=%d)\n", n, host);
         mm_atomic_store(&g_mm_pool.auto_nworkers, n);
@@ -1744,21 +2749,215 @@ static int mm_auto_threads(int host) {
     return (int)v;
 }
 
+static unsigned long long mm_rdtsc(void);
+
 static int mm_threads(const Vm *vm, size_t rows, size_t inner, size_t cols, double min_work) {
     int req = mm_env_threads();
     if (req < 0) req = vm ? vm->threads_req : 0;
     double work = (double)rows * (double)inner * (double)cols;
     if (work < min_work) return 1;              /* too small to pay for the spawn */
     int host = mm_num_cpus();
+    /* v23: auto = every host core (see mm_auto_threads). */
     int nt = req > 0 ? req : mm_auto_threads(host);
     if (nt > host) nt = host;
     if ((size_t)nt > rows / 2) nt = (int)(rows / 2); /* keep >= 2 rows per worker */
+    /* v23.5: small workloads (GEMV) are not worth a worker wake-up: threading
+     * a 512x512 GEMV measured slower than the serial kernel even when called
+     * back-to-back (pool wake + dispatch costs more than the 5 us of
+     * per-thread work), so small calls always stay serial. */
+    if (nt > 1 && work < 3.0e6) nt = 1;
     return nt < 1 ? 1 : nt;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+/* v23.5: one 12-column strip of C = A * B.  The strip's packed B block was just
+ * written to sb + s*inner*12 by this thread, so it is L1/L2-hot; A is read
+ * straight from its rows (direct kernel) because packing A per strip would
+ * redo the full A pack for every strip.  Arithmetic per element matches the
+ * packed path: FMA over ascending k, KC blocks ascending, same tail rules. */
+static void mm_bpack_strip_fma(double *__restrict c, const double *__restrict a,
+                               const double *__restrict b, size_t rows, size_t inner, size_t cols,
+                               const double *__restrict sb, size_t s0, size_t s1, int init) {
+    size_t j0 = s0 * MM_NR;
+    size_t n12 = (s1 - s0) * MM_NR;
+    const double *bp = sb + j0 * inner;
+    size_t pc, ic;
+    for (pc = 0; pc < inner; pc += MM_KC) {
+        size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
+        int pinit = init && pc == 0;
+        for (ic = 0; ic < rows; ic += MM_MC) {
+            size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
+            size_t mfull = (mcb / MM_MR) * MM_MR;
+            if (pinit && mfull < mcb) {
+                size_t rr;
+                for (rr = mfull; rr < mcb; rr++)
+                    memset(c + (ic + rr) * cols + j0, 0, n12 * sizeof(double));
+            }
+            if (mfull)
+                mm_panel4x12_fma_direct(c + ic * cols + j0, cols,
+                                        a + ic * inner + pc, inner,
+                                        bp + pc * MM_NR, mfull, n12, kcb, inner, pinit);
+            if (mfull < mcb)
+                mm_tail_scalar(c, a, b, inner, cols, ic, mcb, j0, pc, kcb, mfull, n12, n12);
+        }
+    }
+}
+
+static void mm_tail_cols_fma(const MmJob *j) {
+    size_t cols = j->cols, inner = j->inner, rows = j->rows;
+    size_t n12 = (cols / MM_NR) * MM_NR;
+    if (n12 >= cols) return;
+    size_t rem = cols - n12;
+    size_t t8 = rem >= 8 ? 8 : 0;
+    size_t t4 = (rem - t8) >= 4 ? 4 : 0;
+    size_t nvec = n12 + t8 + t4;
+    double *tb = j->tail_bp;
+    if (t8) mm_pack_bn(tb, j->b + n12, cols, inner, 8);
+    if (t4) mm_pack_bn(tb + (t8 ? 8 * inner : 0), j->b + n12 + t8, cols, inner, 4);
+    if (j->init) {
+        size_t rr;
+        for (rr = 0; rr < rows; rr++)
+            memset(j->c + rr * cols + n12, 0, (cols - n12) * sizeof(double));
+    }
+    size_t pc, ic, ir;
+    for (pc = 0; pc < inner; pc += MM_KC) {
+        size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
+        for (ic = 0; ic < rows; ic += MM_MC) {
+            size_t mcb = rows - ic < MM_MC ? rows - ic : MM_MC;
+            size_t mfull = (mcb / MM_MR) * MM_MR;
+            if (mfull) {
+                const double *ab = j->a + ic * inner + pc;
+                if (t8) {
+                    const double *b8 = tb + pc * 8;
+                    for (ir = 0; ir < mfull; ir += MM_MR)
+                        mm_kernel4x8_fma_direct(j->c + (ic + ir) * cols + n12, cols,
+                                                ab + ir * inner, inner, b8, kcb);
+                }
+                if (t4) {
+                    const double *b4 = tb + (t8 ? 8 * inner : 0) + pc * 4;
+                    for (ir = 0; ir < mfull; ir += MM_MR)
+                        mm_kernel4x4_fma_direct(j->c + (ic + ir) * cols + n12 + t8, cols,
+                                                ab + ir * inner, inner, b4, kcb);
+                }
+            }
+            if (mfull < mcb || nvec < cols)
+                mm_tail_scalar(j->c, j->a, j->b, inner, cols, ic, mcb, n12, pc, kcb, mfull, nvec - n12, cols - n12);
+        }
+    }
+}
+
+
+/* v23.5: threaded FMA GEMM for large matrices (cols*inner >= 64K).
+ * Phase 1 packs B cooperatively into the shared full-width buffer: threads
+ * pull 12-column strips from pack_next until the strip list is exhausted; the
+ * hand-off barrier watches how many strips are packed (not how many threads
+ * arrived), so a worker that wakes late never stalls the others.
+ * Phase 2 pulls (nc-panel, 16-row chunk) tasks from a shared counter: every
+ * task walks the same nc=204 panel / kc=512 layout as the 1t path, reading B
+ * straight from the shared packed buffer, so each panel's 835 KB k-tile is
+ * L3-resident and shared by all threads and A is read once per panel.  No
+ * static bands: whoever is scheduled keeps pulling chunks, so a preempted
+ * worker only delays its own last chunk. */
+static int mm_prof_on(void);
+static unsigned long long mm_rdtsc(void);
+
+static void mm_band_tasks(const MmJob *j) {
+    size_t cols = j->cols, inner = j->inner, rows = j->rows;
+    size_t n12 = (cols / MM_NR) * MM_NR;
+    size_t strips = n12 / MM_NR;
+    size_t rem = cols - n12;
+    double *sb = (double *)j->bpack;
+    if (strips) {
+        for (;;) {
+            long s = mm_atomic_inc(&g_mm_pool.pack_next) - 1;
+            if ((size_t)s >= strips) break;
+            mm_pack_b12_range(sb, j->b, cols, inner, (size_t)s, (size_t)s + 1);
+            mm_atomic_inc(&g_mm_pool.pack_done);
+        }
+        while ((size_t)mm_atomic_load(&g_mm_pool.pack_done) < strips) mm_cpu_pause();
+    }
+    size_t nc = MM_NC_LARGE;
+    if (nc > n12) nc = n12;
+    size_t npanels = nc ? (n12 + nc - 1) / nc : 0;
+    size_t nchunks = (rows + MM_NC_MC - 1) / MM_NC_MC;
+    size_t ntasks = npanels * nchunks;
+    if (ntasks) {
+        for (;;) {
+            long tidx = mm_atomic_inc(&g_mm_pool.dyn_next) - 1;
+            if ((size_t)tidx >= ntasks) break;
+            size_t panel = (size_t)tidx / nchunks;
+            size_t chunk = (size_t)tidx % nchunks;
+            size_t nc0 = panel * nc;
+            size_t ncb = n12 - nc0 < nc ? n12 - nc0 : nc;
+            size_t ic = chunk * MM_NC_MC;
+            size_t mcb = rows - ic < MM_NC_MC ? rows - ic : MM_NC_MC;
+            size_t mfull = (mcb / MM_MR) * MM_MR;
+            double *c = j->c + ic * cols;
+            const double *a = j->a + ic * inner;
+            for (size_t pc = 0; pc < inner; pc += MM_KC) {
+                size_t kcb = inner - pc < MM_KC ? inner - pc : MM_KC;
+                int pinit = j->init && pc == 0;
+                if (pinit && mfull < mcb) {
+                    size_t rr;
+                    for (rr = mfull; rr < mcb; rr++)
+                        memset(c + rr * cols + nc0, 0, ncb * sizeof(double));
+                }
+                if (mfull)
+                    mm_panel4x12_fma_direct(c + nc0, cols, a + pc, inner,
+                                            sb + nc0 * inner + pc * MM_NR, mfull, ncb, kcb, inner, pinit);
+                if (mfull < mcb)
+                    mm_tail_scalar(c, a, j->b, inner, cols, ic, mcb, nc0, pc, kcb, mfull, ncb, ncb);
+            }
+        }
+    }
+    if (j->do_tail && rem && j->tail_bp) mm_tail_cols_fma(j);
+}
+
+static void mm_strip_tasks(const MmJob *j) {
+    size_t sc = j->strip_chunk ? j->strip_chunk : 1;
+    size_t strips = j->cols / MM_NR;
+    size_t ntasks = (strips + sc - 1) / sc;
+    for (;;) {
+        long idx = mm_atomic_inc(&g_mm_pool.dyn_next) - 1;
+        if ((size_t)idx >= ntasks) break;
+        size_t s0 = (size_t)idx * sc;
+        size_t s1 = s0 + sc < strips ? s0 + sc : strips;
+        mm_pack_b12_range((double *)j->bpack, j->b, j->cols, j->inner, s0, s1);
+        mm_bpack_strip_fma(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->bpack, s0, s1, j->init);
+    }
+    if (j->do_tail) mm_tail_cols_fma(j);
+}
+#endif
+
 static void mm_run_band(const MmJob *j) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (j->mode == 2) { matmul_avx2_fma(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->ap, j->bp); return; }
+    if (j->band_mode && j->nthreads > 0) { mm_band_tasks(j); return; }
+    if (j->strip_mode) { mm_strip_tasks(j); return; }
+    if (j->dyn) {
+        /* v23: dynamic row chunks for the FMA GEMM.  A static band per worker
+         * makes the call wait for the slowest worker; on a loaded machine one
+         * preempted worker stalled the whole GEMM (auto dgemm swung 4x between
+         * runs).  With chunks of one MC panel whoever is scheduled keeps
+         * pulling work, so a starved worker only delays its last chunk.
+         * (GEMV stays static: its whole call is shorter than a chunk pull and
+         * the atomic ping-pong cost more than the balance it bought.) */
+        size_t chunk = j->dyn_chunk ? j->dyn_chunk : MM_MC;
+        for (;;) {
+            long idx = mm_atomic_inc(&g_mm_pool.dyn_next) - 1;
+            size_t start = (size_t)idx * chunk;
+            if (start >= j->rows) break;
+            size_t n = j->rows - start < chunk ? j->rows - start : chunk;
+            matmul_avx2_fma_bpack(j->c + start * j->cols, j->a + start * j->inner, j->b, n,
+                                  j->inner, j->cols, j->bpack, j->ap, j->init);
+        }
+        return;
+    }
+    if (j->mode == 3) { gemv_avx2_fma(j->c, j->a, j->b, j->rows, j->inner); return; }
+    if (j->mode == 2) {
+        if (j->bpack) matmul_avx2_fma_bpack(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->bpack, j->ap, j->init);
+        else matmul_avx2_fma(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->ap, j->bp, j->init);
+        return;
+    }
     if (j->mode == 1) { matmul_avx2(j->c, j->a, j->b, j->rows, j->inner, j->cols, j->ap, j->bp); return; }
 #endif
     matmul_scalar(j->c, j->a, j->b, j->rows, j->inner, j->cols);
@@ -1854,14 +3053,24 @@ static void mm_pool_init(void) {
     pthread_cond_init(&g_mm_pool.cv, NULL);
     pthread_cond_init(&g_mm_pool.cv_done, NULL);
 #endif
+    /* v23.5: a short spin keeps warm workers ready for back-to-back calls,
+     * but must stay small: on a machine whose cores are shared with other
+     * work, spinning workers (and a spinning main thread) steal scheduling
+     * slots from the thread doing the arithmetic - 200k spins measured 4x
+     * slower than 0 in that situation, while 2048 is the safe middle
+     * (idle-machine hand-over through the spin loop, fast parking under
+     * load).  COSMIC_MM_SPIN overrides it; 0 = park immediately. */
     int spin = 2048;
     const char *e = getenv("COSMIC_MM_SPIN");
     if (e && *e) {
         char *end = NULL;
         long v = strtol(e, &end, 10);
         if (end && !*end && v >= 0 && v <= 1000000) spin = (int)v;
+    } else if (mm_atomic_load(&g_mm_loaded)) {
+        spin = 64;
     }
     g_mm_pool.spin_limit = spin;
+    g_mm_pool.join_spin_limit = spin < 256 ? spin : 256;
     g_mm_pool.inited = 1;
 }
 
@@ -1881,12 +3090,217 @@ static int mm_pool_ensure(int want) {
     return g_mm_pool.nworkers >= want;
 }
 
+static unsigned long long mm_rdtsc(void);
+
+static int mm_prof_on(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("COSMIC_MM_PROF");
+        cached = (e && *e) ? 1 : 0;
+    }
+    return cached;
+}
+
+static void mm_wake(int nt) {
+#ifdef _WIN32
+    EnterCriticalSection(&g_mm_pool.cs);
+    mm_atomic_store(&g_mm_pool.pending, nt - 1);
+    mm_atomic_store(&g_mm_pool.last_dispatch, (long)(uint32_t)mm_rdtsc());
+    mm_atomic_store(&g_mm_pool.gen, mm_atomic_load(&g_mm_pool.gen) + 1);
+    WakeAllConditionVariable(&g_mm_pool.cv);
+    LeaveCriticalSection(&g_mm_pool.cs);
+#else
+    pthread_mutex_lock(&g_mm_pool.mu);
+    mm_atomic_store(&g_mm_pool.pending, nt - 1);
+    mm_atomic_store(&g_mm_pool.last_dispatch, (long)(uint32_t)mm_rdtsc());
+    mm_atomic_store(&g_mm_pool.gen, mm_atomic_load(&g_mm_pool.gen) + 1);
+    pthread_cond_broadcast(&g_mm_pool.cv);
+    pthread_mutex_unlock(&g_mm_pool.mu);
+#endif
+}
+
+static void mm_join(void) {
+#ifdef _WIN32
+    long spins = 0;
+    while (mm_atomic_load(&g_mm_pool.pending) > 0) {
+        if (spins < g_mm_pool.join_spin_limit) { spins++; mm_cpu_pause(); continue; }
+        EnterCriticalSection(&g_mm_pool.cs);
+        while (mm_atomic_load(&g_mm_pool.pending) > 0)
+            SleepConditionVariableCS(&g_mm_pool.cv_done, &g_mm_pool.cs, INFINITE);
+        LeaveCriticalSection(&g_mm_pool.cs);
+        break;
+    }
+#else
+    long spins = 0;
+    while (mm_atomic_load(&g_mm_pool.pending) > 0) {
+        if (spins < g_mm_pool.join_spin_limit) { spins++; mm_cpu_pause(); continue; }
+        pthread_mutex_lock(&g_mm_pool.mu);
+        while (mm_atomic_load(&g_mm_pool.pending) > 0)
+            pthread_cond_wait(&g_mm_pool.cv_done, &g_mm_pool.mu);
+        pthread_mutex_unlock(&g_mm_pool.mu);
+        break;
+    }
+#endif
+}
+
+static void mm_dispatch(MmJob *main_job, int nt) {
+    mm_wake(nt);
+    mm_run_band(main_job);
+    mm_join();
+}
+
+/* v23: FMA GEMM with one packed copy of B (full width [strip][k][12]).
+ * The caller holds busy.  Large-B shapes take the band path (mm_band_tasks):
+ * strips of B are packed cooperatively (pack_next/pack_done) and the compute
+ * pulls (NC panel, 16-row chunk) tasks from a shared counter, so a late
+ * worker never blocks the others and a starved core only delays its last
+ * chunk.  Smaller shapes pull 12-column strips and pack/compute them
+ * per thread.  A single-thread call packs only what the chosen 1t path needs. */
+static void mm_run_shared_fma(MmJob *base, int nt) {
+    const int prof = mm_prof_on();
+    unsigned long long pt0 = prof ? mm_rdtsc() : 0;
+    size_t cols = base->cols, inner = base->inner;
+    size_t n12 = (cols / MM_NR) * MM_NR;
+    size_t strips = n12 / MM_NR;
+    size_t rem = cols - n12;
+    size_t t8 = rem >= 8 ? 8 : 0;
+    size_t t4 = (rem - t8) >= 4 ? 4 : 0;
+    size_t need = n12 * inner + (t8 ? 8 * inner : 0) + (t4 ? 4 * inner : 0);
+    double *sb = mm_scratch_cap(&g_mm_pool.shared_bp, &g_mm_pool.shared_bp_cap, need);
+    if (!sb) { mm_run_band(base); mm_atomic_store(&g_mm_pool.busy, 0); return; }
+    if (nt <= 1) {
+        /* single-thread FMA.  The large-B path (mm_bpack_is_large) packs each
+         * NC panel just before using it, so the full-width strip pack is
+         * skipped there; the < 12 tail columns are still packed here. */
+        if (n12 && !mm_bpack_is_large(cols, inner)) mm_pack_b12(sb, base->b, cols, inner, strips);
+        if (t8) mm_pack_bn(sb + n12 * inner, base->b + n12, cols, inner, 8);
+        if (t4) mm_pack_bn(sb + n12 * inner + t8 * inner, base->b + n12 + t8, cols, inner, 4);
+        unsigned long long pt1 = prof ? mm_rdtsc() : 0;
+        MmJob job = *base;
+        job.bpack = sb;
+        job.band_mode = 0;
+        job.strip_mode = 0;
+        job.ap = mm_scratch(&g_mm_pool.bpack_ap, (size_t)MM_MC * 1024);
+        mm_run_band(&job);
+        if (prof) {
+            unsigned long long pt2 = mm_rdtsc();
+            fprintf(stderr, "mmprof bpack1 nt=1 pack=%llu compute=%llu total=%llu (total %.4f ns/op)\n",
+                    pt1 - pt0, pt2 - pt1, pt2 - pt0,
+                    (double)(pt2 - pt0) * 1000.0 / 2904.0 / ((double)base->rows * (double)base->inner * (double)base->cols));
+        }
+        mm_atomic_store(&g_mm_pool.busy, 0);
+        return;
+    }
+    if (mm_bpack_is_large(cols, inner)) {
+        /* v23.5: cooperative pack + row-band NC compute (see mm_band_tasks). */
+        mm_atomic_store(&g_mm_pool.pack_next, 0);
+        mm_atomic_store(&g_mm_pool.pack_done, 0);
+        mm_atomic_store(&g_mm_pool.dyn_next, 0);
+        MmJob main_job = *base;
+        main_job.bpack = sb;
+        main_job.strip_mode = 0;
+        main_job.band_mode = 1;
+        main_job.tidx = 0;
+        main_job.nthreads = nt;
+        main_job.do_tail = (n12 < cols) ? 1 : 0;
+        main_job.tail_bp = (t8 || t4) ? mm_scratch(&g_mm_pool.m_bp, (t8 ? 8 * inner : 0) + (t4 ? 4 * inner : 0)) : NULL;
+        for (int t = 1; t < nt; t++) {
+            MmJob job = *base;
+            job.bpack = sb;
+            job.strip_mode = 0;
+            job.band_mode = 1;
+            job.tidx = t;
+            job.nthreads = nt;
+            job.do_tail = 0;
+            job.tail_bp = NULL;
+            g_mm_pool.jobs[t - 1] = job;
+        }
+        unsigned long long pt1b = prof ? mm_rdtsc() : 0;
+        mm_dispatch(&main_job, nt);
+        if (prof) {
+            unsigned long long pt2b = mm_rdtsc();
+            fprintf(stderr, "mmprof band nt=%d pack=%llu compute=%llu (total %.4f ns/op)\n",
+                    nt, pt1b - pt0, pt2b - pt1b,
+                    (double)(pt2b - pt0) * 1000.0 / 2904.0 / ((double)base->rows * (double)base->inner * (double)base->cols));
+        }
+        mm_atomic_store(&g_mm_pool.busy, 0);
+        return;
+    }
+    /* v23.5: column-strip tasks.  No serial pack and no barrier: every thread
+     * pulls the next 12-column strip, packs it into its own slice of sb and
+     * computes all rows for that strip right away.  The main thread also takes
+     * the < 12 column tail after the strips run out.  A sleeping worker never
+     * blocks the others (main can finish every strip alone). */
+    mm_atomic_store(&g_mm_pool.dyn_next, 0);
+    /* Pick strips per task to minimise the slowest thread's strip count while
+     * keeping tasks coarse enough that A is not re-read per 12 columns. */
+    size_t strip_chunk = 1, best_score = (size_t)-1;
+    for (size_t cand = 1; cand <= 6 && cand <= (strips ? strips : 1); cand++) {
+        size_t ntasks = (strips + cand - 1) / cand;
+        size_t per = ntasks ? (ntasks + (size_t)nt - 1) / (size_t)nt : 0;
+        size_t score = per * cand;
+        if (score <= best_score) { best_score = score; strip_chunk = cand; }
+    }
+    MmJob main_job = *base;
+    main_job.bpack = sb;
+    main_job.dyn = 0;
+    main_job.band_mode = 0;
+    main_job.strip_mode = 1;
+    main_job.strip_chunk = strip_chunk;
+    main_job.do_tail = (n12 < cols) ? 1 : 0;
+    main_job.tail_bp = (t8 || t4) ? mm_scratch(&g_mm_pool.m_bp, (t8 ? 8 * inner : 0) + (t4 ? 4 * inner : 0)) : NULL;
+    main_job.ap = NULL;
+    for (int t = 1; t < nt; t++) {
+        MmJob job = *base;
+        job.bpack = sb;
+        job.dyn = 0;
+        job.band_mode = 0;
+        job.strip_mode = 1;
+        job.strip_chunk = strip_chunk;
+        job.do_tail = 0;
+        job.tail_bp = NULL;
+        job.ap = NULL;
+        g_mm_pool.jobs[t - 1] = job;
+    }
+    unsigned long long pt1 = prof ? mm_rdtsc() : 0;
+    mm_dispatch(&main_job, nt);
+    if (prof) {
+        unsigned long long pt2 = mm_rdtsc();
+        fprintf(stderr, "mmprof shared nt=%d pack=%llu compute=%llu (total %.4f ns/op)\n",
+                nt, pt1 - pt0, pt2 - pt1,
+                (double)(pt2 - pt0) * 1000.0 / 2904.0 / ((double)base->rows * (double)base->inner * (double)base->cols));
+    }
+    mm_atomic_store(&g_mm_pool.busy, 0);
+}
+
 static void mm_run(MmJob *base, int nt) {
-    if (nt <= 1) { mm_run_band(base); return; }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (base->mode == 3 && nt <= 1) { /* serial GEMV: skip pool bookkeeping */
+        gemv_avx2_fma(base->c, base->a, base->b, base->rows, base->inner);
+        return;
+    }
+#endif
+    if (nt <= 1) {
+        /* v23: mode 2 takes the full-width packed-B path (persistent scratch,
+         * no per-call malloc/free and no per-NC-block re-packing of A); other
+         * modes reuse the pool's pack scratch instead of allocating per call. */
+        if (mm_atomic_cas(&g_mm_pool.busy, 0, 1)) {
+            if (base->mode == 2) { mm_run_shared_fma(base, 1); return; }
+            MmJob j = *base;
+            if (!j.ap) j.ap = mm_scratch(&g_mm_pool.m_ap, (size_t)MM_MC * MM_KC);
+            if (!j.bp) j.bp = mm_scratch(&g_mm_pool.m_bp, (size_t)MM_NC * MM_KC);
+            mm_run_band(&j);
+            mm_atomic_store(&g_mm_pool.busy, 0);
+        } else {
+            mm_run_band(base);
+        }
+        return;
+    }
     /* One threaded call at a time; a concurrent caller (e.g. a task worker)
      * runs its own band serially instead of corrupting the shared job list. */
     if (!mm_atomic_cas(&g_mm_pool.busy, 0, 1)) { mm_run_band(base); return; }
     if (!mm_pool_ensure(nt - 1)) { mm_atomic_store(&g_mm_pool.busy, 0); mm_run_band(base); return; }
+    if (base->mode == 2) { mm_run_shared_fma(base, nt); return; }
     /* v22.4: split in 4-row units so every band is a multiple of the
      * microkernel height (no scalar row tail inside the workers). */
     size_t units = (base->rows + MM_MR - 1) / MM_MR;
@@ -1910,64 +3324,71 @@ static void mm_run(MmJob *base, int nt) {
         }
         r += n;
     }
-#ifdef _WIN32
-    EnterCriticalSection(&g_mm_pool.cs);
-    mm_atomic_store(&g_mm_pool.pending, nt - 1);
-    mm_atomic_store(&g_mm_pool.gen, mm_atomic_load(&g_mm_pool.gen) + 1);
-    WakeAllConditionVariable(&g_mm_pool.cv);
-    LeaveCriticalSection(&g_mm_pool.cs);
-    mm_run_band(&main_job);
-    long spins = 0;
-    while (mm_atomic_load(&g_mm_pool.pending) > 0) {
-        if (spins < g_mm_pool.spin_limit) { spins++; mm_cpu_pause(); continue; }
-        EnterCriticalSection(&g_mm_pool.cs);
-        while (mm_atomic_load(&g_mm_pool.pending) > 0)
-            SleepConditionVariableCS(&g_mm_pool.cv_done, &g_mm_pool.cs, INFINITE);
-        LeaveCriticalSection(&g_mm_pool.cs);
-        break;
-    }
-#else
-    pthread_mutex_lock(&g_mm_pool.mu);
-    mm_atomic_store(&g_mm_pool.pending, nt - 1);
-    mm_atomic_store(&g_mm_pool.gen, mm_atomic_load(&g_mm_pool.gen) + 1);
-    pthread_cond_broadcast(&g_mm_pool.cv);
-    pthread_mutex_unlock(&g_mm_pool.mu);
-    mm_run_band(&main_job);
-    long spins = 0;
-    while (mm_atomic_load(&g_mm_pool.pending) > 0) {
-        if (spins < g_mm_pool.spin_limit) { spins++; mm_cpu_pause(); continue; }
-        pthread_mutex_lock(&g_mm_pool.mu);
-        while (mm_atomic_load(&g_mm_pool.pending) > 0)
-            pthread_cond_wait(&g_mm_pool.cv_done, &g_mm_pool.mu);
-        pthread_mutex_unlock(&g_mm_pool.mu);
-        break;
-    }
-#endif
+    mm_dispatch(&main_job, nt);
     mm_atomic_store(&g_mm_pool.busy, 0);
+}
+
+static unsigned long long mm_rdtsc(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return (unsigned long long)__rdtsc();
+#else
+    return 0ULL;
+#endif
 }
 
 static Value bi_matrix_mul(Vm *vm, Value *args, int argc) {
     if (argc != 2) vm_fail_or_warn(vm, "matrix_mul expects 2 arguments");
+    const int mm_prof = mm_prof_on();
+    unsigned long long pt0 = mm_prof ? mm_rdtsc() : 0;
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix_mul"), *b = need_matrix(vm, args, argc, 1, "matrix_mul");
     if (a->cols != b->rows) vm_fail_or_warn(vm, "matrix_mul dimensions do not match");
-    ArrayVal *r = array_new(a->rows * b->cols);
-    r->rows = a->rows; r->cols = b->cols; r->is_matrix = 1;
     MmJob job;
-    job.c = r->data;
-    job.a = a->data;
-    job.b = b->data;
+    memset(&job, 0, sizeof(job));
     job.rows = a->rows;
     job.inner = a->cols;
     job.cols = b->cols;
     job.mode = 0;
     job.ap = NULL;
     job.bp = NULL;
+    job.bpack = NULL;
+    job.init = 0;
+    job.dyn = 0;
+    job.dyn_chunk = 0;
+    job.strip_mode = 0;
+    job.strip_chunk = 0;
+    job.do_tail = 0;
+    job.tail_bp = NULL;
 #if defined(__x86_64__) || defined(_M_X64)
     int tier = cosmic_cpu_host_tier();
     if (tier >= COSMIC_CPU_V2 && a->cols >= 8 && a->rows * a->cols * b->cols >= 4096)
         job.mode = (vm->fma_allowed && tier >= COSMIC_CPU_V2A) ? 2 : 1;
 #endif
-    mm_run(&job, mm_threads(vm, a->rows, a->cols, b->cols, 4.0e6));
+    /* v23: on the FMA path C is allocated uninitialised (malloc, no memset /
+     * lazy-zero page faults) — the first k block overwrites the 4x12 tiles from
+     * zero accumulators and the caller zeroes only the edge remainders. */
+    ArrayVal *r = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
+    r->len = a->rows * b->cols;
+    r->rows = a->rows; r->cols = b->cols; r->is_matrix = 1;
+    if (job.mode == 2) {
+        r->data = (double *)gc_data_alloc((r->len ? r->len : 1) * sizeof(double), 0);
+        job.init = 1;
+    } else {
+        r->data = (double *)gc_data_alloc((r->len ? r->len : 1) * sizeof(double), 1);
+    }
+    job.c = r->data;
+    job.a = a->data;
+    job.b = b->data;
+    {
+        int nt_used = mm_threads(vm, a->rows, a->cols, b->cols, 4.0e6);
+        unsigned long long pt1 = mm_prof ? mm_rdtsc() : 0;
+        mm_run(&job, nt_used);
+        if (mm_prof) {
+            unsigned long long pt2 = mm_rdtsc();
+            fprintf(stderr, "mmprof %zux%zux%zu nt=%d mode=%d alloc=%llu run=%llu (run %.4f ns/op @2904MHz)\n",
+                    a->rows, a->cols, b->cols, nt_used, job.mode, pt1 - pt0, pt2 - pt1,
+                    (double)(pt2 - pt1) * 1000.0 / 2904.0 / ((double)a->rows * (double)a->cols * (double)b->cols));
+        }
+    }
     return v_array(r);
 }
 /* v22.4: y = M * x.  Each row is an ascending-k dot product, so the row-band
@@ -1979,8 +3400,14 @@ static Value bi_matrix_vec_mul(Vm *vm, Value *args, int argc) {
     size_t xlen = x->is_matrix ? (x->cols == 1 ? x->rows : 0) : x->len;
     if (xlen != m->cols)
         vm_fail_or_warn(vm, "matrix_vec_mul vector length does not match matrix columns");
-    ArrayVal *r = array_new(m->rows);
+    /* v23.5: the GEMV result is fully written (every row), so skip the zero
+     * fill; at 512x512 the per-call fixed cost shows up next to the ~34 us
+     * kernel time. */
+    ArrayVal *r = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
+    r->len = m->rows;
+    r->data = (double *)gc_data_alloc((r->len ? r->len : 1) * sizeof(double), 0);
     MmJob job;
+    memset(&job, 0, sizeof(job));
     job.c = r->data;
     job.a = m->data;
     job.b = x->data;
@@ -1990,9 +3417,440 @@ static Value bi_matrix_vec_mul(Vm *vm, Value *args, int argc) {
     job.mode = 0;
     job.ap = NULL;
     job.bp = NULL;
-    mm_run(&job, mm_threads(vm, m->rows, m->cols, 1, 2.0e5));
+    job.bpack = NULL;
+    job.init = 0;
+    job.dyn = 0;
+    job.dyn_chunk = 0;
+    job.strip_mode = 0;
+    job.strip_chunk = 0;
+    job.do_tail = 0;
+    job.tail_bp = NULL;
+#if defined(__x86_64__) || defined(_M_X64)
+    int tier = cosmic_cpu_host_tier();
+    if (vm->fma_allowed && tier >= COSMIC_CPU_V2A && m->cols >= 8 && m->rows * m->cols >= 4096)
+        job.mode = 3;
+#endif
+    /* v23.5: the aligned gemv kernel uses loadu for x (gbench: the per-call
+     * x copy + aligned malloc cost ~1-2% and bought nothing).  Small GEMV is
+     * bandwidth-bound; under threading the wake-up latency dwarfs the gain, so
+     * keep it serial (min_work 3e6) and let the kernel itself beat OpenBLAS. */
+    mm_run(&job, mm_threads(vm, m->rows, m->cols, 1, 3.0e6));
     return v_array(r);
 }
+/* v23.5: AVX2 helpers for the scalar double loops of the array/matrix
+ * builtins.  Elementwise ops and the row updates (a -= f*b, row /= d) do the
+ * same single IEEE operation per element as the scalar loop, so they run
+ * whenever the CPU is v2 (AVX2) -- results are bit-identical.  Reductions
+ * (dot, array_sum, Frobenius norm) sum with four vector accumulators, which
+ * changes the summation order and therefore needs #%reassoc; the fused row
+ * update (fnmadd) and the fused dot/square-sum additionally need #%fma. */
+typedef void (*kd_submul_fn)(double *__restrict, const double *__restrict, double, size_t);
+typedef void (*kd_div_fn)(double *__restrict, double, size_t);
+
+#if defined(__x86_64__) || defined(_M_X64)
+/* Always-inline horizontal sum: keeping the extraction in registers avoids
+ * the 32-byte aligned stack temp GCC would create for a by-value __m256d
+ * argument (MinGW builds with SEH unwind info assume a 32B-aligned stack for
+ * that spill while the Win64 ABI only guarantees 16B -> GP fault). */
+__attribute__((target("avx2"), always_inline))
+static inline double kd_hsum256(__m256d v) {
+    __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+    s = _mm_add_sd(s, _mm_unpackhi_pd(s, s));
+    return _mm_cvtsd_f64(s);
+}
+__attribute__((target("avx2")))
+static void kd_add_avx2(double *__restrict r, const double *__restrict a, const double *__restrict b, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        _mm256_storeu_pd(r + i, _mm256_add_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+    for (; i < n; i++) r[i] = a[i] + b[i];
+}
+__attribute__((target("avx2")))
+static void kd_sub_avx2(double *__restrict r, const double *__restrict a, const double *__restrict b, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        _mm256_storeu_pd(r + i, _mm256_sub_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+    for (; i < n; i++) r[i] = a[i] - b[i];
+}
+__attribute__((target("avx2")))
+static void kd_scale_avx2(double *__restrict r, const double *__restrict a, double k, size_t n) {
+    size_t i = 0;
+    __m256d kv = _mm256_set1_pd(k);
+    for (; i + 4 <= n; i += 4)
+        _mm256_storeu_pd(r + i, _mm256_mul_pd(_mm256_loadu_pd(a + i), kv));
+    for (; i < n; i++) r[i] = a[i] * k;
+}
+__attribute__((target("avx2")))
+static double kd_dot_avx2(const double *__restrict a, const double *__restrict b, size_t n) {
+    size_t i = 0;
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_add_pd(s0, _mm256_mul_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+        s1 = _mm256_add_pd(s1, _mm256_mul_pd(_mm256_loadu_pd(a + i + 4), _mm256_loadu_pd(b + i + 4)));
+        s2 = _mm256_add_pd(s2, _mm256_mul_pd(_mm256_loadu_pd(a + i + 8), _mm256_loadu_pd(b + i + 8)));
+        s3 = _mm256_add_pd(s3, _mm256_mul_pd(_mm256_loadu_pd(a + i + 12), _mm256_loadu_pd(b + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4)
+        s0 = _mm256_add_pd(s0, _mm256_mul_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+    double s = kd_hsum256(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+__attribute__((target("avx2,fma")))
+static double kd_dot_fma(const double *__restrict a, const double *__restrict b, size_t n) {
+    size_t i = 0;
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), s0);
+        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 4), _mm256_loadu_pd(b + i + 4), s1);
+        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 8), _mm256_loadu_pd(b + i + 8), s2);
+        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 12), _mm256_loadu_pd(b + i + 12), s3);
+    }
+    for (; i + 4 <= n; i += 4)
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), s0);
+    double s = kd_hsum256(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+__attribute__((target("avx2")))
+static double kd_sum_avx2(const double *__restrict a, size_t n) {
+    size_t i = 0;
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_add_pd(s0, _mm256_loadu_pd(a + i));
+        s1 = _mm256_add_pd(s1, _mm256_loadu_pd(a + i + 4));
+        s2 = _mm256_add_pd(s2, _mm256_loadu_pd(a + i + 8));
+        s3 = _mm256_add_pd(s3, _mm256_loadu_pd(a + i + 12));
+    }
+    for (; i + 4 <= n; i += 4) s0 = _mm256_add_pd(s0, _mm256_loadu_pd(a + i));
+    double s = kd_hsum256(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    for (; i < n; i++) s += a[i];
+    return s;
+}
+__attribute__((target("avx2")))
+static double kd_sumsq_avx2(const double *__restrict a, size_t n) {
+    size_t i = 0;
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 16 <= n; i += 16) {
+        __m256d v0 = _mm256_loadu_pd(a + i), v1 = _mm256_loadu_pd(a + i + 4);
+        __m256d v2 = _mm256_loadu_pd(a + i + 8), v3 = _mm256_loadu_pd(a + i + 12);
+        s0 = _mm256_add_pd(s0, _mm256_mul_pd(v0, v0));
+        s1 = _mm256_add_pd(s1, _mm256_mul_pd(v1, v1));
+        s2 = _mm256_add_pd(s2, _mm256_mul_pd(v2, v2));
+        s3 = _mm256_add_pd(s3, _mm256_mul_pd(v3, v3));
+    }
+    for (; i + 4 <= n; i += 4) {
+        __m256d v = _mm256_loadu_pd(a + i);
+        s0 = _mm256_add_pd(s0, _mm256_mul_pd(v, v));
+    }
+    double s = kd_hsum256(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    for (; i < n; i++) s += a[i] * a[i];
+    return s;
+}
+__attribute__((target("avx2,fma")))
+static double kd_sumsq_fma(const double *__restrict a, size_t n) {
+    size_t i = 0;
+    __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    for (; i + 16 <= n; i += 16) {
+        __m256d v0 = _mm256_loadu_pd(a + i), v1 = _mm256_loadu_pd(a + i + 4);
+        __m256d v2 = _mm256_loadu_pd(a + i + 8), v3 = _mm256_loadu_pd(a + i + 12);
+        s0 = _mm256_fmadd_pd(v0, v0, s0);
+        s1 = _mm256_fmadd_pd(v1, v1, s1);
+        s2 = _mm256_fmadd_pd(v2, v2, s2);
+        s3 = _mm256_fmadd_pd(v3, v3, s3);
+    }
+    for (; i + 4 <= n; i += 4) {
+        __m256d v = _mm256_loadu_pd(a + i);
+        s0 = _mm256_fmadd_pd(v, v, s0);
+    }
+    double s = kd_hsum256(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    for (; i < n; i++) s += a[i] * a[i];
+    return s;
+}
+__attribute__((target("avx2")))
+static void kd_submul_avx2(double *__restrict r, const double *__restrict p, double f, size_t n) {
+    size_t j = 0;
+    __m256d fv = _mm256_set1_pd(f);
+    for (; j + 4 <= n; j += 4)
+        _mm256_storeu_pd(r + j, _mm256_sub_pd(_mm256_loadu_pd(r + j), _mm256_mul_pd(fv, _mm256_loadu_pd(p + j))));
+    for (; j < n; j++) r[j] -= f * p[j];
+}
+__attribute__((target("avx2,fma")))
+static void kd_submul_fma(double *__restrict r, const double *__restrict p, double f, size_t n) {
+    size_t j = 0;
+    __m256d fv = _mm256_set1_pd(f);
+    for (; j + 4 <= n; j += 4)
+        _mm256_storeu_pd(r + j, _mm256_fnmadd_pd(fv, _mm256_loadu_pd(p + j), _mm256_loadu_pd(r + j)));
+    for (; j < n; j++) r[j] -= f * p[j];
+}
+__attribute__((target("avx2")))
+static void kd_div_avx2(double *__restrict r, double d, size_t n) {
+    size_t j = 0;
+    __m256d dv = _mm256_set1_pd(d);
+    for (; j + 4 <= n; j += 4)
+        _mm256_storeu_pd(r + j, _mm256_div_pd(_mm256_loadu_pd(r + j), dv));
+    for (; j < n; j++) r[j] /= d;
+}
+#endif
+
+static void kd_submul_scalar(double *__restrict r, const double *__restrict p, double f, size_t n) {
+    for (size_t j = 0; j < n; j++) r[j] -= f * p[j];
+}
+static void kd_div_scalar(double *__restrict r, double d, size_t n) {
+    for (size_t j = 0; j < n; j++) r[j] /= d;
+}
+
+static void kd_vec_add(double *r, const double *a, const double *b, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) { kd_add_avx2(r, a, b, n); return; }
+#endif
+    for (size_t i = 0; i < n; i++) r[i] = a[i] + b[i];
+}
+static void kd_vec_sub(double *r, const double *a, const double *b, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) { kd_sub_avx2(r, a, b, n); return; }
+#endif
+    for (size_t i = 0; i < n; i++) r[i] = a[i] - b[i];
+}
+static void kd_vec_scale(double *r, const double *a, double k, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) { kd_scale_avx2(r, a, k, n); return; }
+#endif
+    for (size_t i = 0; i < n; i++) r[i] = a[i] * k;
+}
+static double kd_dot(const Vm *vm, const double *a, const double *b, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (vm && vm->reassoc_allowed && n >= 32) {
+        int tier = cosmic_cpu_host_tier();
+        if (vm->fma_allowed && tier >= COSMIC_CPU_V2A) return kd_dot_fma(a, b, n);
+        if (tier >= COSMIC_CPU_V2) return kd_dot_avx2(a, b, n);
+    }
+#else
+    (void)vm;
+#endif
+    double s = 0;
+    for (size_t i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+static double kd_sum(const Vm *vm, const double *a, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (vm && vm->reassoc_allowed && n >= 32 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2)
+        return kd_sum_avx2(a, n);
+#else
+    (void)vm;
+#endif
+    double s = 0;
+    for (size_t i = 0; i < n; i++) s += a[i];
+    return s;
+}
+static double kd_sumsq(const Vm *vm, const double *a, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (vm && vm->reassoc_allowed && n >= 32) {
+        int tier = cosmic_cpu_host_tier();
+        if (vm->fma_allowed && tier >= COSMIC_CPU_V2A) return kd_sumsq_fma(a, n);
+        if (tier >= COSMIC_CPU_V2) return kd_sumsq_avx2(a, n);
+    }
+#else
+    (void)vm;
+#endif
+    double s = 0;
+    for (size_t i = 0; i < n; i++) s += a[i] * a[i];
+    return s;
+}
+static kd_submul_fn kd_pick_submul(const Vm *vm, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 8) {
+        int tier = cosmic_cpu_host_tier();
+        if (vm && vm->fma_allowed && tier >= COSMIC_CPU_V2A) return kd_submul_fma;
+        if (tier >= COSMIC_CPU_V2) return kd_submul_avx2;
+    }
+#else
+    (void)vm; (void)n;
+#endif
+    return kd_submul_scalar;
+}
+static kd_div_fn kd_pick_div(size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 8 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) return kd_div_avx2;
+#else
+    (void)n;
+#endif
+    return kd_div_scalar;
+}
+
+/* v23: general n x n determinant / inverse (Gaussian elimination with partial
+ * pivoting) and matrix norms (Frobenius, 1, inf, spectral via power iteration). */
+static double *matrix_copy_square(Vm *vm, ArrayVal *m, const char *who, size_t *n_out) {
+    if (m->rows != m->cols || m->rows == 0)
+        vm_fail_or_warn(vm, "%s requires a non-empty square matrix", who);
+    size_t n = m->rows;
+    if (n > 256) vm_fail_or_warn(vm, "%s supports at most 256 rows/columns", who);
+    double *a = (double *)malloc(n * n * sizeof(double));
+    if (!a) vm_fail_or_warn(vm, "%s: out of memory", who);
+    memcpy(a, m->data, n * n * sizeof(double));
+    *n_out = n;
+    return a;
+}
+
+static Value bi_matrix_det(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "matrix_det expects 1 argument");
+    ArrayVal *m = need_matrix(vm, args, argc, 0, "matrix_det");
+    size_t n = 0;
+    double *a = matrix_copy_square(vm, m, "matrix_det", &n);
+    kd_submul_fn submul = kd_pick_submul(vm, n);
+    double det = 1.0;
+    for (size_t col = 0; col < n; col++) {
+        size_t piv = col;
+        double best = fabs(a[col * n + col]);
+        for (size_t r = col + 1; r < n; r++) {
+            double v = fabs(a[r * n + col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best == 0.0) { det = 0.0; break; }
+        if (piv != col) {
+            for (size_t j = 0; j < n; j++) {
+                double t = a[col * n + j]; a[col * n + j] = a[piv * n + j]; a[piv * n + j] = t;
+            }
+            det = -det;
+        }
+        double d = a[col * n + col];
+        det *= d;
+        for (size_t r = col + 1; r < n; r++) {
+            double f = a[r * n + col] / d;
+            if (f == 0.0) continue;
+            if (col + 1 < n)
+                submul(a + r * n + col + 1, a + col * n + col + 1, f, n - col - 1);
+        }
+    }
+    free(a);
+    return v_float(det);
+}
+
+static Value bi_matrix_inverse(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "matrix_inverse expects 1 argument");
+    ArrayVal *m = need_matrix(vm, args, argc, 0, "matrix_inverse");
+    size_t n = 0;
+    double *a = matrix_copy_square(vm, m, "matrix_inverse", &n);
+    double *inv = (double *)calloc(n * n, sizeof(double));
+    if (!inv) { free(a); vm_fail_or_warn(vm, "matrix_inverse: out of memory"); }
+    kd_submul_fn submul = kd_pick_submul(vm, n);
+    kd_div_fn rowdiv = kd_pick_div(n);
+    for (size_t i = 0; i < n; i++) inv[i * n + i] = 1.0;
+    for (size_t col = 0; col < n; col++) {
+        size_t piv = col;
+        double best = fabs(a[col * n + col]);
+        for (size_t r = col + 1; r < n; r++) {
+            double v = fabs(a[r * n + col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best < 1e-300) {
+            free(a); free(inv);
+            vm_fail_or_warn(vm, "matrix_inverse requires an invertible matrix");
+        }
+        if (piv != col) {
+            for (size_t j = 0; j < n; j++) {
+                double t = a[col * n + j]; a[col * n + j] = a[piv * n + j]; a[piv * n + j] = t;
+                t = inv[col * n + j]; inv[col * n + j] = inv[piv * n + j]; inv[piv * n + j] = t;
+            }
+        }
+        double d = a[col * n + col];
+        rowdiv(a + col * n, d, n);
+        rowdiv(inv + col * n, d, n);
+        for (size_t r = 0; r < n; r++) {
+            if (r == col) continue;
+            double f = a[r * n + col];
+            if (f == 0.0) continue;
+            submul(a + r * n, a + col * n, f, n);
+            submul(inv + r * n, inv + col * n, f, n);
+        }
+    }
+    free(a);
+    ArrayVal *res = array_new(n * n);
+    res->rows = n; res->cols = n; res->is_matrix = 1;
+    memcpy(res->data, inv, n * n * sizeof(double));
+    free(inv);
+    return v_array(res);
+}
+
+static Value bi_matrix_norm(Vm *vm, Value *args, int argc) {
+    if (argc < 1) vm_fail_or_warn(vm, "matrix_norm expects at least 1 argument");
+    ArrayVal *m = need_matrix(vm, args, argc, 0, "matrix_norm");
+    int kind = 0; /* 0 = Frobenius, 1 = 1-norm, 2 = inf-norm, 3 = spectral (2) */
+    if (argc > 1) {
+        if (args[1].tag == V_INT) {
+            int64_t k = args[1].u.i;
+            kind = (k == 1) ? 1 : (k == 2) ? 3 : (k == 0 ? 0 : -1);
+        } else if (args[1].tag == V_TEXT) {
+            const char *s = args[1].u.s;
+            if (strcmp(s, "fro") == 0 || strcmp(s, "frobenius") == 0 || strcmp(s, "F") == 0) kind = 0;
+            else if (strcmp(s, "1") == 0) kind = 1;
+            else if (strcmp(s, "inf") == 0 || strcmp(s, "infinity") == 0) kind = 2;
+            else if (strcmp(s, "2") == 0 || strcmp(s, "spectral") == 0) kind = 3;
+            else kind = -1;
+        } else {
+            kind = -1;
+        }
+    }
+    size_t rows = m->rows, cols = m->cols;
+    double res = 0.0;
+    if (kind == 0) {
+        res = sqrt(kd_sumsq(vm, m->data, rows * cols));
+    } else if (kind == 1) {
+        for (size_t j = 0; j < cols; j++) {
+            double s = 0.0;
+            for (size_t i = 0; i < rows; i++) s += fabs(m->data[i * cols + j]);
+            if (s > res) res = s;
+        }
+    } else if (kind == 2) {
+        for (size_t i = 0; i < rows; i++) {
+            double s = 0.0;
+            for (size_t j = 0; j < cols; j++) s += fabs(m->data[i * cols + j]);
+            if (s > res) res = s;
+        }
+    } else if (kind == 3) {
+        size_t n = cols;
+        double *ata = (double *)calloc(n * n, sizeof(double));
+        double *v = (double *)malloc(n * sizeof(double));
+        double *w = (double *)malloc(n * sizeof(double));
+        if (!ata || !v || !w) {
+            free(ata); free(v); free(w);
+            vm_fail_or_warn(vm, "matrix_norm: out of memory");
+        }
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = i; j < n; j++) {
+                double s = 0.0;
+                for (size_t k = 0; k < rows; k++) s += m->data[k * cols + i] * m->data[k * cols + j];
+                ata[i * n + j] = s;
+                ata[j * n + i] = s;
+            }
+        /* deterministic start vector: all ones, normalised (or e0 when n == 0) */
+        double vn = 0.0;
+        for (size_t i = 0; i < n; i++) { v[i] = 1.0; vn += 1.0; }
+        vn = n ? sqrt(vn) : 1.0;
+        for (size_t i = 0; i < n; i++) v[i] /= vn;
+        for (int it = 0; it < 200; it++) {
+            double wn = 0.0;
+            for (size_t i = 0; i < n; i++) {
+                double s = 0.0;
+                for (size_t j = 0; j < n; j++) s += ata[i * n + j] * v[j];
+                w[i] = s;
+                wn += s * s;
+            }
+            wn = sqrt(wn);
+            if (wn == 0.0) break;
+            for (size_t i = 0; i < n; i++) v[i] = w[i] / wn;
+        }
+        double rq = 0.0;
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++) rq += v[i] * ata[i * n + j] * v[j];
+        res = rq > 0.0 ? sqrt(rq) : 0.0;
+        free(ata); free(v); free(w);
+    } else {
+        vm_fail_or_warn(vm, "matrix_norm kind must be fro, 1, inf or 2");
+    }
+    return v_float(res);
+}
+
 static Value bi_matrix_transpose(Vm *vm, Value *args, int argc) {
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix_transpose");
     ArrayVal *r = array_new(a->rows * a->cols);
@@ -2094,7 +3952,7 @@ static BytesVal *bytes_reserve(BytesVal *b, size_t need) {
         if (cap > (size_t)(256u * 1024u * 1024u)) { cap = need; break; }
         cap *= 2;
     }
-    b->data = (unsigned char *)xrealloc(b->data, cap);
+    b->data = (unsigned char *)gc_data_realloc(b->data, b->cap, cap, 0);
     b->cap = cap;
     return b;
 }
@@ -2133,9 +3991,10 @@ static Value bi_bytes_set(Vm *vm, Value *args, int argc) {
 static Value bi_bytes_from_str(Vm *vm, Value *args, int argc) {
     if (argc != 1) vm_fail_or_warn(vm, "bytes_from_str expects 1 argument");
     const char *s = arg_str(vm, args, argc, 0, "bytes_from_str");
-    BytesVal *b = xcalloc(1, sizeof(BytesVal));
+    BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
     b->len = strlen(s);
-    b->data = (unsigned char *)xstrdup(s);
+    b->data = (unsigned char *)gc_data_alloc(b->len ? b->len : 1, 0);
+    if (b->len) memcpy(b->data, s, b->len);
     b->cap = b->len;
     return v_bytes(b);
 }
@@ -2204,14 +4063,12 @@ static Value bi_read_bytes(Vm *vm, Value *args, int argc) {
     long size = ftell(f);
     if (size < 0) { fclose(f); vm_fail(vm, "cannot read '%s'", path); }
     rewind(f);
-    BytesVal *b = xcalloc(1, sizeof(BytesVal));
+    BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
     b->len = (size_t)size;
-    b->data = (unsigned char *)xcalloc(b->len ? b->len : 1, 1);
+    b->data = (unsigned char *)gc_data_alloc(b->len ? b->len : 1, 1);
     b->cap = b->len;
     if (b->len && fread(b->data, 1, b->len, f) != b->len) {
         fclose(f);
-        free(b->data);
-        free(b);
         vm_fail(vm, "cannot read '%s'", path);
     }
     fclose(f);
@@ -2246,8 +4103,10 @@ static Value bi_cbc2_types(Vm *vm, Value *args, int argc) {
         vm_fail(vm, "__cbc2_types: %s", msg);
         return v_none();
     }
-    BytesVal *nb = (BytesVal *)xcalloc(1, sizeof(BytesVal));
-    nb->data = out;
+    BytesVal *nb = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
+    nb->data = (unsigned char *)gc_data_alloc(out_len ? out_len : 1, 0);
+    if (out_len) memcpy(nb->data, out, out_len);
+    free(out);
     nb->len = out_len;
     nb->cap = out_len;
     return v_bytes(nb);
@@ -2258,9 +4117,9 @@ static Value bi_bytes_alloc(Vm *vm, Value *args, int argc) {
     int64_t n = arg_int(vm, args, argc, 0, "bytes_alloc");
     if (n < 0) vm_fail_or_warn(vm, "bytes_alloc expects a non-negative size");
     if (n > (int64_t)(256u * 1024u * 1024u)) vm_fail(vm, "bytes_alloc size is too large");
-    BytesVal *b = xcalloc(1, sizeof(BytesVal));
+    BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
     b->len = (size_t)n;
-    b->data = (unsigned char *)xcalloc(b->len ? b->len : 1, 1);
+    b->data = (unsigned char *)gc_data_alloc(b->len ? b->len : 1, 1);
     b->cap = b->len;
     return v_bytes(b);
 }
@@ -2292,6 +4151,44 @@ static Value bi_file_exists(Vm *vm, Value *args, int argc) {
     if (!f) return v_int(0);
     fclose(f);
     return v_int(1);
+}
+/* v23: file_sha256 / file_sha512 — lowercase hex of a file's digest, or ""
+ * when the file cannot be read. */
+static unsigned char *fs_read_all(const char *path, size_t *len_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
+    fclose(f);
+    *len_out = (size_t)sz;
+    return buf;
+}
+static Value bi_file_sha256(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "file_sha256 expects 1 argument");
+    const char *path = arg_str(vm, args, argc, 0, "file_sha256");
+    size_t len = 0;
+    unsigned char *buf = fs_read_all(path, &len);
+    if (!buf) return vm_text(vm, "");
+    unsigned char digest[32];
+    cosmic_sha256(buf, len, digest);
+    free(buf);
+    return bytes_hex_text(vm, digest, 32);
+}
+static Value bi_file_sha512(Vm *vm, Value *args, int argc) {
+    if (argc != 1) vm_fail_or_warn(vm, "file_sha512 expects 1 argument");
+    const char *path = arg_str(vm, args, argc, 0, "file_sha512");
+    size_t len = 0;
+    unsigned char *buf = fs_read_all(path, &len);
+    if (!buf) return vm_text(vm, "");
+    unsigned char digest[64];
+    cosmic_sha512(buf, len, digest);
+    free(buf);
+    return bytes_hex_text(vm, digest, 64);
 }
 static Value bi_sha256_hex(Vm *vm, Value *args, int argc) {
     if (argc != 1) vm_fail_or_warn(vm, "sha256_hex expects 1 argument");
@@ -3054,7 +4951,12 @@ static Value bi_gc_lazy(Vm *vm, Value *args, int argc) {
     return v_int(on);
 }
 static Value bi_gc_is_lazy(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(vm->gc_lazy ? 1 : 0); }
-static Value bi_gc_collect(Vm *vm, Value *args, int argc) { (void)vm; (void)args; (void)argc; return v_none(); }
+static Value bi_gc_collect(Vm *vm, Value *args, int argc) {
+    (void)args;
+    (void)argc;
+    vm_gc_collect(vm);
+    return v_none();
+}
 static Value bi_gc_pinned_count(Vm *vm, Value *args, int argc) { (void)args; (void)argc; return v_int(vm_gc_pinned_total(vm)); }
 
 static Value bi_await(Vm *vm, Value *args, int argc) {
@@ -3481,6 +5383,8 @@ static Value bi_audio_master_volume(Vm *vm, Value *args, int argc) {
 }
 static Value bi_audio_last_error(Vm *vm, Value *args, int argc) { (void)vm; (void)args; (void)argc; return vm_text(vm, audio_last_error()); }
 
+#include "v23_6_apis_gl.inc"
+
 /* ============================================================
  * Registry
  * ============================================================ */
@@ -3539,15 +5443,36 @@ static const Builtin BUILTINS[] = {
     {"exp", bi_exp}, {"exp2", bi_exp2}, {"expm1", bi_expm1}, {"f32_bits", bi_f32_bits},
     {"f32_round", bi_f32_round}, {"f64_bits", bi_f64_bits}, {"factorial", bi_factorial}, {"field", bi_field},
     {"file_append_line", bi_file_append_line}, {"file_delete", bi_file_delete}, {"file_exists", bi_file_exists}, {"file_is_dir", bi_file_is_dir},
-    {"file_is_file", bi_file_is_file}, {"file_mtime", bi_file_mtime}, {"file_rename", bi_file_rename}, {"file_size", bi_file_size},
+    {"file_is_file", bi_file_is_file}, {"file_mtime", bi_file_mtime}, {"file_rename", bi_file_rename}, {"file_sha256", bi_file_sha256},
+    {"file_sha512", bi_file_sha512}, {"file_size", bi_file_size},
     {"find", bi_find}, {"floor", bi_floor}, {"fma", bi_fma}, {"fmod", bi_fmod},
     {"fnv1a32", bi_fnv1a32}, {"fnv1a64", bi_fnv1a64}, {"fract", bi_fract}, {"gamma", bi_gamma},
     {"gc_collect", bi_gc_collect}, {"gc_is_lazy", bi_gc_is_lazy}, {"gc_lazy", bi_gc_lazy}, {"gc_pinned_count", bi_gc_pinned_count},
-    {"gcd", bi_gcd}, {"getenv", bi_getenv}, {"gui_close", bi_gui_close}, {"gui_get", bi_gui_get},
+    {"gcd", bi_gcd}, {"getenv", bi_getenv},
+    {"gl_available", bi_gl_available}, {"gl_begin", bi_gl_begin}, {"gl_blend_func", bi_gl_blend_func}, {"gl_clear", bi_gl_clear},
+    {"gl_clear_color", bi_gl_clear_color}, {"gl_close", bi_gl_close}, {"gl_color", bi_gl_color}, {"gl_color4", bi_gl_color4},
+    {"gl_cull_face", bi_gl_cull_face}, {"gl_depth_func", bi_gl_depth_func}, {"gl_depth_write", bi_gl_depth_write}, {"gl_disable", bi_gl_disable},
+    {"gl_enable", bi_gl_enable}, {"gl_end", bi_gl_end}, {"gl_finish", bi_gl_finish}, {"gl_flush", bi_gl_flush},
+    {"gl_front_face", bi_gl_front_face}, {"gl_frustum", bi_gl_frustum}, {"gl_get_error", bi_gl_get_error}, {"gl_height", bi_gl_height},
+    {"gl_is_open", bi_gl_is_open}, {"gl_is_window", bi_gl_is_window}, {"gl_last_error", bi_gl_last_error}, {"gl_line_width", bi_gl_line_width},
+    {"gl_load_identity", bi_gl_load_identity}, {"gl_load_matrix", bi_gl_load_matrix}, {"gl_matrix_mode", bi_gl_matrix_mode}, {"gl_mult_matrix", bi_gl_mult_matrix},
+    {"gl_normal", bi_gl_normal}, {"gl_open", bi_gl_open}, {"gl_open_offscreen", bi_gl_open_offscreen}, {"gl_ortho", bi_gl_ortho},
+    {"gl_point_size", bi_gl_point_size}, {"gl_poll", bi_gl_poll}, {"gl_polygon_mode", bi_gl_polygon_mode}, {"gl_pop_matrix", bi_gl_pop_matrix},
+    {"gl_push_matrix", bi_gl_push_matrix}, {"gl_read_pixels", bi_gl_read_pixels}, {"gl_renderer", bi_gl_renderer}, {"gl_resize", bi_gl_resize},
+    {"gl_rotate", bi_gl_rotate}, {"gl_scale", bi_gl_scale}, {"gl_screenshot", bi_gl_screenshot}, {"gl_set_title", bi_gl_set_title},
+    {"gl_shade_model", bi_gl_shade_model}, {"gl_should_close", bi_gl_should_close}, {"gl_swap", bi_gl_swap}, {"gl_tex_coord", bi_gl_tex_coord},
+    {"gl_texture_bind", bi_gl_texture_bind}, {"gl_texture_create", bi_gl_texture_create}, {"gl_texture_delete", bi_gl_texture_delete}, {"gl_texture_env", bi_gl_texture_env},
+    {"gl_texture_param", bi_gl_texture_param}, {"gl_texture_upload", bi_gl_texture_upload}, {"gl_translate", bi_gl_translate}, {"gl_vendor", bi_gl_vendor},
+    {"gl_version", bi_gl_version}, {"gl_vertex", bi_gl_vertex}, {"gl_vertex3", bi_gl_vertex3}, {"gl_viewport", bi_gl_viewport},
+    {"gl_width", bi_gl_width},
+    {"gui_close", bi_gui_close}, {"gui_get", bi_gui_get},
     {"gui_load", bi_gui_load}, {"gui_run", bi_gui_run}, {"gui_set", bi_gui_set}, {"gui_show", bi_gui_show},
+    {"gzip_compress", bi_gzip_compress}, {"gzip_decompress", bi_gzip_decompress},
     {"hex", bi_hex}, {"hex_decode", bi_hex_decode}, {"hex_encode", bi_hex_encode}, {"hkdf_sha256", bi_hkdf_sha256},
     {"hkdf_sha512", bi_hkdf_sha512}, {"hmac_sha256", bi_hmac_sha256}, {"hmac_sha256_hex", bi_hmac_sha256_hex}, {"hmac_sha256_verify", bi_hmac_sha256_verify},
-    {"hmac_sha512", bi_hmac_sha512}, {"hmac_sha512_hex", bi_hmac_sha512_hex}, {"https_request", bi_https_request}, {"hypot", bi_hypot}, {"imag", bi_imag},
+    {"hmac_sha512", bi_hmac_sha512}, {"hmac_sha512_hex", bi_hmac_sha512_hex}, {"https_download", bi_https_download}, {"https_get", bi_https_get},
+    {"https_post", bi_https_post}, {"https_request", bi_https_request}, {"https_session_free", bi_https_session_free}, {"https_session_new", bi_https_session_new},
+    {"https_session_request", bi_https_session_request}, {"hypot", bi_hypot}, {"imag", bi_imag},
     {"index_of", bi_index_of}, {"is_alnum", bi_is_alnum}, {"is_alpha", bi_is_alpha}, {"is_array", bi_is_array},
     {"is_bigint", bi_is_bigint}, {"is_bytes", bi_is_bytes}, {"is_complex", bi_is_complex}, {"is_digit", bi_is_digit},
     {"is_finite", bi_is_finite}, {"is_float", bi_is_float}, {"is_inf", bi_is_inf}, {"is_int", bi_is_int},
@@ -3558,8 +5483,9 @@ static const Builtin BUILTINS[] = {
     {"list_dir", bi_list_dir}, {"log", bi_log}, {"log10", bi_log10}, {"log1p", bi_log1p},
     {"log2", bi_log2}, {"lower", bi_lower}, {"matrix2_det", bi_matrix2_det}, {"matrix2_inverse", bi_matrix2_inverse},
     {"matrix2_mul_entry", bi_matrix2_mul_entry}, {"matrix3_inverse", bi_matrix3_inverse}, {"matrix_add", bi_matrix_add}, {"matrix_at", bi_matrix_at},
-    {"matrix_cols", bi_matrix_cols}, {"matrix_get", bi_matrix_get}, {"matrix_identity", bi_matrix_identity}, {"matrix_mul", bi_matrix_mul},
-    {"matrix_rows", bi_matrix_rows}, {"matrix_scale", bi_matrix_scale}, {"matrix_set", bi_matrix_set}, {"matrix_sub", bi_matrix_sub},
+    {"matrix_cols", bi_matrix_cols}, {"matrix_det", bi_matrix_det}, {"matrix_get", bi_matrix_get}, {"matrix_identity", bi_matrix_identity},
+    {"matrix_inverse", bi_matrix_inverse}, {"matrix_mul", bi_matrix_mul}, {"matrix_norm", bi_matrix_norm}, {"matrix_rows", bi_matrix_rows},
+    {"matrix_scale", bi_matrix_scale}, {"matrix_set", bi_matrix_set}, {"matrix_sub", bi_matrix_sub},
     {"matrix_trace", bi_matrix_trace}, {"matrix_transpose", bi_matrix_transpose}, {"matrix_vec_mul", bi_matrix_vec_mul}, {"max", bi_max}, {"mean", bi_mean},
     {"median", bi_median}, {"min", bi_min}, {"mkdir", bi_mkdir}, {"mod_inverse", bi_mod_inverse},
     {"monotonic_ms", bi_monotonic_ms}, {"mutex_free", bi_mutex_free}, {"mutex_is_locked", bi_mutex_is_locked}, {"mutex_lock", bi_mutex_lock},
@@ -3590,7 +5516,8 @@ static const Builtin BUILTINS[] = {
     {"title_case", bi_title_case}, {"to_number", bi_to_number}, {"to_text", builtin_to_text}, {"trapz", bi_trapz},
     {"trim", bi_trim}, {"trim_left", bi_trim_left}, {"trim_right", bi_trim_right}, {"trunc", bi_trunc},
     {"type_of", bi_type_of}, {"u32_to_bytes", bi_u32_to_bytes}, {"u64_to_bytes", bi_u64_to_bytes}, {"unhex", bi_unhex},
-    {"upper", bi_upper}, {"url_decode", bi_url_decode}, {"url_encode", bi_url_encode}, {"utf8_at", bi_utf8_at},
+    {"upper", bi_upper}, {"url_decode", bi_url_decode}, {"url_encode", bi_url_encode}, {"url_parse", bi_url_parse},
+    {"utf8_at", bi_utf8_at},
     {"utf8_len", bi_utf8_len}, {"uuid_v4", bi_uuid_v4}, {"variance", bi_variance},
     {"warnings_clear", bi_warnings_clear}, {"warnings_count", bi_warnings_count}, {"warnings_get", bi_warnings_get},
     {"warnings_last", bi_warnings_last}, {"write_bytes", bi_write_bytes},

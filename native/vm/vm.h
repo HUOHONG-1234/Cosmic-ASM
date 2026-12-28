@@ -64,11 +64,15 @@ struct Value {
 };
 
 /* ---------- bigint ---------- */
+/* v23.4: base 2^64 limbs, stored inline right after the struct (d = b + 1). */
 struct BigInt {
-    int sign;   /* -1, 0, 1 */
-    int len;    /* number of base-1e9 limbs */
-    uint32_t *d; /* little endian limbs */
+    int sign;    /* -1, 0, 1 */
+    int len;     /* number of 64-bit limbs in use (>= 1) */
+    int cap;     /* allocated limbs (fixed at allocation) */
+    uint64_t *d; /* little-endian 2^64 limbs, points just past the struct */
 };
+void bi_free_raw(BigInt *b);
+Value v_text_borrowed(const char *s);
 
 BigInt *bi_from_i64(int64_t v);
 BigInt *bi_from_text(const char *text);
@@ -300,7 +304,12 @@ typedef struct Vm {
     int nwarnings, warnings_cap, warnings_dropped;
     /* v16: isolated task runtime (NULL until first task/sync builtin) */
     void *task_rt;
-    /* v16: lazy GC policy and pin bookkeeping (native VM values are process-lifetime) */
+    /* v23.4: precise mark-sweep GC (gc.c); NULL only before vm_load finishes */
+    void *gc;
+    int gc_due;
+    Ctx **ctx_roots;
+    int nctx_roots, ctx_roots_cap;
+    /* v16: lazy GC policy and pin bookkeeping */
     int gc_lazy;
     int ngc_pins;
     int gc_pins_cap;
@@ -364,6 +373,28 @@ void vm_gc_pin(Vm *vm, const char *name);
 void vm_gc_unpin(Vm *vm, const char *name);
 void vm_gc_world(Vm *vm, int op);
 int vm_gc_pinned_total(const Vm *vm);
+/* v23.4: precise mark-sweep GC + pooled data buffers (gc.c) */
+enum { GC_KIND_TEXT = 1, GC_KIND_BIGINT = 2, GC_KIND_ARRAY = 3, GC_KIND_RECORD = 4, GC_KIND_BYTES = 5 };
+typedef struct GcHeap GcHeap;
+void *gc_alloc(int kind, size_t payload);
+void *gc_untracked_alloc_sized(size_t payload);
+void gc_free_raw(void *payload);
+void *gc_data_alloc(size_t bytes, int zero);
+void *gc_data_realloc(void *p, size_t oldbytes, size_t newbytes, int zero_new);
+void gc_data_free(void *p);
+GcHeap *gc_heap_new(Vm *owner);
+void gc_heap_free(GcHeap *h);
+GcHeap *gc_current_heap(void);
+GcHeap *gc_set_current_heap(GcHeap *h);
+GcHeap *vm_gc_heap(Vm *vm);
+void vm_gc_collect(Vm *vm);
+void vm_gc_maybe(Vm *vm);
+int vm_gc_ready(Vm *vm);
+size_t vm_gc_live_bytes(Vm *vm);
+size_t vm_gc_collections(Vm *vm);
+size_t vm_gc_freed_bytes(Vm *vm);
+size_t vm_gc_pool_bytes(Vm *vm);
+size_t vm_gc_pool_hits(Vm *vm);
 /* v16: task runtime cleanup (defined in task.c; called from vm_free) */
 void vm_tasks_shutdown(Vm *vm);
 

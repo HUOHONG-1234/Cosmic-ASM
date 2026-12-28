@@ -12994,7 +12994,7 @@ function usage()
     print (<{"  --tolerant          enable tolerant mode (warnings + fallback values)"}>)
     print (<{"  --emit-pre          print the include-expanded + HOP-expanded source"}>)
     print (<{"  --target portable|host  bytecode target (default: portable)"}>)
-    print (<{"  --cpu auto|v1|v1b|v2|v2a  CosmicCPU tier hint (CBC header byte 15)"}>)
+    print (<{"  --cpu auto|v1|v1b|v2|v2a|v2b  CosmicCPU tier hint (CBC header byte 15)"}>)
     print (<{"  -O0|-O1|-O2|-O3|--opt=N    optimisation level (default: -O0, byte-identical to stage0)"}>)
     print (<{"  --stats             print per-phase timings to stderr"}> )
     return 0
@@ -13416,15 +13416,22 @@ function main_cli()
                     }
                     else
                     {
-                        if (cpu == "v3")
+                        if (cpu == "v2b" or cpu == "aesni" or cpu == "avx2fma_aes" or cpu == "CosmicCPUv2b")
                         {
-                            print (<{"cosmicc: CPU tier 'v3' (AVX-512) is undefined in this build"}>)
-                            return 2
+                            set cpu_tier = 5
                         }
                         else
                         {
-                            print (<{"cosmicc: unknown CPU tier '"} (and) {cpu} (and) {"' (expected auto, v1, v1b, v2, v2a)"}>)
-                            return 2
+                            if (cpu == "v3")
+                            {
+                                print (<{"cosmicc: CPU tier 'v3' (AVX-512) is undefined in this build"}>)
+                                return 2
+                            }
+                            else
+                            {
+                                print (<{"cosmicc: unknown CPU tier '"} (and) {cpu} (and) {"' (expected auto, v1, v1b, v2, v2a, v2b)"}>)
+                                return 2
+                            }
                         }
                     }
                 }

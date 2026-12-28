@@ -217,6 +217,7 @@ int jit_call_builtin(Vm *vm, uint32_t name_idx, uint32_t argc) {
     Value result = vm_builtin_call(vm, bf, args, (int)argc);
     vm->sp -= (int)argc;
     vm_push(vm, result);
+    if (vm->gc_due) vm_gc_maybe(vm);
     return 0;
 }
 
@@ -512,7 +513,7 @@ static int jit_compile_v22_numeric(Vm *vm, JitRegion *region) {
     X64Buf buf;
     x64_init(&buf);
     int jit_tier = vm->cpu_tier >= COSMIC_CPU_V1 ? vm->cpu_tier : cosmic_cpu_host_tier();
-    if (jit_tier > COSMIC_CPU_V2A) jit_tier = COSMIC_CPU_V2A;
+    if (jit_tier > COSMIC_CPU_V2B) jit_tier = COSMIC_CPU_V2B;
     if (jit_tier < COSMIC_CPU_V1) jit_tier = COSMIC_CPU_V1;
     buf.cpu_tier = jit_tier;
     buf.allow_fma = vm->fma_allowed;
@@ -628,7 +629,7 @@ static int jit_compile_numeric(Vm *vm, JitRegion *region) {
     X64Buf buf;
     x64_init(&buf);
     int jit_tier = vm->cpu_tier >= COSMIC_CPU_V1 ? vm->cpu_tier : cosmic_cpu_host_tier();
-    if (jit_tier > COSMIC_CPU_V2A) jit_tier = COSMIC_CPU_V2A;
+    if (jit_tier > COSMIC_CPU_V2B) jit_tier = COSMIC_CPU_V2B;
     if (jit_tier < COSMIC_CPU_V1) jit_tier = COSMIC_CPU_V1;
     buf.cpu_tier = jit_tier;
     buf.allow_fma = vm->fma_allowed;

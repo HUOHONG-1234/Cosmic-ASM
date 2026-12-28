@@ -65,7 +65,7 @@ int cosmic_compile_host_target(void);
 void cosmic_compile_set_opt_level(int level);
 int cosmic_compile_opt_level(void);
 
-/* v18.1 CosmicCPU tier hint written into header byte 15 (0 = auto, 1..4 = v1..v2a). */
+/* v18.1 CosmicCPU tier hint written into header byte 15 (0 = auto, 1..5 = v1..v2b). */
 void cosmic_compile_set_cpu_tier(int tier);
 int cosmic_compile_cpu_tier(void);
 

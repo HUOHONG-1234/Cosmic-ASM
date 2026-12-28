@@ -105,7 +105,7 @@ static int verify_cbc2(const unsigned char *data, size_t len, CbcImage *out, cha
     uint8_t precision = data[14];
     if (precision > 17) return set_err(err, "corrupt CBC2: invalid precision %u", (unsigned)precision);
     uint8_t cpu_tier = data[15];
-    if (cpu_tier > CPU_HDR_V2A) return set_err(err, "corrupt CBC2: invalid cpu_tier %u", (unsigned)cpu_tier);
+    if (cpu_tier > CPU_HDR_V2B) return set_err(err, "corrupt CBC2: invalid cpu_tier %u", (unsigned)cpu_tier);
 
     uint32_t entry_pc = rd32(data + 16);
     uint32_t const_count = rd32(data + 20);
@@ -728,7 +728,7 @@ int cbc2_fill_header(unsigned char *buf, size_t len, const Cbc2HeaderFields *f, 
     if (f->flags & (uint16_t)~CBC_FLAG_KNOWN) return set_err(err, "corrupt CBC2: invalid flags") ? 0 : -1;
     if (f->math_mode > MATH_MODE_MAX) return set_err(err, "corrupt CBC2: invalid math_mode") ? 0 : -1;
     if (f->precision > 17) return set_err(err, "corrupt CBC2: invalid precision") ? 0 : -1;
-    if (f->cpu_tier > CPU_HDR_V2A) return set_err(err, "corrupt CBC2: invalid cpu_tier") ? 0 : -1;
+    if (f->cpu_tier > CPU_HDR_V2B) return set_err(err, "corrupt CBC2: invalid cpu_tier") ? 0 : -1;
     size_t const_size = (size_t)f->func_off - f->const_off;
     size_t func_size = (size_t)f->line_table_off - f->func_off;
     size_t line_size = (size_t)f->code_off - f->line_table_off;
@@ -879,7 +879,7 @@ int cbc_convert_cbc1_to_cbc2(const unsigned char *data, size_t len,
     f.target = img.target;
     f.math_mode = img.math_mode;
     f.precision = img.precision ? img.precision : 15;
-    f.cpu_tier = img.cpu_tier <= CPU_HDR_V2A ? img.cpu_tier : 0;
+    f.cpu_tier = img.cpu_tier <= CPU_HDR_V2B ? img.cpu_tier : 0;
     f.entry_pc = img.entry_pc;
     f.const_count = img.const_count;
     f.code_count = img.code_count;

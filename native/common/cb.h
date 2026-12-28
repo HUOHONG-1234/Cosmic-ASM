@@ -49,6 +49,20 @@ int utf8_is_valid(const char *s, size_t len);
 
 /* ---------- hashing ---------- */
 uint32_t crc32_compute(const void *data, size_t len);
+/* v23: DEFLATE (zip.c) — raw inflate, gzip/zlib inflate, fixed-Huffman
+ * deflate, gzip (RFC 1952) and zlib (RFC 1950) compress.  The inflate/compress
+ * functions return 0 on success and allocate *out via malloc/xmalloc. */
+int cosmic_inflate_raw(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                       size_t expected, size_t *consumed, size_t max_out);
+int cosmic_inflate_alloc(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                         size_t max_out);
+int cosmic_inflate_deflate(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                           size_t max_out);
+int cosmic_deflate_alloc(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                         int level);
+int cosmic_gzip_compress(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen,
+                         int level);
+int cosmic_zlib_compress(const unsigned char *in, size_t inlen, unsigned char **out, size_t *outlen);
 void sha256_hex(const void *data, size_t len, char out[65]);
 typedef struct {
     uint32_t state[8];

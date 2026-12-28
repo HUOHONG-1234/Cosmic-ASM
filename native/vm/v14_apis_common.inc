@@ -1,19 +1,8 @@
 /* v14 (6.0.0 Nyx) builtin API helpers. Included by builtins.c. */
 
 static int v14_bigint_i64(const BigInt *b, int64_t *out) {
-    if (!b || b->sign == 0 || b->len == 0) { *out = 0; return 1; }
-    if (b->len > 2) return 0;
-    uint64_t mag = b->d[0];
-    if (b->len == 2) mag += (uint64_t)b->d[1] * 1000000000ULL;
-    if (b->sign > 0) {
-        if (mag > (uint64_t)INT64_MAX) return 0;
-        *out = (int64_t)mag;
-        return 1;
-    }
-    if (mag > (uint64_t)INT64_MAX + 1ULL) return 0;
-    if (mag == (uint64_t)INT64_MAX + 1ULL) *out = INT64_MIN;
-    else *out = -(int64_t)mag;
-    return 1;
+    if (!b) { *out = 0; return 1; }
+    return bi_fits_i64(b, out);
 }
 
 static Value v14_bigint_value(BigInt *b) {

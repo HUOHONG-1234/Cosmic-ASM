@@ -402,6 +402,19 @@ static ArrayVal *v14_matrix_new(size_t rows, size_t cols) {
     return m;
 }
 
+/* v23.5: result matrix whose data buffer is not zero-filled first; only for
+ * builtins that overwrite every element (matrix_add/sub/scale). */
+static ArrayVal *v14_matrix_new_uninit(size_t rows, size_t cols) {
+    size_t len = rows * cols;
+    ArrayVal *m = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
+    m->len = len;
+    m->rows = rows;
+    m->cols = cols;
+    m->is_matrix = 1;
+    m->data = (double *)gc_data_alloc((len ? len : 1) * sizeof(double), 0);
+    return m;
+}
+
 static Value bi_matrix_identity(Vm *vm, Value *args, int argc) {
     if (argc != 1) vm_fail_or_warn(vm, "matrix_identity expects 1 argument");
     int64_t n = v14_arg_i64(vm, args, argc, 0, "matrix_identity");
@@ -416,8 +429,9 @@ static Value v14_matrix_pair(Vm *vm, Value *args, int argc, const char *who, int
     ArrayVal *a = need_matrix(vm, args, argc, 0, who);
     ArrayVal *b = need_matrix(vm, args, argc, 1, who);
     if (a->rows != b->rows || a->cols != b->cols) vm_fail_or_warn(vm, "%s dimensions do not match", who);
-    ArrayVal *r = v14_matrix_new(a->rows, a->cols);
-    for (size_t i = 0; i < a->len; i++) r->data[i] = op == 0 ? a->data[i] + b->data[i] : a->data[i] - b->data[i];
+    ArrayVal *r = v14_matrix_new_uninit(a->rows, a->cols);
+    if (op == 0) kd_vec_add(r->data, a->data, b->data, a->len);
+    else kd_vec_sub(r->data, a->data, b->data, a->len);
     return v_array(r);
 }
 static Value bi_matrix_add(Vm *vm, Value *args, int argc) { return v14_matrix_pair(vm, args, argc, "matrix_add", 0); }
@@ -427,8 +441,8 @@ static Value bi_matrix_scale(Vm *vm, Value *args, int argc) {
     if (argc != 2) vm_fail_or_warn(vm, "matrix_scale expects 2 arguments");
     ArrayVal *a = need_matrix(vm, args, argc, 0, "matrix_scale");
     double k = arg_num(vm, args, argc, 1, "matrix_scale");
-    ArrayVal *r = v14_matrix_new(a->rows, a->cols);
-    for (size_t i = 0; i < a->len; i++) r->data[i] = a->data[i] * k;
+    ArrayVal *r = v14_matrix_new_uninit(a->rows, a->cols);
+    kd_vec_scale(r->data, a->data, k, a->len);
     return v_array(r);
 }
 

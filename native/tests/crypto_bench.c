@@ -2,6 +2,7 @@
  * Prints tab-separated lines: name<TAB>value<TAB>unit
  * Consumed by scripts/bench_crypto.py. */
 #include "crypto.h"
+#include "cb.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +91,33 @@ int main(void) {
     for (int r = 0; r < x_reps; r++) cosmic_x25519_base(key, shared);
     dt = now_seconds() - t0;
     printf("x25519_base\t%.2f\tops/s\n", x_reps / dt);
+
+    /* v23: raw ChaCha20 stream, constant-time compare, CRC32 */
+    t0 = now_seconds();
+    for (int r = 0; r < reps; r++) cosmic_chacha20_xor(key, nonce, 1, buf, out, big);
+    dt = now_seconds() - t0;
+    printf("chacha20\t%.2f\tMB/s\n", (double)big * reps / dt / (1024.0 * 1024.0));
+
+    {
+        unsigned char cmp[1024];
+        memset(cmp, 0, sizeof cmp);
+        int iters = 200000;
+        volatile int sink = 0;
+        t0 = now_seconds();
+        for (int r = 0; r < iters; r++) sink += cosmic_ct_equal(buf, cmp, sizeof cmp);
+        dt = now_seconds() - t0;
+        printf("ct_equal_1k\t%.2f\tMops/s\n", (double)iters / dt / 1e6);
+        (void)sink;
+    }
+
+    {
+        volatile uint32_t crcsink = 0;
+        t0 = now_seconds();
+        for (int r = 0; r < 5; r++) crcsink ^= crc32_compute(buf, big);
+        dt = now_seconds() - t0;
+        printf("crc32\t%.2f\tMB/s\n", (double)big * 5 / dt / (1024.0 * 1024.0));
+        (void)crcsink;
+    }
 
     unsigned char seed[32], pub[32], sig[64], msg[64];
     for (int i = 0; i < 32; i++) seed[i] = (unsigned char)(i + 3);

@@ -1,0 +1,46 @@
+#% Cosmic ASM v23.6 "Youmu" — OpenGL 1.1 窗口示例：旋转的彩色三角形
+#% Run on Windows: cosmic run examples/gl_hello.cos
+#% Headless/Linux: gl_available() == 0，脚本直接退出（OpenGL 仅在 Windows 可用）。
+
+#%include = "../lib/gl.cos"
+
+function run_demo()
+{
+    gl_open("Cosmic GL - Youmu", 640, 480)
+    gl_setup_2d(640, 480)
+
+    let angle = 0.0
+    let frames = 0
+    while (gl_poll() == 1)
+    {
+        gl_viewport(0, 0, 640, 480)
+        gl_clear_color(0.06, 0.08, 0.16, 1.0)
+        gl_clear()
+
+        gl_push_matrix()
+        gl_translate(320.0, 240.0, 0.0)
+        gl_rotate(angle, 0.0, 0.0, 1.0)
+        gl_color(1.0, 0.35, 0.25)
+        gl_triangle(-140.0, 120.0, 140.0, 120.0, 0.0, -150.0)
+        gl_color(0.25, 0.75, 1.0)
+        gl_rect_outline(-180.0, -180.0, 360.0, 360.0, 3.0)
+        gl_pop_matrix()
+
+        gl_color(0.9, 0.9, 0.95)
+        gl_rect(20.0, 20.0, 120.0, 10.0)
+        gl_swap()
+        set angle = angle + 1.5
+        set frames = frames + 1
+    }
+    gl_close()
+    print(text_concat("frames rendered: ", to_text(frames)))
+}
+
+if (gl_available() == 0)
+{
+    print("OpenGL is not available on this platform build")
+}
+else
+{
+    run_demo()
+}

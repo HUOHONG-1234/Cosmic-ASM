@@ -1,0 +1,58 @@
+#% Cosmic ASM v23.6 "Youmu" — OpenGL 1.1 离屏渲染示例：画一张图并保存 PNG 截图
+#% Run on Windows: cosmic run examples/gl_offscreen.cos [output.png]
+#% Headless/Linux: gl_available() == 0，脚本打印提示后退出。
+
+#%include = "../lib/gl.cos"
+
+function draw_scene(w, h)
+{
+    gl_setup_2d(w, h)
+    gl_clear_color(0.05, 0.10, 0.20, 1.0)
+    gl_clear()
+
+    #% 背景渐变条
+    let k = 0
+    let t = 0.0
+    while (k < 16)
+    {
+        set t = k / 15.0
+        gl_color(0.10 + 0.25 * t, 0.15 + 0.35 * t, 0.35 + 0.45 * t)
+        gl_rect(0.0, h * t, w * 1.0, h / 15.0 + 1.0)
+        set k = k + 1
+    }
+
+    #% 一个大红三角形和一块青色方块
+    gl_color(0.95, 0.25, 0.20)
+    gl_triangle(w * 0.15, h * 0.85, w * 0.55, h * 0.85, w * 0.35, h * 0.25)
+    gl_color(0.20, 0.85, 0.90)
+    gl_rect(w * 0.55, h * 0.30, w * 0.28, h * 0.40)
+
+    #% 黄色线框
+    gl_color(1.0, 0.90, 0.25)
+    gl_rect_outline(w * 0.08, h * 0.08, w * 0.84, h * 0.84, 2.0)
+    gl_finish()
+}
+
+function run_demo()
+{
+    let out = "gl_offscreen.png"
+    if (args_count() > 0)
+    {
+        set out = args_at(0)
+    }
+    gl_open_offscreen(320, 240)
+    draw_scene(320, 240)
+    let px = gl_read_pixels(0, 0, 320, 240)
+    print(text_concat("pixels:", to_text(bytes_len(px))))
+    print(text_concat("screenshot:", to_text(gl_screenshot(out))))
+    gl_close()
+}
+
+if (gl_available() == 0)
+{
+    print("OpenGL is not available on this platform build")
+}
+else
+{
+    run_demo()
+}

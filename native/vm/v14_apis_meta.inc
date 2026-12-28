@@ -47,7 +47,7 @@ typedef struct V14JNode {
 
 static void v14_jfree(V14JNode *n) {
     if (!n) return;
-    if (n->big) { free(n->big->d); free(n->big); }
+    if (n->big) bi_free_raw(n->big);
     free(n->s);
     for (int i = 0; i < n->n; i++) {
         v14_jfree(n->vals[i]);
@@ -207,7 +207,10 @@ static V14JNode *v14_json_parse_number(const char **p, int *ok) {
             n->i = (int64_t)v;
         } else if (errno == ERANGE && end && *end == 0) {
             n = v14_jnew(V14_J_BIGINT);
+            /* untracked: v14_jfree frees it with bi_free_raw outside the GC */
+            GcHeap *prev_gc = gc_set_current_heap(NULL);
             n->big = bi_from_text(buf);
+            gc_set_current_heap(prev_gc);
         } else {
             is_float = 1;
         }

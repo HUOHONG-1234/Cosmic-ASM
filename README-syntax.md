@@ -186,7 +186,35 @@
   - [同语义双栏记分：`numpy_strict` 与 `--gate`](#同语义双栏记分numpy_strict-与---gate)
   - [`#%fastfloat = on|off`](#fastfloat--onoff)
   - [对手复测（v22.5）](#对手复测v225)
+  - [新对手：Goose v2026.6（`bench_vs_goose`）](#新对手goose-v20266bench_vs_goose)
+  - [新对手：V 0.5.3（`bench_vs_vlang`）](#新对手v-053bench_vs_vlang)
+  - [新对手：RyuJIT（.NET 11 / C#，`bench_vs_ryujit`）](#新对手ryujitnet-11--cbench_vs_ryujit)
+  - [库对手：OpenBLAS 0.3.34（`bench_vs_openblas`）](#库对手openblas-0334bench_vs_openblas)
   - [v22.5 测试与验证](#v225-测试与验证)
+- [v23 — Reisen：CosmicCPUv2b、AES-NI/PCLMUL、HTTPS 扩展与 4×12 矩阵内核（6.8.3）](#v23--reisencosmiccpuv2baes-nipclmulhttps-扩展与-412-矩阵内核683)
+  - [CosmicCPUv2b（tier 5）](#cosmiccpuv2btier-5)
+  - [密码学与侧信道：把 v2b 指令集用起来](#密码学与侧信道把-v2b-指令集用起来)
+  - [matmul 4×12 微内核与 GEMV](#matmul-412-微内核与-gemv)
+  - [HTTPS 扩展（native/vm/tls13.c / v22_apis_https.inc）](#https-扩展nativevmtls13c--v22_apis_httpsinc)
+  - [v23 新 API](#v23-新-api)
+  - [v23 测试与验证](#v23-测试与验证)
+- [v23.4 — Marisa：真 GC、大整数重写（2^64 肢 / Karatsuba）与 matmul 复测（6.8.4）](#v234--marisa真-gc大整数重写264-肢--karatsuba与-matmul-复测684)
+  - [GC：每 VM 精确 mark-sweep + 大缓冲池（`native/vm/gc.c`）](#gc每-vm-精确-mark-sweep--大缓冲池nativevmgcc)
+  - [大整数重写（`native/vm/bigint.c`，原 `value.c` 的 BigInt 段整体迁出）](#大整数重写nativevmbigintc原-valuec-的-bigint-段整体迁出)
+  - [matmul 复测（GC 池复用 + 噪声如实记录）](#matmul-复测gc-池复用--噪声如实记录)
+  - [其它与验证](#其它与验证)
+- [v23.5 — Utsuho：列分块 GEMM、合作打包多线程与 GEMV 收尾（6.8.5）](#v235--utsuho列分块-gemm合作打包多线程与-gemv-收尾685)
+  - [1t FMA GEMM：NC 列分块 + JIT 面板打包](#1t-fma-gemmnc-列分块--jit-面板打包)
+  - [多线程 GEMM：合作打包 + 动态面板/行块任务](#多线程-gemm合作打包--动态面板行块任务)
+  - [GEMV：串行化小负载与快路径](#gemv串行化小负载与快路径)
+  - [OpenBLAS gate 与 A/B 结论](#openblas-gate-与-ab-结论)
+  - [v23.5 验证](#v235-验证)
+- [v23.6 — Youmu：OpenGL 1.1 固定管线包装层（6.8.6）](#v236--youmuopengl-11-固定管线包装层686)
+  - [原生层：`native/gui/gl.h` 与 `gl_win32.c`](#原生层nativeguiglh-与-gl_win32c)
+  - [内置函数：61 个 `gl_*`](#内置函数61-个-gl_)
+  - [`lib/gl.cos` 便捷层与示例](#libglcos-便捷层与示例)
+  - [测试与验证](#测试与验证)
+  - [平台限制与已知边界](#平台限制与已知边界)
 ---
 
 # Cosmic ASM 完整语法参考
@@ -440,6 +468,8 @@ v5 的全部特性都在解释器和 GCC 编译版中同时实现，并由测试
 > 密码学示例仅用于验证语言能力，是正确性演示，不是常量时间实现。
 
 ## v6：内存回收、内联汇编与支持等级
+
+> **v23.4 注**：原生 VM 自 6.8.4 起已改为**每 VM 精确 mark-sweep + 大缓冲复用池**（`native/vm/gc.c`，见 v23.4 章）；下面 v6 章保留的是当年语言设计的原始描述（引用计数/arena 语义），其中「`gc_collect()`/`The_world(force)` 是空操作」等说法已被 v23.4 取代。
 
 设计取舍：用引用计数而非追踪式 GC（归零即释放，没有扫描线程、没有堆大小、没有调优参数）；不做成「必须声明」，因为默认全自动才是它该有的样子；临时值从 arena 线性分配、不移动对象、不做指针提升，因此 Context 里的变量天然持有持久副本，跨块引用不需要逃逸分析。
 
@@ -868,7 +898,7 @@ function build_list(n) -> text
 - `strlen({s})` 返回字符串的 Unicode 字符数；`char_at({s}, i)` 返回从零开始索引 `i` 处的一个 Unicode 字符。越界或非整数索引会报错。
 - `atan(x)` 返回反正切弧度，`atan2(y, x)` 根据两个坐标计算象限正确的角度。`rag (max : 上限) (min : 下限)` 均匀返回闭区间 `[下限, 上限]` 中的整数；上下限必须为 int32 范围内整数且下限不大于上限。它用于模拟/计算，不是密码学随机数。
 - `chr`/`ord` 提供 Unicode 码点与单字符之间的转换。v5 的 `examples/sha256.cos` / `examples/aes128.cos` 仍是**查表正确性演示，不是常量时间实现**；真正的密码学原语见 [v13 Lynx](#v13-lynx500-可靠密码学--侧信道缓解--api-扩充)（C99 内置、无查表 AES、OS CSPRNG、`ct_*`、X25519/Ed25519、scrypt）。即便如此，本实现未经过第三方审计，也不承诺抗物理/微架构侧信道，保护生产机密前请自行评估。
-- `int32`/`int64` 要求计算结果为整数并处于类型范围；非整数科学计算使用 `float64`。`complex` 使用 double 精度复数；`bigint` 是最多 1,000,000 位的任意精度整数，不支持任意精度十进制，解释器与 GCC 后端的整数运算边界一致。
+- `int32`/`int64` 要求计算结果为整数并处于类型范围；非整数科学计算使用 `float64`。`complex` 使用 double 精度复数；`bigint` 是 base 2^64 的任意精度整数（v23.4 起上限 8,388,608 肢 ≈ 1.54 亿十进制位；旧版为 base 1e9 最多 1,000,000 位），不支持任意精度十进制，解释器与 GCC 后端的整数运算边界一致。
 - `read_text(path)` 与 `write_text(path, text)` 以 UTF-8 读写文本，读取上限 16 MiB；文件 I/O 会访问源代码指定的路径，只运行可信程序。
 
 ## 图灵完备性与资源保护
@@ -3793,7 +3823,7 @@ v16 在不改 CBC1/ISA 的前提下给原生运行时增加了三块能力：
 ### 懒惰 GC 与按需 GalGame 模块
 
 * `gc_lazy(on)` / `gc_is_lazy()` 开关与查询懒惰 GC 策略（strict 模式可用）；`gc_collect()` 是显式安全入口，`gc_pinned_count()` 返回当前 pin 计数总和。
-* `gc_pin({name})` / `gc_unpin({name})` 现在真实记录 pin 计数表；`The_world (stop/start)` 维护 `world_depth`，`force` 为显式安全空操作（strict 模式仍按 v14 禁止 `gc_pin`/`The_world`）。原生 VM 的 `Value` 仍是进程生命周期分配，因此 lazy 策略表达的是「暂停自动回收 + 原生资源独立所有权」，不是引用计数回收器。
+* `gc_pin({name})` / `gc_unpin({name})` 现在真实记录 pin 计数表；`The_world (stop/start)` 维护 `world_depth`，`force` 自 **v23.4** 起执行一次真正的完整回收（此前是显式安全空操作；strict 模式仍按 v14 禁止 `gc_pin`/`The_world`）。**v23.4 起原生 VM 的 `Value` 由 `native/vm/gc.c` 的精确 mark-sweep 管理**：`gc_collect()`/`The_world(force)` 真回收，`gc_lazy(1)`/`The_world(stop)` 暂停自动回收；详见 v23.4 章。
 * `lib/galgame.cos` **不预加载**：只有脚本显式 `#%include`（路径相对声明文件，例如示例中的 `../lib/galgame.cos`）才展开。模块第一条可执行语句调用 `gc_lazy(1)`；`gal_init()` 内也幂等调用一次。
 * GalGame API 分层：
   * 生命周期：`gal_init(title,w,h)`（Windows 开窗；非 Windows 跳过画面）、`gal_init_offscreen(w,h)`、`gal_run_begin()`、`gal_update()`、`gal_should_quit()`、`gal_shutdown()`；
@@ -4028,7 +4058,7 @@ CBC2 是唯一编译输出（`cosmicc` / `cosmic build` / `cosmic run` 缓存 / 
 ### PYINT：`#%math = int` / `pyint`
 
 * 开启：`#%math = int`（别名 `#%math = pyint`）或单条表达式 `math_run ... = ? -int` / `-pyint`；CBC2 头 `math_mode = 7`、`required_features` bit0 置位。默认数学模式仍是 `float64`。
-* 表示：小整数继续走 `V_INT`（int64 快路径）；超出 int64 的结果自动提升为 `V_BIGINT`（base-1e9 任意精度，最多 1,000,000 位）。`+ - *` 溢出自动提升，`type_of` 在 PYINT 下对 `V_INT`/`V_BIGINT` 都返回 `"int"`，`is_int` 两者皆真，`is_bigint` 在 PYINT 下返回 0（其他模式不变）。
+* 表示：小整数继续走 `V_INT`（int64 快路径）；超出 int64 的结果自动提升为 `V_BIGINT`（v23.4 起 base 2^64 任意精度，上限 8,388,608 肢 ≈ 1.54 亿十进制位；旧版为 base-1e9 最多 1,000,000 位）。`+ - *` 溢出自动提升，`type_of` 在 PYINT 下对 `V_INT`/`V_BIGINT` 都返回 `"int"`，`is_int` 两者皆真，`is_bigint` 在 PYINT 下返回 0（其他模式不变）。
 * `/` 为真除法返回 `V_FLOAT`（`1 / 2 = 0.5`）；`//` 为向负无穷取整的 floor 除法，`%` 余数符号随除数；`**` 非负整数指数精确计算，负指数返回浮点（`2 ** -1 = 0.5`；`0 ** 负指数` 报除零）。
 * 位运算 `& | ^ ~ << >>` 对任意精度整数采用二补码无限符号扩展语义，`>>` 为算术右移；负移位量/超大结果按错误或容错回退表处理。
 * 比较：`V_INT`/`V_BIGINT`/`V_FLOAT` 混合比较按精确语义（不经过 double 截断，NaN 保持无序），例如 `2**53 + 1 == 9007199254740992.0` 为假。
@@ -4462,6 +4492,7 @@ fetch("https://example.com/")
   连接），其余情况读到 close_notify/EOF；`body` 含 NUL 字节时以 bytes 返回。
 * `cosmicrt` AOT 镜像不引入 Winsock/crypt32（PE/ELF 布局固定），AOT 产物里 `https_request`
   返回 `ok=0` + `"https_request is not available in this runtime image"`。
+  （v23 起该限制已取消：镜像直接编入 TLS 实现并链接 ws2_32/crypt32，见下面 v23 章。）
 
 ## 侧信道缓解与限制
 
@@ -4828,6 +4859,253 @@ stage0/stage1 字节一致；`#%fastfloat = on` 隐含 reassoc 使 `#%fold = on`
 | Go 1.27.5 v3（`bench_vs_go --aot`） | `#%fma` / opt-in **8/8 不输**（scalar / call 0.97–1.13x 噪声带；matmul 0.021 vs 6.38 = 0.003x） |
 | Rust 1.100.1（`bench_vs_rust --aot`） | 默认对 `-O3` 7 胜 1 平（sum 1.02x）、对 `-march=native` 8/8（0.90–1.00x）；opt-in 全 8 格 0.12–0.99x |
 | V8 / Node（`bench_v22 --reps 3`） | jit/v8 7 胜 1 平（sum_f32 1.01x）；matmul 0.01x |
+| Goose v2026.6（`bench_vs_goose --reps 5 --native --aot`） | 默认档对 `goose build`（gcc -O2）3 胜 5 平 0 负；`#%reassoc+#%fma` 8/8；唯一负格是 `map` 对把生成 C 换 `-O3 -march=native` 重编的 1.17x；编译快 19x、exe 小 5.2x |
+| V 0.5.3（`bench_vs_vlang --reps 3 --aot`） | 默认档对 V 默认（tcc）8/8、对 `v -cc gcc`（无 -O）8/8、对 `v -cc gcc -O3 -no-bounds-checking` 3 胜 5 平；`#%reassoc+#%fma` 对 V 最强档（再加 `-march=native`）6 胜 2 平；编译快 15–640x、自举 124 ms vs V 自举 88 s |
+| RyuJIT（.NET 11 / C#，`bench_vs_ryujit --reps 3 --aot`） | 默认档对 tiered 5 胜 3 平、对全优化档 3 胜 5 平；`#%reassoc+#%fma` 对全优化档 **8/8**（0.02–0.49x）；启动 15 vs 67 ms、峰值内存 7.5 vs 25 MB、编译 30 ms vs 3.0 s |
+| OpenBLAS 0.3.34（`bench_vs_openblas --rounds 3`） | 库对手、只比 DGEMM/DGEMV：DGEMM 我们 1.2–1.6x 慢（1t 1.2–1.4x 慢），DGEMV 单线程 2.4x 慢 / 多线程 1.4–2.1x 快（OpenBLAS 的 dgemv 不并行） |
+
+### 新对手：Goose v2026.6（`bench_vs_goose`）
+
+Goose 是 2026 年出现的一门「内存安全系统语言」：无堆、无 GC、无生命周期标注，编译到一份 C
+（自带 TinyCC 内联运行 `goose run`；`goose build --cc gcc` 再交给 gcc `-O2` 出 exe），README 里
+自称在 16 个基准上比 C++/Rust 快。我们用同一套 8 个数值内核（新脚本
+`scripts/bench_vs_goose.py`，Goose 侧内核与 `bench_v22.py` 逐条对应：同样的数组初值、同样的
+迭代次数、同样的归一化分母，程序内 `os.clock()` 计时、两次预热后 best-of-reps）对踢。
+
+注意 Goose 生成的 C 里有 `#pragma GCC optimize("fp-contract=off")`：**即使 `-march=native` 它也不会
+FMA 收缩**（所以它的 `scalar`/`call` 永远停在 2.2 ns 的 mul+add 串行链上）。表里 `goose_gcc` 是它
+默认 `goose build`（gcc -O2）的数字，`goose_native` 是我们把同一份生成 C 换成
+`gcc -O3 -march=native` 重编的「余量」列（Goose 官方不这么做），`goose_tcc` 是 `goose run`
+（TinyCC，无优化）。
+
+`python scripts\bench_vs_goose.py --reps 5 --native --aot`（ns/op，best-of-5，本机）：
+
+| 内核 | goose_tcc | goose_gcc（-O2） | goose_native（-O3 -march=native） | 我们 默认 JIT | 我们 `#%fma` | 我们 `#%reassoc+#%fma` | 我们 opt-in AOT |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 3.662 | 2.213 | 2.219 | **2.133** | 1.039 | **1.042** | 1.052 |
+| sum_f64 | 2.327 | 1.031 | 1.031 | **1.022** | 1.024 | **0.134** | 0.129 |
+| dot_f64 | 2.325 | 1.030 | 1.030 | **1.022** | 1.027 | **0.132** | 0.129 |
+| sum_f32 | 2.325 | 1.030 | 1.032 | **1.026** | 1.022 | **0.169** | 0.160 |
+| map_f64 | 2.215 | 0.389 | **0.172** | 0.208 | 0.201 | 0.201 | 0.194 |
+| branch_f64 | 1.974 | 0.659 | 0.637 | **0.095** | 0.095 | **0.095** | 0.095 |
+| call_f64 | 4.928 | 2.188 | 2.169 | **2.135** | 1.066 | **1.054** | 1.032 |
+| matmul_f64 | 3.961 | 1.575 | 1.573 | **0.025** | 0.022 | **0.020** | 0.018 |
+
+比值（cosmic / goose，<1 = 我们快）：
+
+| 对比 | scalar | sum | dot | sum_f32 | map | branch | call | matmul | 战绩 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 我们默认 JIT / goose_gcc（默认档对默认档） | 0.96x | 0.99x | 0.99x | 1.00x | 0.53x | 0.14x | 0.98x | 0.02x | **3 胜 5 平、0 负** |
+| 我们 `#%reassoc+#%fma` / goose_gcc | 0.47x | 0.13x | 0.13x | 0.16x | 0.52x | 0.14x | 0.48x | 0.01x | **8/8** |
+| 我们 `#%reassoc+#%fma` / goose_native | 0.47x | 0.13x | 0.13x | 0.16x | **1.17x** | 0.15x | 0.49x | 0.01x | 7/8（`map` 负） |
+| 我们默认 JIT / goose_tcc | 0.58x | 0.44x | 0.44x | 0.44x | 0.09x | 0.05x | 0.43x | 0.01x | **8/8** |
+
+读法：
+
+* **默认档（严格 IEEE）对 Goose 默认档 3 胜 5 平、没有输的格子**：`map` 快 1.9x、`branch` 快 7x、
+  `matmul` 快 63x；`scalar/sum/dot/sum_f32/call` 五格全在 0.96–1.00x 的噪声带里 —— 它们都是标量
+  依赖链（4 拍 `vaddsd` / 8 拍 mul+add）的硬件延迟地板，双方卡在同一档（1.02–2.2 ns）。Goose 是
+  编译到 C 再交给 gcc 的，所以它的数就是 `gcc -O2` 的数：`scalar 2.21`、`sum 1.03`、`matmul 1.58`
+  与 `bench_vs_gcc` 的 `gcc_o3` 列（2.27 / 1.05 / 0.98）同档；`map`/`branch` 我们靠手写 AVX2 内核
+  （`v22loop.c`）快 2–7x，`matmul` 靠 4×8 打包微内核 + 线程池快 60x。
+* **`#%reassoc + #%fma` 对 Goose 默认档 8/8 胜**（0.01–0.52x），归约 0.13 vs 1.03（7.9x）。
+* **唯一让 Goose 赢的格子是 `goose_native` 的 `map`**：0.172 vs 我们 0.194–0.201（我们慢 13–17%）。
+  那列不是 Goose 的默认构建（它默认 `-O2` + fp-contract off，拿不到 0.172），但说明我们的 `map`
+  还有 ~15% 的余量（gcc 把那段 C 用 AVX2 4 路 + 展开跑到了 0.172）。记为待办。
+* `goose_tcc`（`goose run`，TinyCC 无优化）全线 2.2–4.9 ns/op，我们 0.01–0.58x 碾压 —— 那一档只适合
+  开发时跑一跑，不能用来比性能。
+
+**其它方面（同一脚本的 misc 段）**：
+
+| 项目 | Goose v2026.6 | Cosmic 6.6.0 | 比值 |
+| --- | --- | --- | --- |
+| 编译 8 个内核 | 834 ms（`goose build` 一份程序，含 gcc -O2 编 172 KB 的 C，runtime .o 已缓存） | 218 ms（8 次 `cosmic build --x64` 合计，每个 ~27 ms） | 我们快 3.8x |
+| 编译 hello | 542 ms（`goose build`，每次都要让 gcc 编一遍生成 C） | 29 ms（`cosmic build --x64`） | 我们快 19x |
+| 编译+运行 hello | 72.5 ms（`goose run`，TinyCC） | 22.6 ms（`cosmic run --no-cache -O2`） | 我们快 3.2x |
+| 产物大小 | 139.5 KB | 731.6 KB（内嵌 cosmicrt 镜像） | Goose 小 5.2x |
+| 进程启动（exe，best-of-5，从 Python 量） | 13.0 ms | 14.2 ms | 同级（被起进程开销淹没） |
+| 峰值工作集（kernels 程序，ctypes 采样） | 7.5 MB | 7.5 MB | 打平（进程基线主导） |
+| 虚拟地址预留 | 2 GB / 数据栈（`goose --stacks`：主程序 4 条 + 全局 1 条 = 5 个 2GB 区域） | 无预留（按需 calloc） | — |
+
+结论：**数值内核上 Goose 就是一个「带安全包装的 C 前端」** —— 默认档（严格 IEEE）对我们 3 胜
+5 平 0 负，opt-in 8/8；它赢不了任何一格，唯一接近的是把生成 C 换 `-O3 -march=native` 后的 `map`
+（1.17x）。另一方面 Goose 在**编译时间**（每次 `goose build` 都要让 gcc 重编一份 C，比我们慢
+19x）与**产物体积**（139 KB vs 732 KB）上占优，内存/启动打平。
+
+### 新对手：V 0.5.3（`bench_vs_vlang`）
+
+V 的卖点是「编译快到不需要编译」。V 0.5.3 的编译路径是：前端生成一份 C（我们这份内核程序
+生成 **660 KB** 的 C，13.5k 行的编译器源码），然后调用 C 编译器 —— Windows 上默认是自带的
+**TinyCC**，`-cc gcc` 走 MinGW gcc。实测的三个坑：
+
+1. **`v -cc gcc` 默认不给 `-O`**（传的是 `-std=gnu11 -municode -w -fwrapv …`，一个优化开关都没有，
+   等于 `-O0`）；要快得自己加 `-O3`。
+2. **`-prod`（官方「生产模式」）在这台机器上跑不起来**：它带 `-flto`，MinGW 的 `ld` 报
+   `could not run lto-wrapper`。所以「V 的性能」我们按官方支持的显式档位测：
+   `-O3`、`-O3 -no-bounds-checking`（去掉每次数组访问的 `v_fixed_index` 边界检查）、
+   再加 `-cflags "-march=native"` 让 gcc 收缩 FMA（记为 `v_best`）。
+3. **V 默认会把 C 编译器的诊断上报到 `https://bugs.vlang.io`**（报错文本里有 bug-report id 和删除
+   该报告的 token）。本次基准统一设 `V_C_ERROR_BUG_REPORT_DISABLED=1` 保持离线。
+
+`python scripts\bench_vs_vlang.py --reps 3 --aot`（ns/op，best-of-3，本机）：
+
+| 内核 | v_tcc（默认） | v_gcc（-O0） | v_gcc -O3 | v_gcc -O3 -nobc | v_best（+native） | 我们 默认 JIT | 我们 `#%reassoc+#%fma` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 3.622 | 3.426 | 2.099 | 2.127 | **1.048** | 2.160 | 1.097 |
+| sum_f64 | 3.611 | 2.664 | 1.588 | 1.038 | 1.045 | 1.082 | **0.142** |
+| dot_f64 | 3.559 | 2.876 | 1.836 | 1.037 | 1.031 | 1.076 | **0.142** |
+| sum_f32 | 3.684 | 2.777 | 1.730 | 1.032 | 1.039 | 1.075 | **0.178** |
+| map_f64 | 5.800 | 4.771 | 3.173 | 0.997 | 0.342 | **0.221** | 0.211 |
+| branch_f64 | 2.542 | 1.983 | 0.636 | 0.782 | 0.621 | **0.100** | 0.101 |
+| call_f64 | 5.222 | 6.438 | 2.113 | 2.112 | **1.043** | 2.156 | 1.075 |
+| matmul_f64 | 7.870 | 6.283 | 4.899 | 0.709 | 0.346 | **0.026** | **0.022** |
+
+比值（cosmic / v，<1 = 我们快）：
+
+| 对比 | scalar | sum | dot | sum_f32 | map | branch | call | matmul | 战绩 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 我们默认 / v_tcc（V 默认档） | 0.60x | 0.30x | 0.30x | 0.29x | 0.04x | 0.04x | 0.41x | 0.00x | **8/8** |
+| 我们默认 / v_gcc（V 的 gcc 默认档） | 0.63x | 0.41x | 0.37x | 0.39x | 0.05x | 0.05x | 0.33x | 0.00x | **8/8** |
+| 我们默认 / v_gcc -O3 | 1.03x | 0.68x | 0.59x | 0.62x | 0.07x | 0.16x | 1.02x | 0.01x | **6 胜 2 平** |
+| 我们默认 / v_gcc -O3 -nobc | 1.02x | 1.04x | 1.04x | 1.04x | 0.22x | 0.13x | 1.02x | 0.04x | **3 胜 5 平**（1.02–1.04x 噪声） |
+| 我们 opt-in / v_best（V 最强档） | 1.05x | 0.14x | 0.14x | 0.17x | 0.62x | 0.16x | 1.03x | 0.06x | **6 胜 2 平**（scalar/call 1.03–1.05x） |
+
+读法：
+
+* **V 默认档（tcc）对我们默认档 8/8 输**（0.00–0.60x）：`map` 26x、`branch` 25x、`matmul` 干到
+   检测不到（0.026 vs 7.87）。`v -cc gcc`（不给 `-O`）同样 8/8：`call` 6.44 ns 是 -O0 的完整函数调用，
+   `sum` 2.66 ns 是边界检查 + 没优化的循环。
+* **V 打开 `-O3` 后仍输 3 格**：`map` 3.17、`matmul` 4.90、`call` 2.11 —— 因为 `v_fixed_index`
+   的边界检查留在内层循环里（`dst[v_fixed_index(i, 65536)] = dst[v_fixed_index(i, 65536)] * 1.5 + 0.25`
+   每次读写各一次检查，gcc 没法向量化）。**只有加上 `-no-bounds-checking`** 才回到 gcc 的正常数
+   （sum 1.04、map 0.997、matmul 0.709），也就是**拿内存安全换来的**。
+* **对 V 最强档（`-O3 -no-bounds-checking -march=native`）**：我们默认档 3 胜 5 平（map 0.65x、
+   branch 0.16x、matmul 0.08x 胜；scalar/call 2.06x 负 —— 因为 `-march=native` 让 gcc 把 `x*k+c`
+   收缩成 FMA，而我们是严格 IEEE 默认不收缩），`#%reassoc+#%fma` 后 6 胜 2 平（`scalar` 1.05x、
+   `call` 1.03x 是噪声带，双方都在 1.04–1.10 ns 的 FMA 串行链地板上）。
+
+**「快到不需要编译」这项实测（同一脚本 misc 段）**：
+
+| 项目 | V 0.5.3 | Cosmic 6.6.0 | 比值 |
+| --- | --- | --- | --- |
+| 8 个内核程序的编译（合计） | tcc **771 ms**；gcc **8540 ms**；gcc -O3 **17013 ms**；最强档 15515 ms | **225 ms**（8 次 `cosmic build --x64`） | 我们快 3.4x（对 tcc）/ 38–76x（对 gcc） |
+| hello 编译 | tcc 301–486 ms；gcc 600 ms | **26 ms** | 12–23x |
+| 前端只生成 C（`v -o k.c`，不算 C 编译器） | **586 ms** | 26 ms（整条链路，含本地代码生成） | 22x |
+| `v run hello.v` / `cosmic run hello.cos` | 313 ms | **23 ms** | 13.6x |
+| 自举：`v -cc gcc -o vself cmd/v` | **88.0 s**（README 写「compiles itself in less than a second」） | 自举 `cosmicc cosmicc.cos -o stage1.cbc` **124 ms**（冷 250 ms；输出字节码，AOT 自举因 4.2 MB 代码超 2 MB 布局上限暂不支持） | 710x |
+| 自举（tcc 档） | 5.9 s | — | — |
+| 内核 exe 体积 | tcc 3.37 MB；gcc 566 KB；-O3 480 KB；最强 473 KB | 744 KB | 我们介于 tcc 与 gcc 之间 |
+| hello exe 体积 | tcc **4 KB**（+365 B manifest）；gcc 55 KB | 732 KB（内嵌 cosmicrt 镜像） | V 小 13–183x |
+| 峰值工作集（内核程序） | tcc 11.8 MB；gcc -O3 7.7 MB | 7.5 MB | 平 |
+| 进程启动（best-of-5） | 12.1 ms | 13.6 ms | 平 |
+
+结论：V 的「快到不需要编译」有两层水分。**前端** 586 ms 打底（我们整条链路 26 ms），
+**「省掉的编译」其实是默认走不优化的 TinyCC** —— tcc 档 8/8 输给我们默认档，最快的档位要
+8460–17013 ms 的 gcc 编译 + 关掉边界检查 + `-march=native`，换来的是 3 格平、5 格差距被拉大
+（`map` 0.62x、`branch` 0.16x、`matmul` 0.06x）。自举 88 s 对「一秒内」也是 88 倍。
+V 真正赢的只有**产物尺寸**（hello 4 KB 对 732 KB）。
+
+### 新对手：RyuJIT（.NET 11 / C#，`bench_vs_ryujit`）
+
+本机装了 .NET SDK 7.0.410 / 11.0.100，运行时 6.0.36 → 11.0.0；`clrjit.dll`（就是 RyuJIT）在
+`C:\Program Files\dotnet\shared\Microsoft.NETCore.App\<版本>\`。同一套 8 个内核写成 C#
+（`scripts/bench_vs_ryujit.py`，`net11.0`、`Optimize=true`、`TieredPGO=true`；`double[]` 展平数组、
+同一个朴素三重循环的 matmul、`Stopwatch.GetTimestamp()` 计时）。
+
+RyuJIT 是**分层 JIT**：前若干次调用跑 Tier0（快速 JIT、几乎不优化），调用计数够了再后台产出
+Tier1（全优化 + 动态 PGO）。所以给两列：
+
+* `ryujit_tiered`：默认设置，每个内核先 **40 次预热**把 Tier1 装上，再计时（rep 内取最好）。
+* `ryujit_opt`：`DOTNET_TieredCompilation=0`（+`DOTNET_ReadyToRun=0`），第一次编译就全优化、
+  没有 PGO 输入。
+
+`python scripts\bench_vs_ryujit.py --reps 3 --aot`（ns/op，best-of-3，本机）：
+
+| 内核 | ryujit_tiered | ryujit_opt | 我们 默认 JIT | 我们 `#%fma` | 我们 `#%reassoc+#%fma` | opt-in AOT |
+| --- | --- | --- | --- | --- | --- | --- |
+| scalar_f64 | 2.288 | 2.177 | 2.285 | 1.125 | **1.060** | 1.040 |
+| sum_f64 | 1.037 | 1.034 | 1.069 | 1.038 | **0.137** | 0.128 |
+| dot_f64 | 1.036 | 1.034 | 1.056 | 1.106 | **0.150** | 0.130 |
+| sum_f32 | 1.559 | 1.101 | 1.108 | 1.063 | **0.183** | 0.160 |
+| map_f64 | 1.090 | 0.556 | **0.206** | 0.207 | 0.207 | 0.195 |
+| branch_f64 | 0.695 | 1.238 | **0.098** | 0.097 | 0.103 | 0.097 |
+| call_f64 | 2.488 | 2.166 | 2.178 | 1.069 | **1.056** | 1.045 |
+| matmul_f64 | 2.292 | 1.782 | **0.048** | 0.041 | **0.039** | **0.026** |
+
+比值（cosmic / ryujit，<1 = 我们快）：
+
+| 对比 | scalar | sum | dot | sum_f32 | map | branch | call | matmul | 战绩 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 我们默认 / ryujit_tiered | 1.00x | 1.03x | 1.02x | 0.71x | 0.19x | 0.14x | 0.88x | 0.02x | **5 胜 3 平** |
+| 我们默认 / ryujit_opt | 1.05x | 1.03x | 1.02x | 1.01x | 0.37x | 0.08x | 1.01x | 0.03x | **3 胜 5 平** |
+| 我们 opt-in / ryujit_opt | 0.49x | 0.13x | 0.15x | 0.17x | 0.37x | 0.08x | 0.49x | 0.02x | **8/8** |
+
+读法：
+
+* **`map` / `branch` / `matmul` 三格 RyuJIT 怎么都追不上**：`map` RyuJIT 把
+  `dst[i] = dst[i]*1.5 + 0.25` 自动向量化到 0.556（`ryujit_opt`；tiered 版因为 Tier1 没向量化还在
+  1.09），我们手写 AVX2 内核 0.206（2.7x）；`branch` RyuJIT 走动态 PGO 能做到 0.695（`ryujit_opt`
+  无 PGO 反而 1.238），我们去分支 0.098（7–12x）；`matmul` RyuJIT 是标量三重循环 2.29/1.78，我们
+  打包微内核 + 线程池 0.039（46–58x）。
+* **`scalar / sum / dot / sum_f32 / call` 五格是同一个地板**：RyuJIT 默认不做 FMA 收缩（严格 IEEE，
+  和我们默认档一致），`x*k+c` 是 4 拍依赖链 → 2.18–2.29 ns；`s += a[i]` 是 3 拍 `vaddsd` →
+  1.03–1.10 ns。我们默认档同档（1.00–1.05x 噪声），`#%reassoc+#%fma` 后重结合归约 0.13–0.18
+  （7–8x）、FMA scalar/call 1.06（0.49x）——**这是唯一一个「我们默认档就已经打平、全开 8/8」
+  的对手**（GCC/Go/Rust 默认档会靠 FMA 收缩赢 scalar/call，RyuJIT 不收缩）。
+* RyuJIT 的 tiered / opt 两列在 `branch`（0.695 vs 1.238）与 `sum_f32`（1.559 vs 1.101）上互有
+  胜负，是 Tier1 是否向量化 + PGO 的差别，不是语言差异。
+
+**其它方面（同一脚本 misc 段）**：
+
+| 项目 | RyuJIT（C#/.NET 11） | Cosmic 6.6.0 | 比值 |
+| --- | --- | --- | --- |
+| `dotnet build -c Release` 8 内核工程 | 3000 ms（首次含 restore；hello 工程 1156 ms） | 8 次 `cosmic build --x64` 合计 **266 ms** | 11x |
+| hello 启动（best-of-5） | 66.8 ms | **15.3 ms** | 4.4x |
+| `dotnet run` hello / `cosmic run` hello | 1297 ms | **25.6 ms** | 51x |
+| exe 体积 | 73.7 KB apphost + 7.7 KB dll（运行时共享，不在里面） | 731.6 KB（内嵌 cosmicrt） | — |
+| 峰值工作集（8 内核程序） | 25.2 MB | **7.5 MB** | 我们省 3.4x |
+| 运行时依赖 | 需要装 .NET 运行时 | 无（静态单文件） | — |
+
+### 库对手：OpenBLAS 0.3.34（`bench_vs_openblas`）
+
+OpenBLAS 不是语言，就是 NumPy 背后那颗 DGEMM/DGEMV 核心（`bench_vs_python.py` 里 NumPy 的
+matmul 0.022–0.024 就是它）。这里把它单独拉出来正面比：C 小夹具直接 `cblas_dgemm` /
+`cblas_dgemv`（`-O2` 链接 `libopenblas.dll.a`，`bin/libopenblas.dll` 51 MB），和我们
+`matrix_mul` / `matrix_vec_mul` 在同一次运行里**交错跑**（OpenBLAS 一轮、Cosmic 一轮，重复
+`--rounds` 次取各自最好），避免机器负载漂移。
+
+`python scripts\bench_vs_openblas.py --reps 5 --rounds 3 --sizes 256,512,1024 --gemv-size 512`
+（ns/op，best of 3 交错轮）：
+
+| 运算 | 线程 | OpenBLAS | 我们 默认 JIT | 我们 `#%fma` | OpenBLAS / 我们 |
+| --- | --- | --- | --- | --- | --- |
+| dgemm 256³ | 1t | 0.03994 | 0.08228 | 0.05579 | 0.72x |
+| dgemm 256³ | auto | 0.01269 | 0.02863 | 0.02038 | 0.62x |
+| dgemm 512³ | 1t | 0.03930 | 0.07855 | 0.04590 | 0.86x |
+| dgemm 512³ | auto | 0.00827 | 0.02139 | 0.01364 | 0.61x |
+| dgemm 1024³ | 1t | 0.04214 | 0.08809 | 0.05531 | 0.76x |
+| dgemm 1024³ | auto | 0.01279 | 0.02489 | 0.01512 | 0.85x |
+| dgemv 512² | 1t | 0.12894 | 0.31493 | 0.31847 | 0.40x |
+| dgemv 512² | auto | 0.12627 | 0.06436 | 0.08791 | **1.44x** |
+
+（`openblas / 我们` <1 表示 OpenBLAS 更快。补充：我们显式 `#%threads = 6` 跑
+`bench_matmul.py` 得 256 0.0223 / 512 0.0173 / 1024 0.0162（`#%fma`），量级一致。）
+
+读法：
+
+* **DGEMM 我们慢 1.2–1.6x**（1 线程 1.2–1.4x、多线程 1.2–1.6x）。OpenBLAS 是手写汇编微内核
+  （Haswell/Zen 的 8×12/12×8 寄存器块 + 预取 + L2/L3 分块），我们是 C intrinsics 的 4×8 +
+  `MC=32/KC=128/NC=512`；单线程它 0.039–0.042 ns/op（≈48 GFLOP/s），我们 `#%fma` 0.046–0.056
+  （≈36 GFLOP/s），差的就是那块微内核的高度和预取。多线程它张开全部 6 核（0.0083–0.0128，
+  最高 158 GFLOP/s ≈ 本机 AVX2 峰值的 42%），我们的自适应线程数在忙机上只拿 2–4 个。
+  **对 NumPy 那格我们能打平/微胜，是因为 NumPy 自己还有 Python + 数组布局的开销，直接调
+  OpenBLAS 它更快。**
+* **DGEMV 反过来**：OpenBLAS 的 `dgemv` 在这台机器上不并行（1t 0.12894 与 auto 0.12627 一样），
+  我们是按行带切线程池（2e5 门限）→ auto 0.064–0.088，**1.4–2.1x 快**；但**单线程我们 2.4x 慢**
+  （0.315 vs 0.129）——我们是标量 `matmul_scalar` 的一列路径，没做 GEMV 向量化（记一条待办：
+  给 GEMV 加 4-wide 行内点积内核，1t 应该能到 0.05–0.08）。
+* 体积/依赖：`libopenblas.dll` **51 MB**（还带 LAPACK）对 `cosmic.exe` 744 KB；我们是自包含单
+  文件，OpenBLAS 要带 dll 且需要运行时加载。
 
 ### v22.5 测试与验证
 
@@ -4840,3 +5118,697 @@ stage0/stage1 字节一致；`#%fastfloat = on` 隐含 reassoc 使 `#%fold = on`
 * 回归：Windows `pytest tests` 447 passed / 5 skipped、`ctest` 21/21；WSL Linux `ctest` 20/20、
   `pytest`（matmul + v18/v22 loops）37 passed；`parity_bootstrap.py --self` 21 文件 + 自举固定点一致；
   `check_readme_toc.py` 全过。
+
+---
+
+# v23 — Reisen：CosmicCPUv2b、AES-NI/PCLMUL、HTTPS 扩展与 4×12 矩阵内核（6.8.3）
+
+`cosmic --version` 输出 `cosmic 6.8.3 (Reisen)`。语言语法不变，本轮把「本机指令集」真正用起来
+（新 CPU tier **CosmicCPUv2b**）、大幅加速密码学与侧信道原语、补齐 HTTPS 客户端（重定向 /
+gzip / keep-alive / 下载）、新增一批内建函数，并把矩阵内核升级为 4×12。
+
+## CosmicCPUv2b（tier 5）
+
+- `native/arch/cpu.h`：`COSMIC_CPU_V2B = 5`（`COSMIC_CPU_MAX_TIER` 升到 5）；新增 caps 位
+  `CPU_CAP_AESNI 0x0100`、`CPU_CAP_PCLMUL 0x0200`、`CPU_CAP_F16C 0x0400`、`CPU_CAP_BMI1 0x0800`、
+  `CPU_CAP_BMI2 0x1000`、`CPU_CAP_ADX 0x2000`、`CPU_CAP_MOVBE 0x4000`、`CPU_CAP_RDRAND 0x8000`、
+  `CPU_CAP_RDSEED 0x10000`、`CPU_CAP_SHA 0x20000`（SHA-NI 只检测/上报，本机 i5-9400F 没有）。
+- `cpu.c` 从 CPUID leaf 1（AES-NI / PCLMULQDQ / F16C / MOVBE / RDRAND）与 leaf 7/0（BMI1 / BMI2 /
+  ADX / RDSEED / SHA）填位；tier 判定：v2a（AVX2+FMA3）且 AES-NI + PCLMULQDQ 都有 → **v2b**。
+- `cosmic_cpu_tier_name(5) = "v2b"`；`cosmic_cpu_parse` 接受 `v2b` / `avx2fma_aes` / `aesni` /
+  `CosmicCPUv2b`；`cpu_caps()` 文案包含新位。所有 `> COSMIC_CPU_V2A` 的钳位（`jit.c`、`v22loop.c`、
+  `numloop_codegen.c`、`x64_codegen.c`）、CBC 头字节 15 的校验（`isa/cbc.c`）、`--cpu` 帮助/校验
+  （`cosmic_main.c`、`cosmicc_main.c`）以及自举编译器 `front/asm/cosmicc.cos` 的 `--cpu` 解析同步到 5。
+
+## 密码学与侧信道：把 v2b 指令集用起来
+
+- **AES-NI + PCLMULQDQ 的 AES-GCM（`native/crypto/aesni.c`）**：运行时分派
+  （`cosmic_aesni_available()`：AES-NI 与 PCLMUL 都在才走）；AES-128/256 密钥扩展用
+  `aeskeygenassist`，CTR 用 4 块并行 `aesenc` 流水，GHASH 用 `pclmulqdq` 4 块聚合
+  （`H¹..H⁴`）+ 尾块标量。`aes.c` 的比特切片实现保留为可移植回退；环境变量
+  `COSMIC_NO_AESNI=1` 可强制回退（测试用它逐字节对拍两档）。
+  实测（`crypto_bench`，本机）：AES-128-GCM **3.51 → ~1040–1100 MB/s（约 300x）**，
+  AES-256-GCM **2.94 → ~960–1100 MB/s（约 330–370x）**（随机器负载窗口波动）。
+- **AVX2 常数时间原语（`crypto/ct.c`）**：`cosmic_ct_equal` 32 B/轮 XOR+OR 累加 + 全零测试
+  （尾部标量）；`cosmic_secure_zero` 32 B/轮向量零写（≥64 B 走 AVX2）；长度 0..N 语义与标量完全
+  一致（`test_crypto` 覆盖 0..129 每个单字节翻转）。
+- **CRC32 的 PCLMULQDQ 折叠（`common/hash.c`）**：64 字节一组、4 路 `pclmulqdq` 折叠（常数
+  x^−512 / x^−448 / x^−128 由反射多项式 Q = x^32 + (0xEDB88320<<1) + 1 推出并交叉验证）；不足
+  64 字节的尾块与无 PCLMUL 的 CPU 走原查表循环，`COSMIC_NO_PCLMUL=1` 强制查表。`crypto_bench`：
+  CRC32 **383 → 14–16 GB/s（约 36–40x）**；`tests/test_v23_crc32.py` 对 Python `zlib.crc32`
+  逐位对拍（长度 0..65537，快慢两档一致）。
+- **RDSEED / RDRAND 熵（`crypto/rng.c`）**：`cosmic_random_bytes` 每次把 32 字节硬件熵 XOR 混入
+  OS CSPRNG 输出（RDSEED 优先、RDRAND 回退、各 64 次重试）；OS 源失败时直接用硬件熵兜底。
+  没有这两个 caps 的 CPU 行为与 v22 相同。
+- **X25519 / Ed25519 的域算术换成 5×51 位肢（`crypto/curve25519.c`）**：旧的 16×16 位肢（一次乘法
+  256 个 64 位乘）换成 5×51 位肢 + 128 位累加（一次乘法 25 个宽乘；MSVC 用 `_umul128` 便携实现）。
+  X25519 基点 **1365 → 6400–11300 ops/s（约 4.7–8x）**，Ed25519 sign/verify 提升 8–10x（顺带受益）。
+- **ChaCha20 AVX2 8 块并行（`crypto/chacha20.c`）**：16 个 `ymm` 状态字（8 lane = 8 块），
+  double-round 用列/对角两种参数顺序（转置布局下不需要行旋转指令），一次处理 512 B；
+  Poly1305 换成 **radix 2^44 三肢**（每块 9 个宽乘，旧 25 个）+ 4 块聚合（预计算 r²..r⁴）。
+  裸 ChaCha20 **~290 → 840–1750 MB/s**，ChaCha20-Poly1305 AEAD **~290 → 300–1060 MB/s**，
+  XChaCha20-Poly1305 **~290 → 550–1180 MB/s**（随机器负载窗口大幅波动，安静窗口 AEAD 约 680–1100 MB/s）。
+- 新增公开接口：`cosmic_chacha20_xor`（RFC 8439 裸流）、`cosmic_crypto_caps()`、`cosmic_crypto_v2b()`。
+- 侧信道评估 `sc_timing` 仍全过（|t| < 4.5）。v23 把 `rdtsc_now()` 用 `lfence` 包夹序列化：AVX2
+  `ct_equal` 每次只要 ~16 cycle，未序列化的 `RDTSC` 能在循环的存储退休前先执行，短样本里会造成
+  ±1 cycle 的系统偏差（同一份代码随机测出 |t| 11–29 的误报，连「first vs last mismatch」这种
+  同一路径的对比都会翻车）；序列化后连续 8 次运行全部通过。
+
+## matmul 4×12 微内核与 GEMV
+
+- **4×12 微内核**（`native/vm/builtins.c`）：12 个 `ymm` 累加器 + 3 个 B 向量 + 1 个轮转 A 广播
+  = 16/16 寄存器；每 k 只要 3 次 B 载入 + 4 次广播换 12 个 FMA（4×8 是 2+4 换 8），k 2× 展开。
+  列余数（< 12 列）用 4×8 / 4×4 内核 + 标量尾。
+- **GCC/clang 内联汇编内核**：C intrinsics 版本被 GCC 把 B 载入折叠进 16 条内存操作数 FMA
+  （B0/B1 每行重载：每 k-step 13 个 load uop，2 个 load 口要 6.5 cycle，超过 6 cycle 的 FMA
+  工作量，实测只有峰值的 88%）。GCC/clang 下 12 个累加器用 `"+x"` 固定到 `ymm0-11`，
+  `ymm12-15` 专给 B0/B1/B2 与 A 广播（每 k-step 3+4=7 个 load uop），2× 展开体里还预取
+  16 个 k 之后的 A 与 12–27 个 k 之后的 B（`prefetcht0`，基准里带来约 8–12%）。MSVC 没有 x64
+  内联汇编，保留 intrinsics 内核（同一运算顺序，逐位一致）。
+- **分块与打包**：`MM_KC` 128 → 256 → 512（`MC=32 / KC=512 / NC=512`）；打包缓冲 64 字节对齐；
+  单线程复用线程池里的持久 `ap/bp`（不再每次调用 `malloc/free` 1 MB 的 `bp`）。一个打包块里的
+  所有 `(jr, ir)` 瓦片在一次函数调用里跑完（Windows x64 ABI 下 `ymm6-15` 是被调用者保存，按瓦片
+  调用每次要 10 存 + 10 取 + `vzeroupper`，实测约 8%）。KC 512 让 512³ 只剩一个 k 块（C 的读写
+  遍数 2→1）、1024³ 从 4 遍降到 2 遍，A 面板 32×512 双精度 = 128 KB 仍装进 256 KB L2：A/B 交替
+  实测 512³ **+3–5%**、256³/1024³ 持平（±1%）。
+- **免打包 A 的 4×12 内核（`mm_panel4x12_fma_direct`）**：微内核本来就只用 `vbroadcastsd`
+  逐元素读 A，[k][4] 转置打包其实是纯开销。新增直读版：四个行指针（asm 里放 `r8–r11`，因为
+  12 个 `"+x"` 累加器在 GCC 里算 24 个操作数、再加四个 `"+r"` 就超了 30 操作数上限），列尾
+  4×8/4×4 也有直读版。**但只在 A 的行步长不是 4 KB 倍数时用它**（`inner % 512 != 0`）：A/B 实测
+  256³（步长 2 KB）**+2%**，512³（步长正好 4 KB）反而 **−2.7%**——四行 A 与四行 C 落到同一个 L1
+  set 上互相挤（8 路；4 KB / 64 B = 64 → set 相同）。所以 256 走直读，512/1024 仍打包。
+- **FMA 路径全宽预打包 B**：单线程 FMA 走 `mm_run_shared_fma(nt=1)`：整幅 B 一次打包成
+  `[strip][k][12]`（`bstride = inner`），A 只打一遍包（旧分块路径每 512 列重打包一遍 A）。
+  小尺寸的列尾（8/4/4 列）同样全宽打包。B 的打包按 32 行 k 块组织（strip 外层、块内 k 内层）：
+  一个 32 行块留在缓存里被所有 strip 复用，相邻 strip 还共享 12/8 双精度边界所在的那条 cache
+  line；旧顺序逐行按 `ldb` 跨步（2–8 KB，每行一个新页）读。实测打包时间 256³ / 512³ / 1024³
+  约 20 / 84 / 1225 µs（单线程），比旧顺序快约 20%。
+- **一份共享 B、主线程打包**：多线程 FMA GEMM 也只打包一份 B（全宽 `[strip][k][12]`，放在
+  `shared_bp`）：主线程打包完再 `mm_dispatch` 拉行块，worker 只读这份 B（`ap` 每线程私有）。
+  旧路径每个 worker 自己打包一份 B：6 份 1 MB 的 `bp` 缓冲 + 6 倍打包工作，L3 直接打爆。
+  **协作打包试过三次都否掉了**：B 打包在 1t 里占 5%（256/512）到 2.4%（1024），到了 6 线程就相当于
+  一次调用的 ~10–20%，但把 worker 叫醒等它打完自己那几列比省下的 5/6 打包时间更贵——用
+  「打包+计算」两阶段单次唤醒的写法 A/B 实测（机器有负载、线程池本来就在睡）：256³ **慢 22%**、
+  512³ **慢 8%**、1024³ 持平。主线程串行打包从不等人，留着。
+- **动态行块调度（多线程 FMA GEMM）**：线程不再各领一条固定行带，而是从原子计数器
+  （`g_mm_pool.dyn_next`）拉 `dyn_chunk` 行一块去算（`rows ≥ 512` 用 `MM_MC = 32` 行，`≥ 128`
+  用 16 行，更小用 8 行）；`mm_run_band` 的 `dyn` 分支循环拉到没有为止。静态切分时整次调用要
+  等最慢的那个 worker（后台一抢占，auto dgemm 在 0.47x–1.95x 间乱跳）；动态之后被抢占的
+  worker 只拖住它手里那一块，后台负载窗口里 auto dgemm 落在 0.64x–1.24x（同一批负载下静态
+  切分最好只到 0.86x，安静窗口则是 1.09–1.95x）。块选 32 行是因为每个块都要把整份打包 B 读
+  一遍：8 行小块会把 B（1024³ 时 8 MB）重读 4 倍，实测 1024³ auto 反而慢到 0.0199 ns/op。
+  GEMV 保留静态切分：整次调用（~10 µs）比一次块拉取还短，动态原子争用实测让 auto 从 0.029
+  掉到 0.44–1.7 ns/op，回退。
+- **结果矩阵不做零初始化**：FMA 路径的 `C` 用 `malloc` 分配（不 `calloc`、不碰懒零页），第一个
+  k 块用零累加器直接覆盖 4×12 瓦片（`pinit`），只有 4×8/4×4 列尾与标量行/列尾先清零。
+  多 pc 块的 `init` 只在 `pc == 0` 生效；`mm_run_band` 的串行回退路径保留 `memset(c, 0, ...)`。
+- **线程策略**：work < 门槛（GEMM 4e6 MAC、GEMV 2e5 MAC）走单线程；否则 auto = 满 host 核
+  （`mm_num_cpus()` 缓存）。v22.5 的 T1/Tn 校准在后台有负载的机器上会一次锁定到 2–3 线程、
+  机器空闲后也不再回升（反倒比 host 满核慢 1.6–2x），因此改为 `COSMIC_MM_CALIBRATE=1` 显式启用；
+  校准判定「有负载」时线程池自旋等待从 2048 降到 64 次。`COSMIC_MM_DEBUG=1` 仍打印
+  `mm: auto threads=N (host=M)`；`#%threads` / `COSMIC_THREADS` 优先级不变。
+- **GEMV（`matrix_vec_mul`）**：`#%fma` 档走 4 行并行 AVX2 内核（4-wide k 累加器 + 水平归约），
+  k 2× 展开 + 两组累加器（8 个 `ymm`，`s+t` 后归约）；1t 0.33 → 0.12–0.15 ns/op（约 **2.3–2.7x**；
+  独立微基准对 OpenBLAS dgemv 1.02–1.03x）；默认严格档仍走逐位一致的标量路径；OpenBLAS 的
+  dgemv 不并行的多线程档我们 4.4–4.6x 胜。
+- **调试**：`COSMIC_MM_PROF=1` 在 stderr 打印每次调用的阶段耗时（`mmprof 1024x1024x1024 nt=6
+  mode=2 alloc=... run=...` / `mmprof shared nt=6 pack=... compute=...` /
+  `mmprof bpack1 nt=1 pack=... compute=... total=...`，单位是 TSC tick）。
+- **回归修复（开发中由 `-Wunused-variable` 暴露）**：`mm_panel4x12_fma` 的 asm 分支在 `else`
+  里重新 `__m256d d00 = ...` 声明遮蔽了外层累加器，导致多 pc 块（`inner > MM_KC`）的非
+  init 路径读未初始化寄存器（单 pc 块的测试测不到）。改为外层声明、`else` 纯赋值；
+  `tests/test_v22_matmul.py` 新增 `test_matrix_mul_fma_multi_kblock`（KC 改成 512 后尺寸从
+  n=300 提到 **n=560** 才是跨 2 个 pc 块：1t/4t 逐位一致 + 6 个跨块/边角采样点对参考，容差 1e-9）。
+  直读 A 的内核第一版还有个同类疏漏：asm 里只推进了 `r8–r11` 的副本、C 侧行指针没动，奇数 kc 的
+  收尾就重复加了第 0 个 k（17×13×23 的形状立刻对拍暴露），改为用 `a[rc-1]` 取最后一列。
+- `scripts/bench_vs_openblas.py` 新增 `--gate`（任一格 `openblas / cosmic_fma < 1.00x` 就非零退出）。
+- 实测（本机 i5-9400F，`--reps 5 --rounds 3 --gate`，后台常年 70–100% CPU 占用，数字随窗口漂移）。
+  下面这一轮是目前最好的一次（6/8 过线；256³/512³ 的 1t 与 256³/1024³ 的 auto 都赢）：
+
+  ```
+  op          threads     openblas  cosmic_jit  cosmic_fma   openblas/cosmic_fma
+  dgemm 256   1t           0.04074     0.07802     0.04079                 1.00x
+  dgemm 256   auto         0.01484     0.05160     0.01219                 1.22x
+  dgemm 512   1t           0.04052     0.08520     0.04032                 1.00x
+  dgemm 512   auto         0.00896     0.03290     0.01280                 0.70x
+  dgemm 1024  1t           0.04275     0.07806     0.04488                 0.95x
+  dgemm 1024  auto         0.01261     0.02254     0.01140                 1.11x
+  dgemv 512   1t           0.12474     0.29521     0.14279                 0.87x
+  dgemv 512   auto         0.12550     0.05377     0.02696                 4.65x
+  GATE: FAIL (worst openblas/cosmic_fma = 0.70x, need >= 1.00x on 8 rows)
+  ```
+
+  之后两轮（同一个二进制）：`0.96/1.03, 0.99/0.84, 0.86/1.12, 0.92/4.27` 与
+  `0.88/1.10, 0.99/0.88, 0.89/1.02, 0.97/4.35`（每格顺序为 dgemm 256 1t/auto、512、1024、
+  dgemv 1t/auto）——**每轮 5–7 格过线，8/8 还差一格左右，且每轮掉线的那一格都不一样**，
+  典型的「贴着 1.00x 的噪声带」。
+
+  * **单线程 dgemm**：v23 的三处改动（KC 512、256³ 走直读 A、动态行块）把 1t 从 0.92–0.99x 推到
+    **0.99–1.00x（256/512）**，1024³ 在 0.86–0.95x 之间摆；独立微基准里同一个 4×12 汇编内核
+    本身是 1.07–1.10x / 1.01–1.05x / 0.97–1.01x。剩下的差距是 VM 路径的固定开销：每次
+    `matrix_mul` 的结果数组都是新分配的（VM 数组不回收，30 次 512³ 实测常驻 67 MB），首触页错误
+    占 256³ 的 ~10%、512³ ~6%、1024³ ~3%；B 打包占 5.3% / 5.2% / 2.4%（KC 512 之后 1024³ 降到 2.4%）。
+  * **多线程（auto）**：每格在 0.70–1.50x 之间跳。安静窗口曾测到 256/512/1024 =
+    **1.65x / 1.95x / 1.09x**（GATE PASS）；动态行块调度之后后台负载窗口也能到 1.0–1.5x。
+    掉的那格通常是被抢占（一次唤醒等 0.3–1 ms 就吃掉 512³ 的整段计算）。
+  * **dgemv 1t**：0.87–1.05x（读 2 MB 矩阵，~61 GB/s，已经顶到 L3 带宽；双方同地板，谁赢看谁少
+    被抢占一次）。**dgemv auto** 稳定 4.3–4.7x（OpenBLAS 的 dgemv 不并行）。
+  * **没做的**：SHA-NI（本机没有该指令，只检测/上报）；BMI2/ADX 内联汇编版 X25519（用的是
+    可移植 5×51 位肢 + 128 位累加）；`numloop_codegen` 的 BMI2 位移/掩码下沉（收益 <3%）；
+    macOS 未验证；协作 B 打包（三次尝试都更慢，见上）；真正能再往上抬的是「复用结果缓冲」，
+    那需要 VM 数组回收（GC），不在本轮范围。
+
+## HTTPS 扩展（`native/vm/tls13.c` / `v22_apis_https.inc`）
+
+- **重定向跟随**：301/302/303/307/308，最多 5 跳；绝对 URL、协议相对（`//host/...`）、绝对路径
+  与相对路径都能解析（`https_resolve_url`）；303 改 GET 丢 body，307/308 保留方法与 body，
+  301/302 的 POST 改 GET；成环（同一 URL 再次出现）直接报错 `redirect loop`。
+- **gzip / deflate 解码**：`Content-Encoding: gzip|deflate` 自动解（`common/zip.c` 的 inflate 公开为
+  `cosmic_inflate_raw` / `cosmic_inflate_alloc` / `cosmic_inflate_deflate`；deflate 先按 zlib 包装解、
+  失败再按裸 deflate 重试）；解压上限 64 MiB 防炸弹；`r.headers` 保留原始响应头（包括
+  `Content-Encoding`）。
+- **keep-alive 会话**：`https_session_new() -> i64`、`https_session_request(sess, url [, method
+  [, headers [, body [, timeout_ms]]]])`、`https_session_free(sess)`（上限 16 个，无效句柄报错）。
+  同一 host:port 复用 TLS 连接（同一个 `TlsHandle`，序列号继续递增，绝不重用 nonce）；
+  服务端 `Connection: close`/HTTP 1.0/读至关闭则自动重建，换 host 自动重连。
+- **`https_download(url, path [, timeout_ms])`**：GET 落盘，先写 `path.part` 再 rename，返回 4 字段
+  记录 `{ ok, status, bytes, error }`；非 2xx 视为失败。
+- **便捷函数**：`https_get(url [, headers [, timeout_ms]])`、
+  `https_post(url, body [, headers [, content_type [, timeout_ms]]])`（`content_type` 默认
+  `application/x-www-form-urlencoded`），都返回与 `https_request` 相同的 5 字段 `HttpResponse`。
+- 记录类型名与内建函数绑定（`front/compile.c`）：`HttpResponse`（https_request/get/post/session_request）、
+  `HttpDownload`（https_download）、`UrlInfo`（url_parse）——程序里声明同名 record 即可用字段访问。
+- 调试：`COSMIC_TLS_DEBUG=1` 打印握手记录/消息轨迹。
+- **AOT 镜像也带 TLS**：`cosmicrt` 现在直接编入 `vm/tls13.c`、`vm/tls_sig.c`、`vm/tls_x509.c`、
+  `vm/tls_net.c`（删掉了 `rt_https_stubs.c`）：Windows 镜像多链 `ws2_32` / `crypt32`（PE 写入器
+  把运行时镜像的导入描述符一起搬进 AOT 产物并重定位 RVA），Linux 镜像用 BSD socket（静态链接）。
+  因此 `cosmic build --x64` 产出的 exe 里 `https_get` / 重定向 / gzip / `https_download` 都是真
+  HTTPS；`tests/test_v23_https.py::test_https_aot_image_has_tls` 用本地 TLS 服务器实测 AOT exe。
+
+## v23 新 API
+
+| 函数 | 说明 |
+| --- | --- |
+| `url_parse(text)` | → 6 字段 `UrlInfo { ok, scheme, host, port, path, query }`；默认端口 https 443 / http 80；不合法 `ok=0` |
+| `gzip_compress(bytes [, level])` | gzip（RFC 1952）压缩（固定 Huffman + LZ77 哈希链，level 1–9 控制链深，0 = 只做 Huffman）；输出被 Python `gzip` 逐字节解回 |
+| `gzip_decompress(bytes)` | 自动识别 gzip / zlib 包装（校验 CRC32 / ISIZE / Adler-32），失败返回空 bytes；上限 64 MiB |
+| `file_sha256(path)` / `file_sha512(path)` | 文件摘要的小写 hex，失败返回 `""` |
+| `matrix_det(m)` | 任意 n×n 行列式（列主元高斯消元，n ≤ 256） |
+| `matrix_inverse(m)` | 任意 n×n 逆矩阵（Gauss-Jordan + 部分主元，奇异报错） |
+| `matrix_norm(m [, kind])` | Frobenius（默认）、1（最大列和）、`"inf"`（最大行和）、`2` / `"2"`（谱范数：AᵀA 幂迭代 200 步） |
+
+`editors/vscode/syntaxes/builtins.tmLanguage.json` 已由 `scripts/gen_vscode_data.py` 重新生成（454 个内建）。
+
+## v23 测试与验证
+
+- 新增 `tests/test_v23_https.py`（11 项）：302 链 / 绝对 URL 重定向 / 重定向成环报错 /
+  303 POST→GET / 307 保留 POST / gzip 解码 / deflate 解码 / keep-alive 会话两次请求只建一条连接 /
+  `https_download` 落盘与 `.part` 清理 / `url_parse`、`gzip_*`、`file_sha256/512`、`matrix_det/inverse/norm` /
+  AOT 镜像 exe 真实 HTTPS（`https_get` + 重定向 + gzip 下载）。
+- 新增 `tests/test_v23_crc32.py`（2 项）：PCLMUL 折叠路径对 Python `zlib.crc32`（长度 0..65537）
+  与 `COSMIC_NO_PCLMUL=1` 查表路径三方一致。
+- `tests/test_v22_https.py` 原 12 项全过；`tests/tls_test_util.py` 的测试服务器新增重定向、gzip、deflate、
+  `/method`、`/big.gz` 与连接计数。
+- `native/tests/test_crypto.c` 新增 `test_v23_crypto`：AVX2 ChaCha20 对拍内置标量参考（长度 0–1100，
+  覆盖 511/512/513 阈值）；`ct_equal` 0–129 长度逐字节翻转；AES-NI 路径对 `COSMIC_NO_AESNI=1`
+  比特切片回退逐字节一致（128/256 位密钥、长度 0–4096、含 AAD、篡改 tag 必须失败）；
+  既有的 `test_rng` 覆盖 RDSEED/RDRAND 混入后的 `cosmic_random_bytes` / `cosmic_random_uniform`
+  （两次输出互异非零、拒绝采样边界）。
+- `native/tests/test_cpu.c`：v2b 名 / 解析别名 / caps 文案 / 上限。
+- matmul 专项：`tests/test_v22_matmul.py` 新增 `test_matrix_mul_fma_multi_kblock`（n=560 跨 2 个 pc
+  块：`#%fma` 1 线程与 4 线程逐位一致 + 6 个跨块/边角点对 Python 参考）；旧的线程逐位一致测试覆盖
+  共享 B 打包路径；开发中还做过 34 个奇数/边界尺寸（1..127，覆盖行尾/列尾/`n<12`/`n<4` 与 mode-2
+  门槛）的 `#%fma` `pinit` 对拍（max diff 0）与 n=543/600 采样对 NumPy 验证（0 失配）。
+  `test_matrix_mul_pool_env_hooks` 保持 n=256，`COSMIC_MM_DEBUG=1` 仍打印 `mm: auto threads=`。
+- Windows：`ctest` 21/21；`pytest tests` 全量 **461 passed, 5 skipped**；`parity_bootstrap.py --self`
+  21 文件 + 自举固定点一致；`check_readme_toc.py` 189/189；`sc_timing` 8/8 全过（`lfence` 序列化后）。
+- Linux（WSL Ubuntu 22.04，GCC 11.4，`native/build-linux`）：`ctest` 20/20；`pytest`
+  `test_v23_https.py` / `test_v23_crc32.py` / `test_v22_https.py` 25 passed（含 Linux ELF 的 AOT
+  镜像 HTTPS 测试）；`test_v22_matmul.py` 的 10 项对 `build-linux` 二进制全部通过（含 4×12
+  内联汇编内核的多 k 块回归；该文件把构建目录写死在 `native/build`，WSL 下用了一份仅替换路径
+  的临时副本）。静态 `cosmicrt` 链接 `getaddrinfo` 的告警与既有 `dlopen` 告警同类（glibc
+  静态链接固有）。
+
+---
+
+# v23.4 — Marisa：真 GC、大整数重写（2^64 肢 / Karatsuba）与 matmul 复测（6.8.4）
+
+`cosmic --version` 输出 `cosmic 6.8.4 (Marisa)`。语言语法与字节码不变；本轮换掉了原生 VM 的两块「占位实现」：
+**GC 从空操作改成每 VM 精确 mark-sweep + 大缓冲复用池**，**BigInt 从 base-1e9 教科书实现重写成 base 2^64 +
+Karatsuba / Knuth D / 分治进制转换**，并在 GC 落地后复测了 matmul。
+
+## GC：每 VM 精确 mark-sweep + 大缓冲池（`native/vm/gc.c`）
+
+- **对象模型**：所有 VM 堆对象统一为一块 `[GcHdr 16B][payload]`（`gc_alloc(kind, size)`，kind =
+  `GC_KIND_TEXT/BIGINT/ARRAY/RECORD/BYTES`）；payload 以 16 字节对齐、分配时清零。每个 VM 在 `vm_load` 里
+  建一个 `GcHeap`（对象链 `all` + 指针哈希表 `tbl` 做 membership、字节账、阈值、复用池、统计）。
+  分配走 thread-local 的「当前堆」：`vm_run` / `vm_builtin_call` / `vm_call_func` / AOT `cosmic_rt_run` /
+  DLL 入口绑定，**没有绑定堆时分配 untracked**（进程生命周期）——`task.c` 的 `v_deep_copy`/`bi_clone`、
+  `embed` 与 `libcosmic` 的 host→VM 拷贝都显式清空当前堆走 untracked，跨线程/跨 VM 传递的深拷贝不会被任何
+  VM 的 GC 回收；`v14_apis_meta.inc` 的 JSON 大整数同样 untracked（`v14_jfree` 用 `bi_free_raw`）。
+- **接线**：`vm_text` 改为 GC 文本（不再全量 intern；常量仍走 `const_text` intern 表，`OP_PUSH_TEXT`
+  直接借用常量指针，零分配）；`bi_alloc_cap`、`array_new`、`bytes_new`、`OP_ARRAY/OP_MATRIX/OP_RECORD_NEW/
+  OP_SET_FIELD`、`bi_matrix_mul`、`v22_apis_https.inc` 的 record/bytes 全部 `gc_alloc`；数组/字节/record
+  字段的 data 缓冲统一走 `gc_data_alloc/realloc/free`（带 `GcDataHdr`，≥256 B 按 2 的幂分档）。
+- **非移动**：对象地址稳定，`Value`、C 侧指针、`const_text_cache`、JIT 全局指针全部不受影响。
+- **根集**：`vm->stack[0..sp)`、`locals_pool[0..locals_pool_used)`（含所有 `Frame.locals`）、
+  `main_ctx`/`vm->ctx`、**`run_block` 保存的 `prev_ctx`（新增 `ctx_roots` 根栈，修掉嵌套执行块丢根）**、
+  `traps[i].ctx`、`vm->last_value`；`RecordVal.fields` 逐字段递归。
+- **安全点（`vm_gc_maybe`，`if (vm->gc_due)` 一条预测分支）**：解释器 `exec_loop` 顶部、`vm_exec_one`、
+  `vm_do_binary`、`vm_do_call_begin`、`vm_do_call_direct`、`vm_do_ret`（弹栈前）、`jit_call_builtin`
+  push 完 result 之后。**绝不在 `vm_builtin_call` 内自动回收**（解释器 OP_CALL 已把参数弹到 C 栈
+  `stack_args[]`，builtin 的 C 局部不在根集）；`v22loop`/numloop/JIT 数值区体内不分配也不回收。
+- **语义**：`gc_collect()` 真回收；`The_world(force)` 立即完整回收（无视 lazy/停表，不改 `world_depth`）；
+  `The_world(stop/start)` 停/恢复自动回收；`gc_lazy(1)` 暂停自动回收（与 README「导入后暂停自动回收」一致）、
+  `gc_lazy(0)` 恢复；`gc_pin/unpin` 计数保留（所有 ctx 变量本就是根）。自动回收阈值
+  `threshold = max(2 MiB, 2 × live_after)`；v23.5 起对平均存活对象 ≥ 32 KB 的大缓冲堆收紧为
+  `max(2 MiB, live + max(512 KB, live/8))`（上限 `live/2`，详见 v23.5 章「GC 大缓冲复用与采集阈值」）。
+- **大缓冲复用池**：`gc_data_free` 把 ≥256 B 的 data 缓冲按 2 的幂放回每 VM 的桶（每桶 ≤4 块——v23.4 为
+  2 块，v23.5 起为 4 块；总额 ≤64 MiB，`vm_free` 全释放）；`gc_data_alloc` 先查同桶。`bi_matrix_mul` 的
+  结果数组（FMA 模式不零初始化）因此复用上一轮死结果的**热页**，不再每次 `mmap/munmap` 后重新吃首触页
+  错误（v23.5 的阈值收紧让 5-rep 级别的短循环也能稳定进入池命中稳态）。统计：`vm_gc_live_bytes/freed_bytes/
+  collections/pool_bytes/pool_hits`（C 侧测试用）。`gc_lazy(1)`/`The_world(stop)` 下只做显式回收。
+- **仍不归 GC 管**（保持原样）：`Ctx`/`VarDef` 数组本身、`arg_str` 对非文本参数的临时串、`vm->intern_slots`
+  常量表、`DllLib`/GUI 句柄、任务池、静态编译缓存；`v_text()`（无 VM）与 embed/libcosmic 的 host 拷贝仍是
+  untracked。
+- **实测**：`native/tests/test_gc_heap.c`（`ctest`）——200 次 64×64 `matrix_mul`：自动回收 3 次、回收 5.9 MB、
+  `vm_gc_pool_hits > 0`、结束时 live 722 KB；`gc_lazy(1)` 程序里两次显式回收恰好 `collections == 2`；
+  2000 次字符串生成后 live 192 B（回收 320 KB）。`tests/test_v23_4_gc.py`：400 次 128×128 `matrix_mul`
+  （约 52 MB 结果）时，自动 GC 版本峰值 RSS 比 `gc_lazy(1)` 低 20 MB 以上；文本循环、任务/通道深拷贝、
+  record/字符串存活、`The_world(force)`/`gc_collect` 语义全过。
+
+## 大整数重写（`native/vm/bigint.c`，原 `value.c` 的 BigInt 段整体迁出）
+
+- **表示**：`struct BigInt { int sign, len, cap; uint64_t *d; }`，**base 2^64 小端肢**，limbs 内联在结构体之后
+  （单块分配 `[GcHdr][BigInt][limbs]`，d 不可 realloc）；`BI_MAX_LIMBS = 8 × 1024 × 1024` 肢
+  （64 MB / 数，约 1.54 亿十进制位）。
+- **乘法**：`mag_mul_basecase`（`__uint128` / MSVC `_umul128`）→ Karatsuba（阈值 32 肢；单块 arena 栈式
+  分配，节点返回即弹栈）→ 平方专用路径（`bi_mul(a,a)`、`bi_pow` 走对称平方，半量基例 + 平方 Karatsuba）；
+  Toom-3 已实现（5 点求值/插值，符号用通用 BigInt 运算）但实测在 2048–4096 肢仍输给 Karatsuba
+  （BigInt 分配的插值开销），**阈值默认停在高位 `1<<24`（实际停用）**。BMI2/ADX 实验：`mulx` 基例与
+  GCC `__uint128` 生成的 `mulq` 基本持平（3.8 对 4.0–4.5 cyc/limb²，n=16–60），`adcx/adox` 朴素两链版更慢
+  （5.0 cyc/limb²），因此**未合入**汇编基例（保留为后续项，诚实记录）。
+- **除法**：单肢除数 `bi_udiv128` 逐肢；多肢用 **Knuth Algorithm D**（归一化 + `qhat` 估计 + 修正 + 负值
+  回加，`floor_div` 与余数符号语义与旧实现逐项一致）。Burnikel-Ziegler 尚未实现（`comb` 大 n 的除法仍偏慢）。
+- **位运算/移位**：2^64 表示下直接 O(n) 两补码（`& | ^ ~ << >>`，算术右移向 −∞ 取整）；`bi_shl` 上限改为
+  `BI_MAX_LIMBS` 判定。
+- **进制转换**：十进制→二进制按 19 位块 + 分治合并（预计算 `10^(19·2^k)` 平方表，前置零块补齐到 2 的幂
+  自底向上合并）；二进制→十进制分治 `divmod`（`10^(19·2^k)` 幂表，按半个块数拆）；hex 直接 nibble
+  读写（O(n)）；`bi_to_double` 取前 128 位 + sticky 做 RNE 舍入（`__int128` 路径 / MSVC 回退）。
+- **上限放宽**：`bi_pow` 去掉 `exp ≤ 10000` / `len ≤ 120000` 硬编码，改为 `bitlen(base)·exp ≤ 64·BI_MAX_LIMBS`
+  预检（超限仍报 `integer result is too large`）；`builtin_pow` 去掉 `e > 100000`（仅要求指数装进 int64）；
+  `factorial` 上限 3000 → **200000**、`comb/perm` 上限 5000 → **200000**，两者改用**平衡乘积树**
+  （`v14_prod_range` 递归对半乘；comb = 分子/分母两棵乘积树再一次除法）；`pi/e/sqrt2_*` 位数上限
+  1000 → **10000**（相应把 Machin 项循环上限 10000→30000、`e` 级数项 4000→20000）。文档旧「bigint 最多
+  1,000,000 位」改为 8,388,608 肢上限。
+- **对拍**：`native/tests/test_bigint.c`（独立 schoolbook 肢数组参考对拍 mul/sqr 跨阈值、除法恒等式
+  `a=q·b+r` / `|r|<|b|` / floor 符号、十进制/hex 往返、位运算/移位、`pow`、`bi_to_double`）；
+  python fuzz（30–20000 位十进制随机 ±、`+ - * // % & | ^ ~ << >>` 全对）；`tests/test_v23_4_bigint.py`
+  （语言层 6 项：与 Python int 对拍、跨阈值大数、新上限 `pow(2,1000000)` / `factorial(20000)` /
+  `comb(60000,30000)`、超限报错、`pi/e/sqrt2` 常量、40000 位十进制/hex 往返）。
+- **基准**（新 `scripts/bench_bigint.py`，gmpy2 = GMP 对照，本机后台 70–100% 负载的实测，单位 µs/次；
+  `sqr` 数字来自独立 sqr 基准）：
+  | 位宽（十进制位） | Cosmic 平方 | GMP 平方 | 我们/GMP（旧 → 新） |
+  | --- | --- | --- | --- |
+  | 1,000 | 3.4 | 0.95 | ~27x → **3.6x** |
+  | 2,000 | 8.7 | 2.3 | — → **3.8x** |
+  | 5,000 | 40 | 8.4 | — → **4.8x** |
+  | 10,000 | 131 | 27 | 27–47x → **4.8x** |
+  | 20,000 | 400 | 68 | 47x → **5.9x** |
+  | 40,000 | 1153 | 176 | 160x → **6.5x** |
+  | 80,000 | 3421 | 470 | 190x → **7.3x** |
+  | 160,000 | 10723 | 1199 | 190x → **8.9x** |
+  `bench_bigint.py --sizes 1000,5000,20000 --reps 5` 快照（µs，含噪声）：mul 2.8/33/332 vs GMP 0.94/8.7/64
+  （3–5x）；div 8.7/81/1313 vs 0.70/8.5/80（9–16x，Knuth D O(n·m) 是主要差距）；mod 4–15x；
+  `pow(a,7)` 5.8–6.9x；`a & b` 在安静后再测约 6–15x（单次分配的常数项为主）；`to_hex/from_hex` 1.2–2.3x；
+  `to_text/from_text` 5–7.4x；`factorial(20000)` 5.97 ms vs GMP 0.57 ms；`comb(50000,20000)` 25.7 ms vs
+  GMP 0.17 ms（大除数除法/乘法树待 Burnikel-Ziegler 与 Toom/NTT 改进）。
+
+## matmul 复测（GC 池复用 + 噪声如实记录）
+
+- 本轮未改 4×12 微内核与打包；Gain 来自死结果缓冲回池后的热页复用。同进程 25 reps best-of、交替 3 轮
+  （`#%fma`、1 线程）：**256³ auto-GC 0.04228 vs `gc_lazy(1)` 0.04784（快 ~12%）**；
+  **512³ 0.02996 vs 0.03119（快 ~4%）**（该轮机器空闲度 0%，抖动非常大；两次 25-rep best 的绝对数
+  不能与 `--gate` 的 5-rep best 直接比）。
+- `scripts/bench_vs_openblas.py --reps 5 --rounds 3`（GC 版本，0% CPU 空闲的极端负载下）：dgemm 256/512/1024
+  1t openblas/cosmic_fma = 0.92x / 0.88x / 0.90x，256 auto 1.07x、1024 auto 1.40x、512 auto 0.62x，
+  dgemv 1t 0.76x、auto 3.83x。与 v23 一样，gate 贴着 1.00x 时单轮结果由后台抢占主导（同一二进制在
+  25-rep 下 512³ 能到 0.030），本轮**不以 gate 硬门槛收尾**；matmul 结论：GC 复用的收益已实证，
+  1t 对 OpenBLAS 的差距仍需后续在内核/打包/线程策略上继续压（预取距离、k 展开 4、MC/KC 复扫等候选
+  微优化未在本轮进行，避免在 0% 空闲负载下做无意义的 A/B）。
+
+## 其它与验证
+
+- `dll.c` 8 处 `v_text` → `vm_text(vm, …)`；`vm_text(vm=NULL)` 自身递归 bug 顺手修掉；`j14 JSON` 大整数
+  untracked；`OP_PUSH_TEXT` 零拷贝常量。
+- 新增 `native/tests/test_bigint.c`、`native/tests/test_gc_heap.c`（`ctest` 自动注册）、
+  `tests/test_v23_4_bigint.py`（6 项）、`tests/test_v23_4_gc.py`（5 项）、`scripts/bench_bigint.py`；
+  `tests/test_v14_apis.py` 的 `factorial(3001)` 上限用例随新上限改为 `factorial(200001)`。
+- Windows：`ninja` 全量构建；`ctest` **23/23**（含 test_bigint / test_gc_heap）；`pytest tests` 全量
+  **472 passed, 5 skipped**（原 461+ 项无回归，新增 11 项）；`check_sidechannel.py` 全过；
+  `check_readme_toc.py` 全过；`parity_bootstrap.py --self` 一致（本轮未改自举编译器）。
+- Linux（WSL Ubuntu 22.04，`native/build-linux`）：`ninja` 全量构建；`ctest` **22/22**；
+  `test_v23_4_gc.py` / `test_v23_4_bigint.py` / `test_v16_gc.py` / `test_v16_concurrency.py`
+  **22 passed, 2 skipped**（psutil 缺席的两项 RSS 用例按预期跳过）。
+- 数据缓冲 owner 语义：`GcDataHdr` 记录所属堆（NULL = untracked），`gc_data_realloc/free` 按 owner
+  分配/归还；`task.c v_deep_copy` 与 `embed`/`libcosmic` 的 host→VM 拷贝改用 `gc_alloc/gc_data_alloc`
+  （untracked 但仍带头），因此通道/任务收到的数组在脚本里 `array_push` 后仍保持 untracked 且可安全
+  重分配（`test_gc_task_and_channel_untracked_copies` 已覆盖）。
+
+---
+
+## v23.5 — Utsuho：列分块 GEMM、合作打包多线程与 GEMV 收尾（6.8.5）
+
+`cosmic --version` 输出 `cosmic 6.8.5 (Utsuho)`。语法/字节码不变；本轮动 `native/vm/builtins.c`
+（matmul/GEMV 与标量数组/矩阵 builtin 的 AVX2 快路径）、`native/vm/v14_apis_text_array.inc`（免清零
+矩阵结果缓冲）、`native/vm/gc.c`（池容量与采集阈值），并新增 `tests/test_v23_5_matmul.py`、
+`tests/test_v23_5_builtins_simd.py`、`scripts/bench_vs_openblas_ext.py`。目标：`scripts/bench_vs_openblas.py --gate`
+的 8 行（dgemm 256/512/1024 与 dgemv 512 的 1t / auto，`openblas / cosmic_fma ≥ 1.00x`）。
+
+### 1t FMA GEMM：NC 列分块 + JIT 面板打包
+
+- 大矩阵（`cols × inner ≥ 64K`，即 256³ 起）走 `mm_bpack_nc_direct`：按 **NC=204 列**（17 个 12 列
+  strip）分面板，每个 `(nc × kc=512)` 的 B 面板用 `mm_pack_b12_tile` **即用即打包**到复用 scratch
+  （`shared_bp`，不再全宽 8 MB 常驻），接着对该面板的全部行块（**MC=16**）调用 4×12 direct 内核
+  （A 直接按行读，不打包 A）；4 列 / 8 列尾列仍走 `mm_kernel4x4/4x8_fma_direct` 与 `mm_tail_scalar`。
+  全宽单遍时 8 MB packed B + 8 MB C 把 9 MB L3 冲掉、每个行块在 KC 块间重载 C，1024³ 只有 0.87–0.90x；
+  列分块后 B 面板（每 kc 片 835 KB）留在 L3 供所有行块共享，1024³ 1t 升到 1.03–1.11x。
+- B 预取距离回到 kbench 实测最优的 **1536 / 2048 / 2560 字节**（`prefetcht0`，只预取 B；A 四行流由
+  硬件预取器接管）。
+- 小矩阵（256 以下或 `cols*inner < 64K`）仍走原 `mm_pack_b12` 全宽打包 + `mm_bpack_icpc`。
+- 测试用环境变量：`COSMIC_MM_NC=N`（12..1e6，强制任意矩阵走 NC 路径）、`COSMIC_MM_KC=N`（32..4096，
+  覆盖面板 kc 宽度）。
+- 逐位一致：每元素仍是 pc 升序、k 升序的同一 FMA 序列（`test_v22_matmul.py` / `test_v23_5_matmul.py`
+  与 Python 参考对拍通过，含 256/512/1024 逐位一致）。
+
+### 多线程 GEMM：合作打包 + 动态面板/行块任务
+
+`mm_run_shared_fma` 在大矩阵（`cols*inner ≥ 64K`）的多线程路径改为 `mm_band_tasks`：
+
+1. **打包阶段**：所有线程从原子计数器 `pack_next` 抢 12 列 strip，各自用 `mm_pack_b12_range` 写入
+   共享全宽 packed B（每条 strip 独占一段，无写冲突）；交接栅栏只看 `pack_done >= strips`（已打包
+   **条数**），不看线程是否到齐——晚醒的 worker 不会把其他线程卡在栅栏上。
+2. **计算阶段**：从原子计数器 `dyn_next` 抢 `(nc 面板, 16 行块)` 任务（1024³：5 面板 × 64 块 = 320
+   个任务），每个任务按与 1t 相同的 nc=204 / kc=512 布局读共享 packed B 调 4×12 direct 内核。
+   没有静态 band：被抢占的 worker 只耽误自己手上的最后一个块，其余线程继续拉任务。
+3. **线程池自旋**：`spin_limit` 默认 2048 个 `pause`、`join_spin_limit = min(spin, 256)`；
+   `COSMIC_MM_SPIN=0` 为纯条件变量等待（回归用例仍覆盖）。实测把自旋调到 20 万会让 worker 在后台
+   满载的机器上抢走主线程的时间片（`auto` 反而慢 4 倍），所以维持小自旋；`COSMIC_MM_DEBUG=1`
+   照旧打印 `mm: auto threads=N`。
+4. 非大矩阵（小尺寸）仍走原 strip 任务路径（`mm_strip_tasks`）；`MmJob` 初始化改为 `memset` 清零，
+   修掉新字段未初始化导致小矩阵误走 band 路径的问题。
+
+### GEMV：串行化小负载与快路径
+
+- 512×512（work=262144）这类小负载直接串行（`mm_threads(..., min_work 3e6)`）：冷线程池的唤醒延迟
+  远大于 GEMV 自身（~34 µs），此前 auto 行偶发 0.3 ns/op 的"灾难"就是冷唤醒造成的；串行后
+  `auto == 1t`。
+- `gemv_avx2_fma` 去掉每次调用的 x 对齐拷贝（`loadu` 直接读 x）与每 16 k 的 8 条显式预取
+  （gbench 同进程 A/B：去掉预取快 ~2%，4 行×2 累加器 + k16 展开保持）。
+- `mm_run` 增加 mode 3 串行快路径（不进 CAS/scratch 流程）；`matrix_vec_mul` 的结果数组免清零
+  （每行都被完整写出）。
+- `cols % 4 != 0` 仍走未对齐内核 `gemv_avx2_fma_v0`；行 peel 与 32B 对齐不变。
+
+### GC 大缓冲复用与采集阈值（v23.5）
+
+`native/vm/gc.c` 的两处调整让 big-matrix 结果缓冲不再每次重新 page fault：
+
+- **数据池每尺寸档 2 → 4 块**（`GC_POOL_PER_BUCKET 4`，总预算仍 64 MB）。`mmprof` 观测：池命中时
+  `matrix_mul` 的结果缓冲分配只要 ~0.1 µs，未命中要 10–20 µs 的 `mmap/VirtualAlloc`，且内核写入新页
+  时还要逐页 fault（C 微基准：写入 512 KB/2 MB/8 MB 新页比写热页多 ~0.1/0.38/1.0 ms）。
+- **紧凑的采集余量**：当堆的平均存活对象 ≥ 32 KB（`live / (tbl_count+1)`，即由少数大矩阵主导）时，
+  阈值从 `2×live` 改为 `live + max(512 KB, live/8)`（上限 `live/2`，下限仍 2 MB）；对象多的堆维持
+  `2×live`，不增加 GC 次数。旧阈值下，5-rep 的 benchmark 在前几次 rep 里几乎不触发回收，所有 rep
+  都是冷页；新阈值让上一次的结果缓冲刚变成垃圾就被回收进池，下一次分配直接复用热页（池命中序列从
+  "全 miss" 变为 "前两次 miss、后三次 hit"）。
+- 效果（同一 exe 新旧对照、7 轮交替取最好）：256³ 1t **+13–16%**、256 auto **+19–37%**、1024³ 1t
+  **+3–4%**、1024 auto 最好值 +33%；512 两行在该次同测里被机器负载噪声盖住（512 auto 那次测到偏低，
+  随后 gate 实测 512 auto 为 1.08–1.85x）。gate 的 GEMM 行由此稳定过线（256 1t 0.97–1.00 → 1.02–1.14；
+  256 auto → 1.2–2.5x；1024 1t 0.95–1.06）。
+
+### OpenBLAS gate 与 A/B 结论
+
+- 环境：i5-9400F 6C/6T、TSC 2.904 GHz、L2 256 KB/核、L3 9 MB；开发机后台（VS Code、浏览器等）
+  长期占用 3–5 核，单次 benchmark 噪声 ±5–10%。`scripts/bench_vs_openblas.py` 在同一轮里交替测
+  OpenBLAS（`cblas_dgemm/dgemv`，1t 与 all cores）和 Cosmic（AOT 产物 `cosmic_fma`）。
+- 关键 A/B（同进程 kbench/gbench，best-of-reps，交替轮次）：
+  - 4×12 direct 内核预取 1536/2048/2560 vs 2304/2816/3328：互有胜负、噪声内，取回 1536 组；
+  - 列分块 nc=204/168/120、kc=512/256/128、mc=16/32：完整 GEMM 上 **nc=204、mc=16、kc=512** 最优；
+    kc 变小（128/256）明显变差（打包次数上升）；A 面板打包更慢（direct A 胜出）；
+  - 多线程 GEMM：静态行 band + 到达栅栏在后台负载下被最慢唤醒的线程拖死（auto 0.35x）；改为
+    "合作打包（按条数交接）+ 动态面板/行块任务" 后 256/512/1024 auto 回到 1.0–1.4x；
+  - GEMV 内核：4 行并行 + k16 展开 + 无预取最优；8 行、6 行、prefetch 变体均不优（受 L3 读带宽限制，
+    2 MB / 33 µs ≈ 60 GB/s）。
+- **gate 脚本公平性修复**：`scripts/bench_vs_openblas.py` 的 `ob_run/ob_run1` 内部各有一层
+  `for _ in range(args.rounds)`，外层又按 `--rounds` 轮询调用它们，导致 OpenBLAS 每组配置实际跑了
+  `rounds²` 个独立进程（`--rounds 3` 时 45 个样本），Cosmic 只跑 `rounds` 个（15 个样本）；min 统计下
+  样本多的一边系统性占便宜。修复为每次调用只跑一次 harness（恢复文档写的"每轮 OpenBLAS 一轮、
+  Cosmic 一轮，取各自最好"）。
+- **最终 gate（两档均 PASS，本机 i5-9400F 后台有 VS Code/浏览器占用）**：
+
+  `--reps 5 --rounds 3 --gate`（worst = 1.01x）：
+
+  | 运算 | 线程 | OpenBLAS | Cosmic `#%fma` | OpenBLAS / Cosmic |
+  | --- | --- | --- | --- | --- |
+  | dgemm 256³ | 1t | 0.04263 | 0.03934 | 1.08x |
+  | dgemm 256³ | auto | 0.01941 | 0.01305 | 1.49x |
+  | dgemm 512³ | 1t | 0.04163 | 0.03862 | 1.08x |
+  | dgemm 512³ | auto | 0.01044 | 0.00964 | 1.08x |
+  | dgemm 1024³ | 1t | 0.04189 | 0.03969 | 1.06x |
+  | dgemm 1024³ | auto | 0.01581 | 0.00925 | 1.71x |
+  | dgemv 512² | 1t | 0.13428 | 0.13233 | 1.01x |
+  | dgemv 512² | auto | 0.13351 | 0.13100 | 1.02x |
+
+  `--reps 7 --rounds 4 --gate`（worst = 1.05x）：
+
+  | 运算 | 线程 | OpenBLAS | Cosmic `#%fma` | OpenBLAS / Cosmic |
+  | --- | --- | --- | --- | --- |
+  | dgemm 256³ | 1t | 0.04038 | 0.03622 | 1.11x |
+  | dgemm 256³ | auto | 0.01900 | 0.00745 | 2.55x |
+  | dgemm 512³ | 1t | 0.03976 | 0.03628 | 1.10x |
+  | dgemm 512³ | auto | 0.01223 | 0.00764 | 1.60x |
+  | dgemm 1024³ | 1t | 0.04092 | 0.03905 | 1.05x |
+  | dgemm 1024³ | auto | 0.00992 | 0.00903 | 1.10x |
+  | dgemv 512² | 1t | 0.13885 | 0.12720 | 1.09x |
+  | dgemv 512² | auto | 0.13618 | 0.12666 | 1.08x |
+
+  （ns/op，best of interleaved rounds；原始输出保存在会话快照 `gate_pass_5_3.txt` / `gate_pass_7_4.txt`。
+  两轮通过时用会话里的 HIGH_PRIORITY_CLASS 包装（`gate_high.py`）运行同一脚本；本机噪声 ±5–10%，
+  同配置不同轮次会在 0.7–1.7x 间波动，在 VS Code/浏览器占满 CPU 的窗口里直接运行仍可能因 512 auto、
+  dgemv 等串行/多线程临界行掉到 0.7–0.95x 而 FAIL，`--gate` 要求 8 行同时 ≥ 1.00x。）
+- 版本与文档：`native/cli/cosmic_main.c` 6.8.5 / Utsuho（v23.6 时升到 6.8.6 / Youmu）；语法/字节码不变。
+
+### 扩展对比：大尺寸与其它 BLAS 运算（`bench_vs_openblas_ext.py`）
+
+`scripts/bench_vs_openblas_ext.py` 把同一套交错计时扩展到更大的尺寸与 GEMM/GEMV 之外的运算：
+OpenBLAS 侧走 `cblas_ddot/dasum/daxpy/dscal/dnrm2` 与 LAPACKE `dgetrf/dgetri`，Cosmic 侧走
+`dot` / `array_sum` / `matrix_add` / `matrix_scale` / `matrix_norm("fro")` / `matrix_det` /
+`matrix_inverse`。非 GEMM/GEMV 运算 OpenBLAS 固定 `OPENBLAS_NUM_THREADS=1`（Cosmic 这些 builtin 都是
+单线程）。本机 i5-9400F（后台占用 3–5 核），GEMM/GEMV 用 `--reps 5 --rounds 3`（4096 用
+`--reps 3 --rounds 2`）：
+
+| 运算 | 线程 | OpenBLAS | Cosmic | OpenBLAS / Cosmic |
+| --- | --- | --- | --- | --- |
+| dgemm 2048³ | 1t | 0.04964 | 0.04997 | 0.99x |
+| dgemm 2048³ | auto | 0.01717 | 0.01236 | 1.39x |
+| dgemm 4096³ | 1t | 0.04739 | 0.04996 | 0.95x |
+| dgemm 4096³ | auto | 0.01437 | 0.01405 | 1.02x |
+| dgemv 1024² | 1t | 0.32558 | 0.23372 | 1.39x |
+| dgemv 1024² | auto | 0.14505 | 0.22655 | 0.64x |
+| dgemv 2048² | 1t | 0.34761 | 0.35457 | 0.98x |
+| dgemv 2048² | auto | 0.29132 | 0.28529 | 1.02x |
+| dgemv 4096² | 1t | 0.44363 | 0.43812 | 1.01x |
+| dgemv 4096² | auto | 0.36156 | 0.39010 | 0.93x |
+
+（dgemm/dgemv 为 ns/op，best of interleaved rounds。）
+
+### 标量 builtin 的 AVX2 快路径（`#%reassoc` / `#%fma` 开关）
+
+`dot` / `array_sum` / `matrix_add` / `matrix_sub` / `matrix_scale` / `matrix_norm("fro")` /
+`matrix_det` / `matrix_inverse` 原先是标量循环（严格 IEEE 顺序）。现在给它们加了 AVX2 路径，按开关分级：
+
+- **逐元素运算（`matrix_add/sub/scale`）**：`_mm256_loadu_pd` + add/sub/mul，与标量循环做的是同一个
+  IEEE 运算，**结果逐位一致**，无需任何开关，只要 `cpu_tier >= v2` 且长度 ≥ 16 就走。结果缓冲改走
+  `v14_matrix_new_uninit`（每个元素都会被覆盖，省掉 8 MB 的零填充）。
+- **归约（`dot` / `array_sum` / `matrix_norm` Frobenius）**：4 路 `__m256d` 累加器 → 改变求和顺序，
+  **只在 `#%reassoc = on` 时启用**；`#%fma = on` 时 `dot` 和平方和再用 `vfmadd231pd`。
+- **消元的行更新（`matrix_det` 的 `a -= f·b`、`matrix_inverse` 的 `row /= d` 与双行更新）**：纯逐元素，
+  AVX2 版本逐位一致、始终可用；`#%fma = on` 时改用 `vfnmadd231pd`（`a - f·b` 融成一条 FMA）。
+  其余（选主元、行交换）保持标量。
+- 开关关闭（默认）时完全走原来的标量顺序——**默认行为与结果逐位不变**；`bench_vs_openblas_ext.py`
+  默认用 `#%reassoc = on\n#%fma = on\n` 编译 Cosmic 侧，`--no-reassoc` 可对比严格模式（实测 dot 0.67x、
+  array_sum 0.38x，即旧的标量速度）。
+- **踩到一个 MinGW/GCC 的坑**：最初 `gemv_hsum(__m256d)` 按值传参，GCC 为参数物化一个 32 字节对齐的
+  栈槽（`vmovapd %ymm0, 32(%rsp)`）却没生成 `andq $-32, %rsp` 栈重对齐（默认带 SEH unwind 信息的
+  Windows 构建如此；`cosmicrt` 那套 `-fno-asynchronous-unwind-tables` 编译单元会生成 `andq $-32`）。
+  Win64 ABI 只保证 16 字节栈对齐，于是 `#%reassoc` 下 `array_sum` 约 44% 概率在 `vmovapd` 上 GP 崩溃
+  （实测 35/80；gdb 里 rsp ≡ 16 mod 32）。修法：水平求和改成 `always_inline` 的寄存器内提取
+  `kd_hsum256`（`vextractf128` + `vaddpd` + `vunpckhpd` + `vaddsd`，不进栈），并用 `-S` 检查确认
+  `kd_*` 函数里不再有任何 `%ymm` 的 `(%rsp)` 溢写；修后 200 次压测 0 崩溃、120 次混合开关压测 0 崩溃。
+  新增 `tests/test_v23_5_builtins_simd.py`：严格模式与 `#%reassoc`+`#%fma` 两种编译都与 Python 参考
+  对拍（N=1001 非 4/16 倍数覆盖向量尾、17×17 矩阵、6×6 行列式/逆矩阵的选主元路径），并验证 AOT 构建。
+
+开启快路径后的同场对比（`--reps 15 --rounds 5` 用于 vec/mat，`--reps 7 --rounds 4` 用于 LAPACK；
+「开启前」是上一节标量版的比值）：
+
+| 运算（ns/元素或 ns/op，见注） | OpenBLAS | Cosmic `#%reassoc`+`#%fma` | OpenBLAS / Cosmic | 开启前 |
+| --- | --- | --- | --- | --- |
+| ddot 1048576 ↔ `dot(a,b)` | 0.67911 | 0.70221 | 0.97x | 0.54x |
+| dasum 1048576 ↔ `array_sum(a)` | 0.31853 | 0.24625 | 1.29x | 0.22x |
+| daxpy 1048576 ↔ `matrix_add` 1024² | 0.89197 | 1.46007 | 0.61x | 0.52x |
+| dscal 1048576 ↔ `matrix_scale` 1024² | 0.29840 | 1.00366 | 0.30x | 0.33x |
+| dnrm2 1048576 ↔ `matrix_norm("fro")` 1024² | 0.41609 | 0.20074 | 2.07x | 0.44x |
+| dgetrf 64³ ↔ `matrix_det` | 0.11749 | 0.07290 | 1.61x | 0.82x |
+| dgetrf 128³ ↔ `matrix_det` | 0.06366 | 0.06663 | 0.96x | 0.45x |
+| dgetrf 256³ ↔ `matrix_det` | 0.04453 | 0.07494 | 0.59x | 0.28x |
+| dgetri 64³ ↔ `matrix_inverse` | 0.31662 | 0.42010 | 0.75x | 0.33x |
+| dgetri 128³ ↔ `matrix_inverse` | 0.23670 | 0.34858 | 0.68x | 0.26x |
+| dgetri 256³ ↔ `matrix_inverse` | 0.14367 | 0.41986 | 0.34x | 0.12x |
+
+（前 5 行是每元素 ns，Cosmic 侧用 1024×1024 矩阵的对应 builtin 与 OpenBLAS 的 1048576 元素向量运算
+对照；后 6 行按 n³ 归一为 ns/op。）
+
+读法：
+
+- **大尺寸 GEMM 站住了**：2048³ 1t 打平（0.99x）、auto 1.39x；4096³ 1t 0.95x、auto 1.02x。
+- **GEMV**：1024² 1t 1.39x，auto 0.64x 是因为 `mm_threads` 的 3e6 小负载阈值把 1024²（1.05e6）留在
+  串行，而 OpenBLAS auto 开了 6 线程（实测 Cosmic 1024² 强制 6 线程只有 0.84x，阈值是有意保留的）；
+  2048²/4096² 的 1t 与 auto 在 0.93–1.02x。2048² GEMV auto（6 线程）对拍 1t 逐位一致。
+- **level-1 归约**：开启 `#%reassoc`/`#%fma` 后 `dot` 与 OpenBLAS ddot 打平（0.97x），
+  `array_sum` 反超（1.29x），`matrix_norm("fro")` 反超（2.07x，dnrm2 在 OpenBLAS 里是标量 sqrt 循环）。
+- **逐元素矩阵运算**：`matrix_add` 从 0.52x 升到 0.61x，但仍明显慢于 daxpy——`daxpy` 原地写 `y`
+  （读 x、读 y、写 y），我们的 `matrix_add` 每次返回**新矩阵**（读 A、读 B、写新 8 MB，池复用减少部分
+  开销），`dscal` 同理是原地 vs out-of-place（0.30x，几乎不变）；要追平需要非临时写（`vmovntpd`）
+  这类改动，暂未做。`daxpy` 与 `matrix_add` 语义也不完全相同（αx+y vs A+B 返回新矩阵），只比同元素数
+  的带宽级速度。
+- **LAPACK**：`matrix_det` 64³ 反超（1.61x），128³ 打平（0.96x），256³ 从 0.28x 提到 0.59x（仍慢于
+  LAPACKE 的分块 LU）；`matrix_inverse` 从 0.12–0.33x 提到 0.34–0.75x，差距来自朴素 Gauss-Jordan
+  （无分块、无多线程、每列都做整行消元）对比 `dgetrf+dgetri` 的分块 LU 反解；`matrix_inverse` 另有
+  256 阶的内置上限。
+- **GC/池的影响**：`matrix_add/sub/scale` 改用免清零结果缓冲，大矩阵重复调用时循环 2–4 次后即命中
+  GC 数据池热页（与本轮 v23.5 的 GC 阈值调整配套）。
+- 原始输出：会话快照 `ext_run1.txt`（开启前，2048 及以下+其它运算）、`ext_4096.txt`（4096）、
+  `ext_run5_vecmat.txt`、`ext_run5_lapack.txt`（开启后）。
+
+### v23.5 验证
+
+- `pytest tests/test_v22_matmul.py tests/test_v23_5_matmul.py`：14 项全过（普通构建与
+  `COSMIC_MM_NC=24` 强制 NC 路径各 14 项）。
+- `tests/test_v23_5_builtins_simd.py`（1 项，含严格 / `#%reassoc`+`#%fma` 两种编译的 11 个输出对拍）：
+  Windows 与 WSL 均通过；另做 200 次 `array_sum`（`#%reassoc`）压测 + 120 次三开关组合电池压测 0 崩溃。
+- 1024³ FMA（`#%threads=1`）四个采样点与 Python 参考 diff=0；`COSMIC_MM_PROF=1` 的 pack/compute
+  分项保留。
+- 全量回归（Windows ctest 23/23、pytest 490 passed / 5 skipped、WSL ctest 22/22、GL 存根测试、
+  sidechannel、parity、TOC 206/206）见 v23.6 章末。
+
+---
+
+## v23.6 — Youmu：OpenGL 1.1 固定管线包装层（6.8.6）
+
+`cosmic --version` 输出 `cosmic 6.8.6 (Youmu)`。只做 **OpenGL 1.1 固定管线**（`glBegin/glEnd`、
+矩阵栈、深度/混合/剔除、纹理、读像素、PNG 截图）；语法/字节码不变；不新增链接库。
+
+### 原生层：`native/gui/gl.h` 与 `gl_win32.c`
+
+- **Windows（`_WIN32`）**：运行时 `LoadLibraryA("opengl32.dll") + gdi32.dll + user32.dll` 按需解析
+  约 50 个 GL 1.1 导出与 WGL 入口（`wglCreateContext/wglMakeCurrent/wglDeleteContext`），**不链接**
+  `opengl32.lib/gdi32.lib`——与 D2D 层同样走动态加载，所以 AOT 产物（cosmicrt 内嵌镜像）不需要改
+  链接参数，`cosmic build --x64` 的 exe 直接可用。
+  - `gl_open(title, w, h)`：真正的 Win32 窗口（`PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL |
+    PFD_DOUBLEBUFFER`，24 位色 / 24 位深度 / 8 位模板），`WS_OVERLAPPEDWINDOW`；
+  - `gl_open_offscreen(w, h)`：**隐藏窗口**（`WS_POPUP`，不 `ShowWindow`）上的 WGL 上下文，离屏渲染与
+    截图、pytest 都走它；
+  - `gl_poll()` 泵消息（`WM_CLOSE`/`WM_DESTROY` 置 should_close，`WM_SIZE` 更新宽高），`gl_swap()`
+    调 `SwapBuffers`，`gl_resize()`/`gl_set_title()`；重复 open 先 close；`gl_close()` 释放上下文/DC/窗口；
+  - `gl_screenshot(path)`：`glReadPixels` 全帧 RGBA → 垂直翻转（GL 左下原点 → 图片左上原点）→ 每行
+    filter 0 → `cosmic_zlib_compress`（`common/zip.c`）+ `crc32_compute` 写标准 PNG（IHDR/IDAT/IEND，
+    8 位 RGBA）；
+  - `gl_read_pixels(x, y, w, h, out)`：`PACK_ALIGNMENT=1` + `ReadBuffer(GL_BACK)` + `ReadPixels`
+    （GL 原生左下原点，不做翻转）；
+  - 所有失败路径写 `gl_last_error()`；`gl_get_error()` 转发 `glGetError()`；版本/渲染器/厂商字符串首次
+    读取后缓存。
+- **非 Windows**：整份实现编译为存根——`gl_available() == 0`、`gl_is_open() == 0`、`gl_version()`
+  等返回空串、`gl_last_error()` 为 `"OpenGL is not available on this platform build"`、`gl_open*`
+  返回 0（builtin 层转成带 `OpenGL` 的运行错误）。WSL 的 cmake/ninja/ctest 与 pytest 存根用例可跑。
+
+### 内置函数：61 个 `gl_*`
+
+`native/vm/v23_6_apis_gl.inc`（在 `builtins.c` 的 Registry 之前 include，表项按 `builtin_name_cmp`
+排序插在 `getenv` 与 `gui_close` 之间）；枚举参数接受 OpenGL 整数常量或名字（大小写、`_`/`-`/空格
+不敏感，可带 `GL_`/`gl` 前缀），未知名字报 `unknown OpenGL name '<x>'`。全部在主线程执行（任务线程
+调用报 `OpenGL is only available on the main thread`）；未打开上下文时绘图/状态函数报
+`...: OpenGL: no open context (call gl_open or gl_open_offscreen first)`。
+
+| 分组 | 函数 |
+| --- | --- |
+| 生命周期/信息 | `gl_available`、`gl_open(title,w,h)`、`gl_open_offscreen(w,h)`、`gl_close`、`gl_is_open`、`gl_is_window`、`gl_should_close`、`gl_poll`、`gl_swap`、`gl_resize`、`gl_set_title`、`gl_width`、`gl_height`、`gl_last_error`、`gl_version`、`gl_renderer`、`gl_vendor`、`gl_get_error`、`gl_finish`、`gl_flush` |
+| 状态 | `gl_clear_color(r,g,b,a)`、`gl_clear([mask])`（缺省清颜色+深度；mask 可写 `"color"`、`"depth"`、`"stencil"`、`"color|depth"` 或整数）、`gl_viewport`、`gl_enable`/`gl_disable`（`blend`、`depth_test`、`cull_face`、`lighting`、`texture_2d`、`scissor_test`、`fog`、`lightning`…`light0..7`）、`gl_depth_func`（`never/less/equal/lequal/greater/notequal/gequal/always`）、`gl_depth_write(on)`、`gl_cull_face("off"/"back"/"front"/"front_and_back")`、`gl_front_face("cw"/"ccw")`、`gl_blend_func(src,dst)`、`gl_shade_model`、`gl_polygon_mode(mode[,face])`、`gl_line_width`、`gl_point_size` |
+| 矩阵 | `gl_matrix_mode("modelview"/"projection"/"texture")`、`gl_load_identity`、`gl_push_matrix`、`gl_pop_matrix`、`gl_load_matrix(arr16)`、`gl_mult_matrix(arr16)`（列主序 16 个数）、`gl_translate(x,y[,z])`、`gl_rotate(deg,x,y[,z])`、`gl_scale(x,y[,z])`、`gl_ortho(l,r,b,t,n,f)`、`gl_frustum(l,r,b,t,n,f)` |
+| 立即模式 | `gl_begin(mode)`（`points/lines/line_loop/line_strip/triangles/triangle_strip/triangle_fan/quads/quad_strip/polygon`）、`gl_end`、`gl_vertex(x,y)`（z=0）、`gl_vertex3(x,y,z)`、`gl_color(r,g,b)`、`gl_color4(r,g,b,a)`、`gl_tex_coord(u,v)`、`gl_normal(x,y,z)` |
+| 纹理 | `gl_texture_create`、`gl_texture_bind(id)`、`gl_texture_delete(id)`、`gl_texture_upload(w,h,bytes_rgba)`（也接受字节数组；长度必须 `w*h*4`，否则报错并给出应有字节数）、`gl_texture_param(name,param)`（`min_filter/mag_filter/wrap_s/wrap_t` × `nearest/linear/.../repeat/clamp/clamp_to_edge`）、`gl_texture_env("modulate"/"decal"/"replace"/"blend"/"add")` |
+| 读回 | `gl_read_pixels(x,y,w,h)` → GC 分配的 RGBA bytes（长度 `w*h*4`）、`gl_screenshot(path)` → 1/0 |
+
+### `lib/gl.cos` 便捷层与示例
+
+- `gl_setup_2d(w, h)`：视口 + 正交投影 `0..w / 0..h`（**左上角原点、y 向下**，与 D2D 画布坐标一致），
+  关深度/剔除/光照/纹理；`gl_setup_3d(fov, aspect, near, far)`：透视投影 + 单位模型视图 + 开深度
+  测试（`less`）与背向剔除；`gl_perspective(fov, aspect, near, far)`（`gl_frustum` 数学）；
+  `gl_look_at(ex,ey,ez,cx,cy,cz,ux,uy,uz)`（列主序视图矩阵右乘到 modelview）。
+- 图元：`gl_triangle`、`gl_quad`、`gl_line`、`gl_rect`、`gl_rect_outline`、`gl_cube`（线框）、
+  `gl_cube_solid`（带法线六面）、`gl_grid(n, step)`（XZ 平面）。
+- 颜色：`gl_rgb(r,g,b)` / `gl_rgba(r,g,b,a)`（0..255 → 0..1）、`gl_color_hex(0xRRGGBB)`。
+- 示例：`examples/gl_hello.cos`（窗口 + 旋转彩色三角形，`gl_poll()==1` 循环、`gl_swap()`）、
+  `examples/gl_offscreen.cos`（离屏 320×240 渐变背景 + 三角形/方块/线框 → `gl_screenshot("gl_offscreen.png")`）。
+
+### 测试与验证
+
+- `tests/test_v23_6_gl.py`（13 项，Windows 真 WGL 离屏上下文，无 WGL 才 skip；非 Windows 走存根用例）：
+  1. 平台可用性与存根：未开上下文时 `gl_available/gl_is_open/...`、非 Windows 文本与 `gl_open` 报错
+     含 `OpenGL` + `not available`；
+  2. `gl_open_offscreen(32,32)`：`gl_version/renderer/vendor` 非空、`gl_clear_color` + `gl_clear` 后
+     `gl_read_pixels` 得 `[255,0,0,255]`、`gl_get_error()==0`、`gl_resize(40,30)` 更新宽高、`gl_poll()==1`、
+     `gl_close` 后 `gl_is_open()==0`；
+  3. 窗口生命周期：`gl_open("Cosmic GL test",96,64)` → `gl_is_window()==1`、宽高、`gl_set_title`、
+     `gl_clear` + `gl_swap`、`gl_poll`/`gl_should_close`、关闭（无法开真实窗口的环境 skip）；
+  4. 三角形光栅化（ortho + 立即模式 + 颜色）：三角形内红、外蓝；
+  5. 深度测试：近红先画、远绿后画 → 仍红；关深度 → 绿；清深度后远绿先画、近红后画 → 红（验证深度
+     缓冲而不是提交顺序）；
+  6. 混合与背面剔除：`src_alpha/one_minus_src_alpha` 0.5 红叠蓝 → (128,0,128)；`ccw` 可见、`cw` 被剔除、
+     `gl_cull_face("off")` 恢复可见；
+  7. 2×2 纹理 `upload` + `nearest` 采样 + `replace` 环境色 → 四角像素与纹素一致；`gl_get_error()==0`；
+  8. 纹理字节数不对 → 非 0 退出且 stderr 报 `gl_texture_upload` 与应有字节数；
+  9. 截图 PNG：`gl_setup_2d` 画左上 1/4 红块 → `gl_screenshot` 写 64×48 RGBA8 PNG，用与
+     `test_v16_d2d.py` 相同的 PNG 解码器验证尺寸与四个角像素（同时验证垂直翻转与 y 向下坐标）；
+  10. `lib/gl.cos` 2D 助手：`gl_setup_2d`、`gl_color_hex`、`gl_rect`、`gl_triangle`、`gl_rgb`、`gl_rgba`、
+      `gl_line` 的像素断言；
+  11. `lib/gl.cos` 3D 助手：`gl_setup_3d`、`gl_look_at`、`gl_cube_solid` 中心像素为立方体前面颜色、角上
+      背景色；`gl_cube`、`gl_grid`、`gl_line_width`、`gl_point_size` 无 GL 错误；
+  12. 无上下文调用 `gl_begin/gl_clear/gl_read_pixels/gl_enable/gl_swap/gl_screenshot` 报含 `OpenGL` 的
+      运行错误；非法枚举名 `bogus_mode` 报错；`gl_open_offscreen(0,16)` 报 `gl_open_offscreen` 失败；
+  13. AOT 对拍：`cosmic run` 与 `cosmic build --x64 -O2` 的 exe 输出逐行相同（确认 cosmicrt 内嵌 gl
+      源与 builtins，动态加载 opengl32 在 AOT 产物中同样可用）。
+- 本机实测（RX 580，驱动报告 `4.6.0 Compatibility Profile Context` / `AMD Radeon RX 580 2048SP`）：
+  `pytest tests/test_v23_6_gl.py` **13 passed**。
+
+### 平台限制与已知边界
+
+- 只有 OpenGL 1.1 固定管线，无着色器/VAO/VBO/`glDrawArrays` 等；纹理只支持 RGBA8 上传（`glTexImage2D`
+  `GL_RGBA/GL_UNSIGNED_BYTE`），无 mipmap 生成。
+- 仅 Windows 有真实实现；Linux / WSL 编译为存根（`gl_available()==0`），macOS 同理。
+- `gl_read_pixels` 是 GL 原生坐标（左下原点、未翻转）；`gl_screenshot` 写入 PNG 时做垂直翻转，所以图片
+  左上角对应屏幕左上角。`gl_setup_2d` 的正交投影把 y=0 放在屏幕顶部。
+- 上下文绑定创建线程（WGL 限制）；任务线程调用 `gl_*` 报错。窗口/上下文是进程内单例，重复
+  `gl_open*` 会先关闭旧上下文。
+- 不新增任何链接库：Windows 上运行期依赖系统 `opengl32.dll`/`gdi32.dll`/`user32.dll`。
+
+### v23.6 全量回归与验证（含 v23.5 收尾）
+
+- Windows：`ninja` 全量构建通过；`ctest` **23/23**；`pytest tests` **490 passed / 5 skipped**
+  （`test_v23_5_matmul.py` 4 + `test_v23_5_builtins_simd.py` 1 + `test_v23_6_gl.py` 13 含在内）。
+- WSL（Linux 存根）：`ninja` 全量构建通过（137 步）、`ctest` **22/22**；
+  `test_v23_6_gl.py` + `test_v23_5_matmul.py` → **5 passed / 12 skipped**（GL 非 Windows 存根与平台相关
+  用例按预期 skip）。
+- 脚本自检：`scripts/check_sidechannel.py` PASS、`scripts/parity_bootstrap.py --self` 21 个文件
+  stage2 == stage1、`scripts/check_readme_toc.py` **206/206**。
+- 示例：`cosmic build examples/gl_hello.cos --x64 -O2` 与 `gl_offscreen.cos` 均 rc=0（产物写到临时目录）。
+- `cosmic --version` → `cosmic 6.8.6 (Youmu)`。

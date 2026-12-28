@@ -102,21 +102,26 @@ static uint64_t current_thread_id(void) {
 }
 
 /* ============================================================
- * Deep-copy helper (workers must not share mutable Value storage)
+ * Deep-copy helper (workers must not share mutable Value storage).
+ * v23.4: copies must be untracked (never freed by any VM's GC), so the
+ * current GC heap is temporarily cleared while copying.
  * ============================================================ */
 static BigInt *bi_clone(const BigInt *b) {
     if (!b) return NULL;
-    BigInt *n = xcalloc(1, sizeof(BigInt));
-    n->sign = b->sign;
-    n->len = b->len;
-    if (b->len > 0 && b->d) {
-        n->d = xmalloc((size_t)b->len * sizeof(uint32_t));
-        memcpy(n->d, b->d, (size_t)b->len * sizeof(uint32_t));
-    }
-    return n;
+    int n = b->len > 0 ? b->len : 1;
+    BigInt *c = (BigInt *)gc_untracked_alloc_sized(sizeof(BigInt) + (size_t)n * sizeof(uint64_t));
+    c->sign = b->sign;
+    c->len = n;
+    c->cap = n;
+    c->d = (uint64_t *)(c + 1);
+    if (b->len > 0 && b->d) memcpy(c->d, b->d, (size_t)b->len * sizeof(uint64_t));
+    else c->d[0] = 0;
+    return c;
 }
 
-static Value v_deep_copy(const Value *src) {
+static Value v_deep_copy(const Value *src);
+
+static Value v_deep_copy_inner(const Value *src) {
     if (!src) return v_none();
     Value v = *src;
     switch (src->tag) {
@@ -131,23 +136,21 @@ static Value v_deep_copy(const Value *src) {
             return v_bigint(bi_clone(src->u.big));
         case V_ARRAY: {
             if (!src->u.arr) return v_none();
-            ArrayVal *a = xcalloc(1, sizeof(ArrayVal));
+            ArrayVal *a = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
             a->len = src->u.arr->len;
             a->rows = src->u.arr->rows;
             a->cols = src->u.arr->cols;
             a->is_matrix = src->u.arr->is_matrix;
-            if (a->len > 0) {
-                a->data = xmalloc(a->len * sizeof(double));
-                memcpy(a->data, src->u.arr->data, a->len * sizeof(double));
-            }
+            a->data = (double *)gc_data_alloc((a->len ? a->len : 1) * sizeof(double), 1);
+            if (a->len > 0) memcpy(a->data, src->u.arr->data, a->len * sizeof(double));
             return v_array(a);
         }
         case V_RECORD: {
             if (!src->u.rec) return v_none();
-            RecordVal *r = xcalloc(1, sizeof(RecordVal));
+            RecordVal *r = (RecordVal *)gc_alloc(GC_KIND_RECORD, sizeof(RecordVal));
             r->nfields = src->u.rec->nfields;
+            r->fields = (Value *)gc_data_alloc((size_t)(r->nfields > 0 ? r->nfields : 1) * sizeof(Value), 1);
             if (r->nfields > 0) {
-                r->fields = xcalloc((size_t)r->nfields, sizeof(Value));
                 for (int i = 0; i < r->nfields; i++)
                     r->fields[i] = v_deep_copy(&src->u.rec->fields[i]);
             }
@@ -155,16 +158,23 @@ static Value v_deep_copy(const Value *src) {
         }
         case V_BYTES: {
             if (!src->u.bytes) return v_none();
-            BytesVal *b = xcalloc(1, sizeof(BytesVal));
+            BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
             b->len = src->u.bytes->len;
             b->cap = src->u.bytes->len ? src->u.bytes->len : 1;
-            b->data = xmalloc(b->cap);
+            b->data = (unsigned char *)gc_data_alloc(b->cap, 0);
             if (b->len > 0) memcpy(b->data, src->u.bytes->data, b->len);
             return v_bytes(b);
         }
         default:
             return v;
     }
+}
+
+static Value v_deep_copy(const Value *src) {
+    GcHeap *prev = gc_set_current_heap(NULL);
+    Value r = v_deep_copy_inner(src);
+    gc_set_current_heap(prev);
+    return r;
 }
 
 /* ============================================================

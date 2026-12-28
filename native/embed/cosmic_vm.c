@@ -94,7 +94,10 @@ static int cv_find_func_vm(const Vm *vm, const char *name) {
 
 static CosmicValue *cv_from_value(const Value *src);
 
-static int cv_to_value(const CosmicValue *src, Value *out) {
+static int cv_to_value(const CosmicValue *src, Value *out);
+
+/* v23.4: host->VM copies must stay untracked (never owned by any VM heap) */
+static int cv_to_value_inner(const CosmicValue *src, Value *out) {
     if (!src || !out) return -1;
     switch (src->tag) {
         case COSMIC_NONE: *out = v_none(); return 0;
@@ -109,33 +112,31 @@ static int cv_to_value(const CosmicValue *src, Value *out) {
             return 0;
         }
         case COSMIC_ARRAY: {
-            ArrayVal *a = (ArrayVal *)xcalloc(1, sizeof(ArrayVal));
+            ArrayVal *a = (ArrayVal *)gc_alloc(GC_KIND_ARRAY, sizeof(ArrayVal));
             a->len = src->u.arr.len;
             a->rows = src->u.arr.rows;
             a->cols = src->u.arr.cols;
             a->is_matrix = src->u.arr.is_matrix;
-            a->data = (double *)xcalloc(a->len ? a->len : 1, sizeof(double));
+            a->data = (double *)gc_data_alloc((a->len ? a->len : 1) * sizeof(double), 1);
             if (a->len && src->u.arr.data) memcpy(a->data, src->u.arr.data, a->len * sizeof(double));
             *out = v_array(a);
             return 0;
         }
         case COSMIC_BYTES: {
-            BytesVal *b = (BytesVal *)xcalloc(1, sizeof(BytesVal));
+            BytesVal *b = (BytesVal *)gc_alloc(GC_KIND_BYTES, sizeof(BytesVal));
             b->len = src->u.bytes.len;
-            b->data = (unsigned char *)xcalloc(b->len ? b->len : 1, 1);
+            b->data = (unsigned char *)gc_data_alloc(b->len ? b->len : 1, 1);
             b->cap = b->len;
             if (b->len && src->u.bytes.data) memcpy(b->data, src->u.bytes.data, b->len);
             *out = v_bytes(b);
             return 0;
         }
         case COSMIC_RECORD: {
-            RecordVal *r = (RecordVal *)xcalloc(1, sizeof(RecordVal));
+            RecordVal *r = (RecordVal *)gc_alloc(GC_KIND_RECORD, sizeof(RecordVal));
             r->nfields = (int)src->u.rec.count;
-            r->fields = (Value *)xcalloc(src->u.rec.count ? src->u.rec.count : 1, sizeof(Value));
+            r->fields = (Value *)gc_data_alloc((src->u.rec.count ? src->u.rec.count : 1) * sizeof(Value), 1);
             for (size_t i = 0; i < src->u.rec.count; i++) {
                 if (cv_to_value(src->u.rec.fields[i], &r->fields[i]) != 0) {
-                    for (size_t k = 0; k < i; k++) free(r->fields[k].u.s);
-                    free(r->fields); free(r);
                     return -1;
                 }
             }
@@ -144,6 +145,13 @@ static int cv_to_value(const CosmicValue *src, Value *out) {
         }
     }
     return -1;
+}
+
+static int cv_to_value(const CosmicValue *src, Value *out) {
+    GcHeap *prev = gc_set_current_heap(NULL);
+    int rc = cv_to_value_inner(src, out);
+    gc_set_current_heap(prev);
+    return rc;
 }
 
 static CosmicValue *cv_from_value(const Value *src) {

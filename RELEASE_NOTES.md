@@ -1,7 +1,111 @@
-# Cosmic ASM v23.6（6.8.6 / Youmu）发行说明
+# Cosmic ASM v23.9（6.8.9 / Flandre）发行说明
 
-当前 `cosmic --version` 输出 `cosmic 6.8.6 (Youmu)`（v23.6）；下文依次记录 v23.5（6.8.5 Utsuho）、
-v23.4（6.8.4 Marisa）与更早的 v23/v22/v21/v15 发行线。
+当前 `cosmic --version` 输出 `cosmic 6.8.9 (Flandre)`（v23.9）；下文依次记录 v23.8（6.8.8 Remilia）、
+v23.7（6.8.7 Sakuya）、v23.6（6.8.6 Youmu）、v23.5（6.8.5 Utsuho）与更早的发行线。
+
+## v23.9 — Flandre：四列分块消元，LAPACK 六格全收回来
+
+语法/字节码不变。`matrix_det` / `matrix_inverse` 的消元从"一列一列改整个尾块"改成
+**四列分块（panel）分解 + 秩 4 尾块更新**，每个元素仍然按 k 升序、每次一条四舍五入累加，
+结果与旧的逐列路径**逐位一致**。
+
+- **面板缓冲**：四列放进紧凑的列主序缓冲 `P[k*n + r]`，选主元 / 换行（同时换 `a`、增广块 `inv`、
+  `P` 与已算乘子 `lf`）/ 除主元 / 算乘子列 `f[r] = P[k][r] / d` / `P[j][r] -= f[r] * u` 全部整列向量化
+  （`#%fma` 档），只在最后把乘子和主元行快照交给尾块。
+- **尾块秩 4 微核** `kd_ger2_fma`（4 目标行 × 2 秩项，8 个乘子寄存器全在寄存器里）：
+  一次加载/写回承担 4 个秩项，每元素更新从 store 端口的 0.21 拍降到 0.125 拍。
+- **行融合内积核** `kd_submul4_fma` / `kd_submul_rows_*`（主元行一次载入服务 4 行），
+  以及 `kd_submul_fma` / `kd_submul4_fma` / `kd_ger2_fma` 的标量尾巴改成显式 `fma()`：
+  `#%fma` 档整行只走一种舍入。
+- **线程**：尾块按行切给线程池，每次屏障一个面板（4 列）而不是一列；`n ≥ 96` 才起线程。
+  调试开关 `COSMIC_NO_ELIMBLOCK=1` 回到旧的逐列单线程路径（测试用它做逐位对拍）。
+- **结果**（`bench_vs_openblas_ext.py --sections lapack`，ns/op，per n³，ratio = openblas_1t/cosmic）：
+  det 64 1.39x（v23.8 1.48x）、**inverse 64 1.12x（0.86x → 赢）**、**det 128 1.27x（0.93x → 赢）**、
+  inverse 128 1.34x、det 256 2.02x、inverse 256 2.15x。
+- **闸门**：`bench_vs_openblas.py --gate` PASS，worst 1.04x（dgemv 512 两行 1.06x）。
+- **公平化取证**：`bench_vs_openblas_ext.py --gcc-ref` 额外编一个 `-O3` harness 跑 gcc 的
+  出地 `add` / `scale` 循环：1024² 上 `matrix_add` 1.186 ns/elem 对 gcc 1.538（1.30x）、
+  `matrix_scale` 0.716 对 1.077（1.50x）——对 `daxpy`/`dscal` 的 0.91x / 0.75x 只是
+  "出地 vs 原地"的语义差。
+- 未变：严格 IEEE 默认、GEMM/GEMV 分块（扫过 NC/KC 无改进，保持默认）、LuaJIT 8 内核与 call 开销。
+## v23.8 — Remilia：数值函数原生编译，把 call 开销做到比 LuaJIT 更低
+
+语法/字节码不变，默认严格 IEEE 与结果逐位不变。这一版只做两件事：**用户函数调用的原生编译**
+和**数值循环 JIT 里内联叶子留下的空转**。
+
+- **数值函数原生编译 funcjit**（新 `native/vm/funcjit.c`）：纯数值函数（`int64`/`float64` 局部变量、
+  `+ - *`、比较、`if`/`while`、`return`、对同批函数的调用）编译成真正的原生代码，参数走整型寄存器、
+  结果在 `RAX`、函数之间是真正的 `call`/`ret`。只触发"含有非内联叶子调用"的函数及其传递被调者，
+  `v22loop` 负责的纯数值循环不受影响。`int64` 溢出 `jo` → 回退解释器重跑该次调用（纯函数，无副作用）；
+  递归深度仍精确对齐解释器的 1024 层（等大栈帧 + 一次性行程守卫），报错行号与解释器逐字相同。
+  自尾调用编译成原地改参数 + 跳回函数体入口，`C + self(n - 1)` 编译成累加器循环（加法顺序与递归
+  求值顺序一致），两者都带 1024 层 / int64 范围的守卫。
+  接入 `exec_loop` 的 `OP_CALL` 与 `vm_do_call_direct`，`funcjit.c` 也编进 `cosmicrt`，所以
+  **JIT 与 AOT 走同一条运行时路径**。开关 `COSMIC_FUNCJIT=0`（A/B）、`COSMIC_FUNCJIT_DEBUG=1`、
+  `COSMIC_FUNCJIT_DUMP=<file>`。
+- **数值循环 JIT 的两个 peephole**（`native/vm/v22loop.c`）：恒等叶子调用（`s = leaf(s)`，含
+  `mid → leaf` 直通链）整条消失（此前是 4 层 `vmovsd` 搬运链）；结果被丢弃的纯内联调用不再发射内联体。
+- **call 开销基准**（`scripts/bench_call_overhead.py --reps 5`，ns/次调用，我们（jit/aot）对 LuaJIT）：
+
+  | kernel | LuaJIT | v23.7 | v23.8 | 我们/对手 |
+  | --- | --- | --- | --- | --- |
+  | loop_leaf | 0.25 | 1.14 | **0.26** | 1.04x |
+  | two_level | 0.25 | 1.35 | **0.26** | 1.04x |
+  | rec_d1 | 1.15 | 413–531 | **5.1–5.6** | 4.4x（LuaJIT 把深度 1 的递归折进 trace） |
+  | rec_d8 | 1.75 | 198–234 | **1.3** | **0.74x** |
+  | rec_d32 | 1.70 | 175–199 | **0.74** | **0.44x** |
+  | tail_d32 | 1.00 | 203–221 | **0.95** | **0.95x** |
+  | stmt | 0.25 | 2.96 | **0.26** | 1.04x |
+
+- **ddot 1M**：`kd_dot_fma` 8 个向量累加器 + 预取 → 0.687 ns/elem（对 OpenBLAS **1.07x**，v23.7 是 0.90x）。
+- **8 内核（`--reps 5 --aot`）**：6 胜 2 平 0 负；`scalar_f64`/`call_f64` 同为 7.8 core cycles/op 的
+  延迟地板（`#%reassoc+#%fma` 档 8/8 胜）。
+- **测试**：新增 `tests/test_v23_8_funcjit.py`（8 项，解释器关/开 funcjit、JIT、AOT 四端对拍）；
+  `ctest` 23/23、`pytest tests -q` 506 passed / 5 skipped。
+
+## v23.7 — Sakuya：把对 OpenBLAS 与 LuaJIT 失掉的格子拿回来
+
+`cosmic --version` 现输出 `cosmic 6.8.7 (Sakuya)`。语法/字节码不变，默认严格 IEEE 与结果逐位不变。
+
+- **`matrix_det` / `matrix_inverse`：行并行消元**（`native/vm/builtins.c`）：`MmElim` + `MmJob` mode 4，
+  一整次消元交给线程池的一个 job（主线程做选主元/交换/行除并 `gen++` 发布列，worker 自旋做自己的行、
+  `done++`），行按**活跃行**平均分，尾部短列串行（det 最后 64 列、inv 最后 16 列）；每元素运算顺序
+  不变 → 任意线程数**逐位一致**。另砍掉 Gauss-Jordan 的无用列（`a` 侧只更新 `col+1..n-1`、
+  `a[r][col]=0.0`，工作减半）、`matrix_inverse` 直接在 `array_new` 缓冲上做增广块（去掉
+  `calloc(n²)+memcpy`）。`mm_elim_run` 给所有被 `gen++` 唤醒的 worker 都写 job 槽（多余写空 mode-0
+  job）——修掉一个会让 surplus worker 跑上次调用的过期 job（`elim` 指向已销毁栈帧）的挂死。
+  对比 OpenBLAS 1t（ns/op）：`matrix_det` 64³ 1.60→**1.41x**、128³ 0.91→0.93x、256³ 0.55→**1.27x**；
+  `matrix_inverse` 64³ 0.75→0.82x、128³ 0.66→**1.05x**、256³ 0.33→**1.32x**。
+- **非临时写（NT stores）**（`builtins.c`）：`matrix_add/sub/scale` 在结果 ≥ 2 MB（`KD_NT_MIN`=262144
+  个 double）时用 `_mm256_stream_pd`（省掉写分配的 RFO 读）；GC 数据只有 16B 对齐，所以头到 64B 行边界
+  与最后整行之后用普通 store（不与 NT 写同一行），末尾 `sfence`。逐位一致。1024²：`matrix_add`
+  0.74x→**0.98x**、`matrix_scale` 0.51x→**0.65x**、`matrix_norm` 1.50x→1.54x。
+- **GEMV 串行阈值 3e6 → 1e6**：1024² GEMV（1.05e6）现在多线程，比自身串行快 ~1.3x（0.23→0.17 ms），
+  auto 行 0.85x→**1.08x**；512²（2.6e5）仍串行，gate 的 dgemv 512 行不受影响。
+- **解释器调用快路径**（`native/vm/vm.c`）：`OP_CALL` 到用户函数不再递归进 `exec_loop`，在同一个
+  dispatch 循环里 `vm_frame_push` 压帧、`OP_RET`/`OP_RET_NONE` 用 `vm_frame_pop` 弹帧并压回返回值
+  （`base_frames` 界定本层 exec_loop）；`vm_call_func` 保留给宿主/`run_block`/builtin 回调，
+  `call_depth` 1024 上限、strict 检查、trap/单步语义不变。
+- **数值循环 JIT：嵌套纯数值叶子内联**（`native/vm/v22loop.c`）：`v22_leaf_body_type` 递归（深度 ≤ 3）、
+  `v22_emit_inline_body` 用 `map[]/at[]` 映射被调函数局部到根调用者的栈槽、`src_local[]` 跟踪形参直传。
+  `mid → leaf` 的 `two_level` 从 369 ns（掉回解释器）变成 **1.35 ns**（JIT 与 AOT 都同 C 直接调用持平）。
+- **新基准 `scripts/bench_call_overhead.py`**：`loop_leaf` / `two_level` / `rec` d1/d8/d32 / `tail` / `stmt`，
+  对 LuaJIT 2.1、Cosmic 解释器/JIT/AOT、gcc -O2 比 ns/次调用。解释器单次调用便宜 28–37%
+  （`loop_leaf` 236→168、`rec_d8` 318→221、`rec_d1` 847→531）；递归每层仍 175–200 ns（LuaJIT 1.6 ns），
+  **没有赢**，如实记录为"缺函数级原生代码"。
+- **ext 对比脚本**（`scripts/bench_vs_openblas_ext.py`）：LAPACK 行现在同时给 `openblas_1t` 与
+  `openblas_auto` 两列与两个比值（OpenBLAS 在 256 阶开多线程比 1t 慢一个数量级）；`--no-reassoc` 帮助
+  串的 `%r` 转义修正。
+- **测试**：`tests/test_v23_7_calls.py`（4 项：叶子/两级/递归/尾递归/upvalue/参数个数错误三端对拍，
+  递归深度上限解释器+JIT）、`tests/test_v23_7_lapack.py`（3 项：n=160 的 1t vs auto stdout 逐字节相同、
+  n=12 与 Python 参考 1e-12、奇异矩阵与 1×1/2×2）、`test_v23_5_builtins_simd.py` 加 NT 路径用例
+  （513×513，过阈值、非 8 倍数、16B 对齐）。Windows `ctest` 23/23、`pytest tests` **498 passed / 5 skipped**，
+  `check_readme_toc.py` 215/215。
+- **OpenBLAS gate 复验**：两档仍 PASS（`--reps 5 --rounds 3` worst 1.02x、`--reps 7 --rounds 4` worst 1.01x）；
+  `dgemv 512` 两行仍是 0.87–1.16x 的掷硬币（代码未动）。
+- **仍未赢**：`dgemm 4096³ 1t` 0.92–0.93x（NC/KC A/B 无收益）、`dgemm 4096³ auto` 0.93x（噪声）、
+  `ddot` 0.90–0.97x、`matrix_inverse` 64³ 0.82x、递归调用、`cosmic run` 启动 25 ms vs LuaJIT 17 ms
+  （`COSMIC_BOOT_TRACE` 显示 entry→done 仅 0.47–0.74 ms，差在进程壳子；gc-sections 反而撑大 exe，已回退）。
 
 ## v23.6 — Youmu：OpenGL 1.1 固定管线包装层
 
@@ -53,23 +157,37 @@ v23.4（6.8.4 Marisa）与更早的 v23/v22/v21/v15 发行线。
   benchmark 的 5 次 rep 里后三次改为复用池中热页；256³ 1t +13–16%、256 auto +19–37%、1024³ 1t +3–4%。
 - **gate 脚本修复**：`scripts/bench_vs_openblas.py` 的 `ob_run/ob_run1` 内层重复循环 `rounds` 次，使
   OpenBLAS 的样本数是 Cosmic 的 `rounds` 倍；改为每次调用只跑一次（每轮双方各一轮，样本数相同）。
+- **TSC 校准修复（测量工具）**：`bench_roofline._tsc_info` 与 `bench_v22.calibrate_tsc` 原先用
+  `cpu_cycles() / monotonic_ms()` 推 TSC 频率，而 Windows 的 `monotonic_ms` 是 `GetTickCount64`
+  （15.6 ms 刻度）：200 ms 级 spin 只读得 31/47 ms，推算 TSC 在 2.6–4.0 GHz 乱跳（±15%），把所有
+  ns/op 整列缩放歪。两处改用 C 小工具以 QPC（100 ns）直接测 `rdtsc` 频率（三次 200 ms 取最大并缓存），
+  本机稳定 2904.0 MHz。`tests/` 未受影响。
+- **LuaJIT 复测（修正后，v23.6 状态）**：默认档 4 胜 4 平 0 负（`map` 0.47x、`branch` 0.02x、
+  `matmul` 0.01x 胜；`scalar`/`sum`/`dot`/`sum_f32`/`call` 0.97–1.00x 为串行链延迟地板）；
+  `#%reassoc+#%fma` 8/8 胜（0.02–0.49x）。旧 README 表中 v22.x 的 LuaJIT 比值含上述 TSC 偏差，已加注。
 - **标量 builtin 的 AVX2 快路径（`#%reassoc` / `#%fma` 分级开关）**：`matrix_add/sub/scale`（逐元素、
   逐位一致、tier≥v2 即用，结果缓冲免清零 `v14_matrix_new_uninit`）、`dot`/`array_sum`/`matrix_norm("fro")`
   （4 路 `__m256d` 累加器，需 `#%reassoc`；`#%fma` 时 `dot`/平方和用 `vfmadd231pd`）、`matrix_det` /
   `matrix_inverse` 的消元行更新（AVX2 逐位一致；`#%fma` 时 `vfnmadd231pd`）。默认关闭时保持原标量顺序。
   修掉 MinGW/GCC 在带 SEH 的 Windows 构建里给按值 `__m256d` 参数生成 32 字节栈槽却不重对齐导致的
   `array_sum`（`#%reassoc`）约 44% 崩溃（水平求和改 `always_inline` 的寄存器内 `kd_hsum256`，确认
-  `kd_*` 无 `%ymm` 栈溢写；压测 200+120 次 0 崩溃）。对比 OpenBLAS：ddot 0.54→0.97x、dasum 0.22→1.29x、
-  dnrm2→matrix_norm 0.44→2.07x、matrix_add 0.52→0.61x、matrix_scale 0.33→0.30x、matrix_det 0.28–0.82→
-  0.59–1.61x、matrix_inverse 0.12–0.33→0.34–0.75x（详细表格见 `README-syntax.md` v23.5 章「扩展对比」）。
+  `kd_*` 无 `%ymm` 栈溢写；压测 200+120 次 0 崩溃）。对比 OpenBLAS（TSC 校准修好后重测，`--no-reassoc`
+  同参数对照）：ddot 0.51→0.93x、dasum 0.20→0.96x、dnrm2→matrix_norm 0.37→1.50x、matrix_add 0.56→0.74x、
+  matrix_scale 0.32→0.51x、matrix_det 0.56–1.61x、matrix_inverse 0.33–0.75x（1M 元素级样本单轮间抖动
+  ±15–25%；详细表格见 `README-syntax.md` v23.5 章「扩展对比」）。
 - 新增 `tests/test_v23_5_matmul.py`（4 项：奇数尺寸逐位一致、跨 kc 块奇数余数、GEMV 奇数列与对齐路径、
   `COSMIC_MM_SPIN=0` / `COSMIC_MM_DEBUG=1` 池钩子）与 `tests/test_v23_5_builtins_simd.py`（1 项：
   11 个输出在严格 / `#%reassoc`+`#%fma` 下与 Python 参考对拍，含奇尺寸向量尾与选主元路径）。
-- **OpenBLAS gate 两档 PASS**（`scripts/bench_vs_openblas.py --gate`，8 行 `openblas/cosmic_fma ≥ 1.00x`）：
-  `--reps 5 --rounds 3` worst=1.01x（dgemm 1.06–1.71x、dgemv 1.01/1.02x）；`--reps 7 --rounds 4`
-  worst=1.05x（dgemm 1.05–2.55x、dgemv 1.09/1.08x）。两轮通过时用会话里的 HIGH_PRIORITY_CLASS 包装
-  运行同一脚本；本机后台长期 3–5 核占用、噪声 ±5–10%，在 CPU 被占满的窗口直接运行仍可能因 512 auto /
-  dgemv 临界行掉到 0.7–0.95x 而 FAIL；实测表格与 A/B 结论见 `README-syntax.md` v23.5 章。
+- **OpenBLAS gate 两档 PASS**（`scripts/bench_vs_openblas.py --gate`，8 行 `openblas/cosmic_fma ≥ 1.00x`；
+  均为 TSC 校准修好后重跑）：`--reps 5 --rounds 3` worst=1.04x（dgemm 1.04–2.44x、dgemv 1.06/1.05x）；
+  `--reps 7 --rounds 4` worst=1.01x（dgemm 1.04–1.76x、dgemv 1.05/1.01x）。两轮通过时用会话里的
+  HIGH_PRIORITY_CLASS 包装运行同一脚本；本机后台长期 3–5 核占用、噪声 ±5–10%，在 CPU 被占满的窗口直接
+  运行仍可能因 512 auto / dgemv 临界行掉到 0.7–0.95x 而 FAIL；实测表格与 A/B 结论见 `README-syntax.md`
+  v23.5 章。
+- **`bench_vs_luajit.py` 增加启动/体积段**（`--no-startup` 可关）：9 次 best-of 的空程序启动
+  `luajit hello.lua` 16.6–20.3 ms、`cosmic run hello.cos` 23.0–26.8 ms、`cosmic build --x64`
+  出的 hello.exe 15.4–16.4 ms；体积 LuaJIT 299 520 B vs hello.exe 907 776 B。`cosmic run`
+  是唯一输 LuaJIT 的格子。
 
 # Cosmic ASM v23.4（6.8.4 / Marisa）发行说明
 
@@ -353,4 +471,5 @@ cosmic --version
 - Windows：`ctest` 10/10、`pytest` 281 passed、bootstrap parity 53/53、`--selftest` 通过（CosmicIDE 4.0）。
 - Linux (WSL2 Ubuntu 22.04 / x86_64)：`ctest` 9/9、`pytest` 244 passed / 37 skipped（AOT/GUI 等平台项按预期跳过）、`cosmic run` 默认 JIT 与 `--no-jit` 输出一致。
 - 版本校验：`python scripts/check_release_version.py v6.0.0 --native-dir native/build` 通过。
+
 

@@ -54,7 +54,8 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "dgemm";
     int n = argc > 2 ? atoi(argv[2]) : 256;
     int reps = argc > 3 ? atoi(argv[3]) : 5;
-    enum { M_GEMM = 0, M_GEMV, M_DDOT, M_DAXPY, M_DSCAL, M_DASUM, M_DNRM2, M_DGETRF, M_DGETRI };
+    enum { M_GEMM = 0, M_GEMV, M_DDOT, M_DAXPY, M_DSCAL, M_DASUM, M_DNRM2, M_DGETRF, M_DGETRI,
+           M_OUTADD, M_OUTSCALE };
     int id = -1;
     if (!strcmp(mode, "dgemm")) id = M_GEMM;
     else if (!strcmp(mode, "dgemv")) id = M_GEMV;
@@ -65,10 +66,16 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "dnrm2")) id = M_DNRM2;
     else if (!strcmp(mode, "dgetrf")) id = M_DGETRF;
     else if (!strcmp(mode, "dgetri")) id = M_DGETRI;
+    else if (!strcmp(mode, "outadd")) id = M_OUTADD;
+    else if (!strcmp(mode, "outscale")) id = M_OUTSCALE;
     else return 2;
 
     double best = 1e30, check = 0.0, elems = 1.0;
-    int vec = (id >= M_DDOT && id <= M_DNRM2);
+    /* outadd/outscale: plain C out-of-place loops (the semantic matrix_add /
+     * matrix_scale have: read both operands, write a new buffer), timed here
+     * so the in-place BLAS daxpy/dscal has an apples-to-apples partner. */
+    int outop = (id == M_OUTADD || id == M_OUTSCALE);
+    int vec = (id >= M_DDOT && id <= M_DNRM2) || outop;
     int lap = (id >= M_DGETRF);
     if (vec) {
         double *x = (double *)malloc((size_t)n * sizeof(double));
@@ -80,8 +87,15 @@ int main(int argc, char **argv) {
             y[i] = 0.5 + (i % 5) * 0.125;
         }
         elems = (double)n;
+        double *c = (double *)malloc((size_t)n * sizeof(double));
+        if (!c) return 2;
+        for (int i = 0; i < n; i++) c[i] = 0.0;
         for (int w = 0; w < 2; w++) {
-            if (id == M_DDOT) check = cblas_ddot(n, x, 1, y, 1);
+            if (outop) {
+                if (id == M_OUTADD) for (int i = 0; i < n; i++) c[i] = x[i] + 2.5 * y[i];
+                else for (int i = 0; i < n; i++) c[i] = 1.0001 * x[i];
+            }
+            else if (id == M_DDOT) check = cblas_ddot(n, x, 1, y, 1);
             else if (id == M_DAXPY) cblas_daxpy(n, 2.5, x, 1, y, 1);
             else if (id == M_DSCAL) cblas_dscal(n, 1.0001, y, 1);
             else if (id == M_DASUM) check = cblas_dasum(n, x, 1);
@@ -89,7 +103,11 @@ int main(int argc, char **argv) {
         }
         for (int r = 0; r < reps; r++) {
             double t0 = wall_s();
-            if (id == M_DDOT) check = cblas_ddot(n, x, 1, y, 1);
+            if (outop) {
+                if (id == M_OUTADD) for (int i = 0; i < n; i++) c[i] = x[i] + 2.5 * y[i];
+                else for (int i = 0; i < n; i++) c[i] = 1.0001 * x[i];
+            }
+            else if (id == M_DDOT) check = cblas_ddot(n, x, 1, y, 1);
             else if (id == M_DAXPY) cblas_daxpy(n, 2.5, x, 1, y, 1);
             else if (id == M_DSCAL) cblas_dscal(n, 1.0001, y, 1);
             else if (id == M_DASUM) check = cblas_dasum(n, x, 1);
@@ -98,6 +116,7 @@ int main(int argc, char **argv) {
             if (dt < best) best = dt;
         }
         if (id == M_DAXPY || id == M_DSCAL) check = y[0];
+        if (outop) check = c[0];
     } else {
         size_t nn = (size_t)n * n;
         double *A = (double *)malloc(nn * sizeof(double));
@@ -345,8 +364,12 @@ def main(argv=None) -> int:
     ap.add_argument("--mat-size", type=int, default=1024)
     ap.add_argument("--lapack-sizes", default="64,128,256")
     ap.add_argument("--sections", default="gemm,gemv,vec,mat,lapack")
+    ap.add_argument("--gcc-ref", action="store_true",
+                    help="also time gcc -O3 out-of-place add/scale loops next to "
+                         "daxpy/dscal (the in-place BLAS ops) so the Cosmic "
+                         "out-of-place matrix_add/matrix_scale have a fair partner")
     ap.add_argument("--no-reassoc", dest="reassoc_fma", action="store_false",
-                    help="compile the Cosmic sources without #%reassoc (strict scalar reductions)")
+                    help="compile the Cosmic sources without #%%reassoc (strict scalar reductions)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -374,6 +397,8 @@ def main(argv=None) -> int:
             return 2
         harness = tmp / ("harness.exe" if sys.platform == "win32" else "harness")
         r = _run([gcc, "-O2", "-I", ob / "include", tmp / "harness.c", imp, "-o", harness])
+        harness_o3 = tmp / ("harness_o3.exe" if os.name == "nt" else "harness_o3")
+        r = _run([gcc, "-O3", "-I", ob / "include", tmp / "harness.c", imp, "-o", harness_o3])
         if r.returncode != 0:
             print("harness build failed:\n" + r.stderr.decode("utf-8", "replace"), file=sys.stderr)
             return 1
@@ -386,15 +411,31 @@ def main(argv=None) -> int:
         env_1["OPENBLAS_NUM_THREADS"] = "1"
 
         def ob_once(mode, n, env):
-            r = _run([harness, mode, str(n), str(args.reps)], cwd=tmp, env=env)
+            exe = harness_o3 if mode.startswith("out") else harness
+            r = _run([exe, mode, str(n), str(args.reps)], cwd=tmp, env=env)
             if r.returncode != 0:
                 raise RuntimeError(r.stderr.decode("utf-8", "replace"))
             return float(r.stdout.decode().split()[0])
 
-        def row(name, ob_ns, cos_ns):
+        def row(name, ob_ns, cos_ns, ob_auto_ns=None, gcc_ns=None):
             ratio = ob_ns / cos_ns if cos_ns > 0 else float("nan")
-            results[name] = {"openblas": ob_ns, "cosmic": cos_ns, "ratio": ratio}
-            print(f"{name:<30}{ob_ns:>12.5f}{cos_ns:>12.5f}{ratio:>10.2f}x", flush=True)
+            entry = {"openblas": ob_ns, "cosmic": cos_ns, "ratio": ratio}
+            if gcc_ns is not None:
+                entry["gcc_out_of_place"] = gcc_ns
+                entry["ratio_gcc"] = gcc_ns / cos_ns if cos_ns > 0 else float("nan")
+            if ob_auto_ns is not None:
+                entry["openblas_auto"] = ob_auto_ns
+                entry["ratio_auto"] = ob_auto_ns / cos_ns if cos_ns > 0 else float("nan")
+                results[name] = entry
+                print(f"{name:<30}{ob_ns:>12.5f}{ob_auto_ns:>12.5f}{cos_ns:>12.5f}"
+                      f"{ratio:>10.2f}x{entry['ratio_auto']:>10.2f}x", flush=True)
+                return
+            results[name] = entry
+            if gcc_ns is not None:
+                print(f"{name:<30}{ob_ns:>12.5f}{cos_ns:>12.5f}{ratio:>10.2f}x"
+                      f"   gcc_out={gcc_ns:.5f} (gcc/cosmic {entry['ratio_gcc']:.2f}x)", flush=True)
+            else:
+                print(f"{name:<30}{ob_ns:>12.5f}{cos_ns:>12.5f}{ratio:>10.2f}x", flush=True)
 
         def gemm_like(kind, sizes):
             for n in sizes:
@@ -453,23 +494,33 @@ def main(argv=None) -> int:
                                        n, args.reps, f"{mode}_{n}", call, div)
                     cov = min(cov, c)
                 label = {"daxpy": "matrix_add", "dscal": "matrix_scale", "dnrm2": "matrix_norm"}[mode]
-                row(f"{mode} vs {label}", obv, cov)
+                gv = 1e30
+                if args.gcc_ref and mode in ("daxpy", "dscal"):
+                    omode = "outadd" if mode == "daxpy" else "outscale"
+                    for _ in range(args.rounds):
+                        gv = min(gv, ob_once(omode, nelem, env_1))
+                row(f"{mode} vs {label}", obv, cov,
+                    gcc_ns=(gv if gv < 1e29 else None))
 
         if "lapack" in sections:
             print("== LAPACK det/inverse (ns/op, per n^3) ==", flush=True)
+            print(f"{'':<30}{'openblas_1t':>12}{'openblas_auto':>14}{'cosmic':>12}"
+                  f"{'ratio_1t':>11}{'ratio_auto':>12}", flush=True)
             for n in [int(x) for x in args.lapack_sizes.split(",") if x]:
                 div = str(n ** 3)
                 for mode, call in (("dgetrf", "matrix_det(A)"), ("dgetri", "matrix_inverse(A)")):
                     obv = 1e30
+                    oba = 1e30
                     cov = 1e30
                     for _ in range(args.rounds):
                         obv = min(obv, ob_once(mode, n, env_1))
+                        oba = min(oba, ob_once(mode, n, env_all))
                         c, _ = _cosmic_run(cosmic, tmp, tsc_mhz,
                                            MAT_SCALAR_COS if mode == "dgetrf" else MAT_RESULT_COS,
                                            fast, n, args.reps, f"{mode}_{n}", call, div)
                         cov = min(cov, c)
                     label = "matrix_det" if mode == "dgetrf" else "matrix_inverse"
-                    row(f"{mode} vs {label} {n}", obv, cov)
+                    row(f"{mode} vs {label} {n}", obv, cov, ob_auto_ns=oba)
 
     if args.json:
         print(json.dumps({"tsc_mhz": tsc_mhz, "results": results}, indent=2))

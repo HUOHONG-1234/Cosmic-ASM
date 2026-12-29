@@ -354,18 +354,11 @@ static int v22_builtin_unary_kind(const V22LoopEnv *env, uint32_t name_idx) {
 }
 
 /* Validate a straight-line numeric leaf body and infer its result type.
- * Supports float ops over parameters and FP constants, max operand depth 2. */
-static int v22_leaf_ret_type(const V22LoopEnv *env, uint32_t name_idx, int argc,
-                             const uint8_t *arg_types, uint8_t *out_ret) {
-    int fi = v22_find_func_by_name(env, name_idx);
-    if (fi < 0) {
-        /* v22.4: unary float builtins inside numeric loops */
-        if (argc == 1 && v22_is_fp(arg_types[0]) && v22_builtin_unary_kind(env, name_idx) > 0) {
-            *out_ret = (uint8_t)((env->math_mode == MATH_FLOAT32) ? VT_F32 : VT_F64);
-            return 1;
-        }
-        return 0;
-    }
+ * Supports float ops over parameters, FP constants (max operand depth 2) and,
+ * since v23.7, nested pure-numeric leaf calls (depth <= 3). */
+static int v22_leaf_body_type(const V22LoopEnv *env, int fi, int argc,
+                              const uint8_t *arg_types, uint8_t *out_ret, int depth) {
+    if (depth > 3) return 0;
     if (argc <= 0 || argc > 8) return 0;
     if (!env->code || env->funcs[fi].entry >= env->code_len) return 0;
     int target = (env->math_mode == MATH_FLOAT32) ? VT_F32 : VT_F64;
@@ -404,12 +397,39 @@ static int v22_leaf_ret_type(const V22LoopEnv *env, uint32_t name_idx, int argc,
         } else if (op == OP_NEG) {
             if (sp < 1 || !v22_is_fp(st[sp - 1])) return 0;
             st[sp - 1] = (uint8_t)target;
+        } else if (op == OP_CALL) {
+            uint32_t nidx = rd32(ip);
+            uint32_t argc2 = (ob >= 8) ? rd32(ip + 4) : 0;
+            if (depth >= 3 || argc2 == 0 || argc2 > 8 || sp < (int)argc2) return 0;
+            int fi2 = v22_find_func_by_name(env, nidx);
+            if (fi2 < 0) return 0;
+            uint8_t sub[8];
+            for (uint32_t k = 0; k < argc2; k++) sub[k] = st[sp - (int)argc2 + (int)k];
+            uint8_t rt2 = 0;
+            if (!v22_leaf_body_type(env, fi2, (int)argc2, sub, &rt2, depth + 1)) return 0;
+            sp -= (int)argc2;
+            if (sp >= 2) return 0;
+            st[sp++] = rt2;
         } else {
             return 0;
         }
         pc += 1 + ob;
     }
     return 0;
+}
+
+static int v22_leaf_ret_type(const V22LoopEnv *env, uint32_t name_idx, int argc,
+                             const uint8_t *arg_types, uint8_t *out_ret) {
+    int fi = v22_find_func_by_name(env, name_idx);
+    if (fi < 0) {
+        /* v22.4: unary float builtins inside numeric loops */
+        if (argc == 1 && v22_is_fp(arg_types[0]) && v22_builtin_unary_kind(env, name_idx) > 0) {
+            *out_ret = (uint8_t)((env->math_mode == MATH_FLOAT32) ? VT_F32 : VT_F64);
+            return 1;
+        }
+        return 0;
+    }
+    return v22_leaf_body_type(env, fi, argc, arg_types, out_ret, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1577,8 +1597,10 @@ static void v22_inline_const(X64Buf *b, int vex, int dst, uint64_t bits, int f32
     }
 }
 
+/* v23.7: `map[k]` is the root caller stack slot (relative to `base`) holding
+ * the current callee's local k, `at[k]` its type (identity at depth 0). */
 static int v22_emit_inline_operand(V22Cg *cg, uint32_t pc, int dst, int base,
-                                   int argc, const uint8_t *at, int f32) {
+                                   int argc, const int8_t *map, const uint8_t *at, int f32) {
     const V22LoopEnv *env = cg->env;
     if (pc >= env->code_len) return 0;
     uint8_t op = env->code[pc];
@@ -1588,7 +1610,7 @@ static int v22_emit_inline_operand(V22Cg *cg, uint32_t pc, int dst, int base,
     if (op == OP_LOAD_LOCAL) {
         uint32_t slot = rd32(ip);
         if (slot >= (uint32_t)argc) return 0;
-        v22_fp_to(cg, dst, base + (int)slot, at[slot], f32);
+        v22_fp_to(cg, dst, base + (int)map[slot], at[slot], f32);
         return 1;
     }
     if (op == OP_PUSH_F64) {
@@ -1596,6 +1618,101 @@ static int v22_emit_inline_operand(V22Cg *cg, uint32_t pc, int dst, int base,
         if (!v22_const_f64_bits(env, rd32(ip), &bits)) return 0;
         v22_inline_const(cg->b, cg->vex, dst, bits, f32);
         return 1;
+    }
+    return 0;
+}
+
+/* Emit a straight-line pure-numeric callee body as an FP expression over
+ * XMM6/XMM7; the result is left in XMM6.  v23.7: nested pure-numeric calls
+ * (mid -> leaf) are inlined too when every argument is a pass-through of the
+ * enclosing callee's own parameter (depth <= 3). */
+static int v22_emit_inline_body(V22Cg *cg, int fi, int argc, const int8_t *map,
+                                const uint8_t *at, int base, int depth) {
+    const V22LoopEnv *env = cg->env;
+    int f32 = cg->A->f32_mode;
+    int sp = 0;
+    int8_t src_local[2] = { -1, -1 }; /* current-callee local behind st[0]/st[1] */
+    uint32_t pc = env->funcs[fi].entry;
+    for (int steps = 0; steps < 48; steps++) {
+        if (pc >= env->code_len) return 0;
+        uint8_t op = env->code[pc];
+        if (op >= OP_COUNT) return 0;
+        uint32_t ob = cbc_operand_bytes(op);
+        if ((uint64_t)pc + 1 + ob > env->code_len) return 0;
+        const unsigned char *ip = env->code + pc + 1;
+        if (op == OP_RET) {
+            return sp == 1;
+        }
+        if (op == OP_LOAD_LOCAL || op == OP_PUSH_F64) {
+            if (sp >= 2) return 0;
+            int reg = sp == 0 ? X64_XMM6 : X64_XMM7;
+            if (!v22_emit_inline_operand(cg, pc, reg, base, argc, map, at, f32)) return 0;
+            src_local[sp] = (op == OP_LOAD_LOCAL) ? (int8_t)rd32(ip) : -1;
+            sp++;
+        } else if (op == OP_MUL || op == OP_ADD || op == OP_SUB) {
+            if (sp < 2) return 0;
+            int areg = sp == 2 ? X64_XMM6 : X64_XMM7;
+            int breg = sp == 2 ? X64_XMM7 : X64_XMM6;
+            X64Buf *b = cg->b;
+            if (cg->vex) {
+                if (f32) {
+                    if (op == OP_MUL) x64_vmulss(b, areg, areg, breg);
+                    else if (op == OP_ADD) x64_vaddss(b, areg, areg, breg);
+                    else x64_vsubss(b, areg, areg, breg);
+                } else {
+                    if (op == OP_MUL) x64_vmulsd(b, areg, areg, breg);
+                    else if (op == OP_ADD) x64_vaddsd(b, areg, areg, breg);
+                    else x64_vsubsd(b, areg, areg, breg);
+                }
+            } else if (f32) {
+                if (op == OP_MUL) x64_mulss(b, areg, breg);
+                else if (op == OP_ADD) x64_addss(b, areg, breg);
+                else x64_subss(b, areg, breg);
+            } else {
+                if (op == OP_MUL) x64_mulsd(b, areg, breg);
+                else if (op == OP_ADD) x64_addsd(b, areg, breg);
+                else x64_subsd(b, areg, breg);
+            }
+            sp--;
+            src_local[sp - 1] = -1;
+        } else if (op == OP_NEG) {
+            if (sp < 1) return 0;
+            int reg = sp == 1 ? X64_XMM6 : X64_XMM7;
+            X64Buf *b = cg->b;
+            if (f32) {
+                x64_mov_abs(b, X64_R11, 0x80000000ULL);
+                if (cg->vex) x64_vmovq_xr(b, X64_XMM5, X64_R11); else x64_movq_xr(b, X64_XMM5, X64_R11);
+                if (cg->vex) x64_vxorps(b, reg, reg, X64_XMM5); else x64_xorps(b, reg, X64_XMM5);
+            } else {
+                x64_mov_abs(b, X64_R11, 0x8000000000000000ULL);
+                if (cg->vex) x64_vmovq_xr(b, X64_XMM5, X64_R11); else x64_movq_xr(b, X64_XMM5, X64_R11);
+                if (cg->vex) x64_vxorpd(b, reg, reg, X64_XMM5); else x64_xorpd(b, reg, X64_XMM5);
+            }
+            src_local[sp - 1] = -1;
+        } else if (op == OP_CALL) {
+            uint32_t nidx = rd32(ip);
+            uint32_t argc2 = (ob >= 8) ? rd32(ip + 4) : 0;
+            if (depth >= 3 || argc2 == 0 || argc2 > 8 || sp != (int)argc2) return 0;
+            int fi2 = v22_find_func_by_name(env, nidx);
+            if (fi2 < 0) return 0;
+            int8_t map2[8];
+            uint8_t at2[8];
+            for (uint32_t k = 0; k < argc2; k++) {
+                int sl = src_local[k];
+                if (sl < 0 || sl >= argc) return 0;
+                map2[k] = map[sl];
+                at2[k] = at[sl];
+            }
+            uint8_t rt2 = 0;
+            if (!v22_leaf_body_type(env, fi2, (int)argc2, at2, &rt2, depth + 1)) return 0;
+            if (!v22_emit_inline_body(cg, fi2, (int)argc2, map2, at2, base, depth + 1)) return 0;
+            sp = 1;
+            src_local[0] = -1;
+            src_local[1] = -1;
+        } else {
+            return 0;
+        }
+        pc += 1 + ob;
     }
     return 0;
 }
@@ -1630,7 +1747,8 @@ static int v22_emit_inline_call(V22Cg *cg, const V22Insn *call, int D) {
         }
     }
     uint8_t at[8];
-    for (int k = 0; k < argc; k++) at[k] = call->st_type[base + k];
+    int8_t idmap[8];
+    for (int k = 0; k < argc; k++) { at[k] = call->st_type[base + k]; idmap[k] = (int8_t)k; }
     uint8_t rt = 0;
     if (!v22_leaf_ret_type(env, call->a, argc, at, &rt)) return 0;
     int fi = v22_find_func_by_name(env, call->a);
@@ -1658,9 +1776,9 @@ static int v22_emit_inline_call(V22Cg *cg, const V22Insn *call, int D) {
                 (o1 == OP_LOAD_LOCAL || o1 == OP_PUSH_F64) && o2 == OP_MUL &&
                 (o3 == OP_LOAD_LOCAL || o3 == OP_PUSH_F64) &&
                 (o4 == OP_ADD || o4 == OP_SUB) && env->code[p[5]] == OP_RET) {
-                if (v22_emit_inline_operand(cg, p[0], X64_XMM6, base, argc, at, f32) &&
-                    v22_emit_inline_operand(cg, p[1], X64_XMM7, base, argc, at, f32) &&
-                    v22_emit_inline_operand(cg, p[3], X64_XMM5, base, argc, at, f32)) {
+                if (v22_emit_inline_operand(cg, p[0], X64_XMM6, base, argc, idmap, at, f32) &&
+                    v22_emit_inline_operand(cg, p[1], X64_XMM7, base, argc, idmap, at, f32) &&
+                    v22_emit_inline_operand(cg, p[3], X64_XMM5, base, argc, idmap, at, f32)) {
                     X64Buf *b = cg->b;
                     if (f32) {
                         if (o4 == OP_ADD) x64_vfmaddss(b, X64_XMM6, X64_XMM7, X64_XMM5);
@@ -1677,67 +1795,111 @@ static int v22_emit_inline_call(V22Cg *cg, const V22Insn *call, int D) {
         }
     }
 
+    if (!v22_emit_inline_body(cg, fi, argc, idmap, at, base, 0)) return 0;
+    int dst = v22_stk_xmm(base);
+    if (dst != X64_XMM6) v22_copy_xmm(cg, dst, X64_XMM6);
+    return 1;
+}
+
+/* v23.8: a leaf whose result is one of its own parameters (identity, or a
+ * pass-through chain like mid -> leaf).  Returns the parameter index or -1.
+ * Such a call is a no-op and can be removed completely. */
+static int v22_leaf_identity_param(const V22LoopEnv *env, int fi, int argc, int depth) {
+    if (depth > 3 || argc <= 0 || argc > 8) return -1;
+    if (!env->code || env->funcs[fi].entry >= env->code_len) return -1;
+    int pushed[8];
     int sp = 0;
     uint32_t pc = env->funcs[fi].entry;
     for (int steps = 0; steps < 48; steps++) {
-        if (pc >= env->code_len) return 0;
+        if (pc >= env->code_len) return -1;
         uint8_t op = env->code[pc];
-        if (op >= OP_COUNT) return 0;
+        if (op >= OP_COUNT) return -1;
         uint32_t ob = cbc_operand_bytes(op);
-        if ((uint64_t)pc + 1 + ob > env->code_len) return 0;
-        if (op == OP_RET) {
-            if (sp != 1) return 0;
-            int dst = v22_stk_xmm(base);
-            if (dst != X64_XMM6) v22_copy_xmm(cg, dst, X64_XMM6);
-            return 1;
+        if ((uint64_t)pc + 1 + ob > env->code_len) return -1;
+        const unsigned char *ip = env->code + pc + 1;
+        if (op == OP_NOP) {
+            pc += 1 + ob;
+            continue;
         }
-        if (op == OP_LOAD_LOCAL || op == OP_PUSH_F64) {
-            if (sp >= 2) return 0;
-            int reg = sp == 0 ? X64_XMM6 : X64_XMM7;
-            if (!v22_emit_inline_operand(cg, pc, reg, base, argc, at, f32)) return 0;
-            sp++;
-        } else if (op == OP_MUL || op == OP_ADD || op == OP_SUB) {
-            if (sp < 2) return 0;
-            int areg = sp == 2 ? X64_XMM6 : X64_XMM7;
-            int breg = sp == 2 ? X64_XMM7 : X64_XMM6;
-            X64Buf *b = cg->b;
-            if (cg->vex) {
-                if (f32) {
-                    if (op == OP_MUL) x64_vmulss(b, areg, areg, breg);
-                    else if (op == OP_ADD) x64_vaddss(b, areg, areg, breg);
-                    else x64_vsubss(b, areg, areg, breg);
-                } else {
-                    if (op == OP_MUL) x64_vmulsd(b, areg, areg, breg);
-                    else if (op == OP_ADD) x64_vaddsd(b, areg, areg, breg);
-                    else x64_vsubsd(b, areg, areg, breg);
-                }
-            } else if (f32) {
-                if (op == OP_MUL) x64_mulss(b, areg, breg);
-                else if (op == OP_ADD) x64_addss(b, areg, breg);
-                else x64_subss(b, areg, breg);
-            } else {
-                if (op == OP_MUL) x64_mulsd(b, areg, breg);
-                else if (op == OP_ADD) x64_addsd(b, areg, breg);
-                else x64_subsd(b, areg, breg);
-            }
-            sp--;
-        } else if (op == OP_NEG) {
-            if (sp < 1) return 0;
-            int reg = sp == 1 ? X64_XMM6 : X64_XMM7;
-            X64Buf *b = cg->b;
-            if (f32) {
-                x64_mov_abs(b, X64_R11, 0x80000000ULL);
-                if (cg->vex) x64_vmovq_xr(b, X64_XMM5, X64_R11); else x64_movq_xr(b, X64_XMM5, X64_R11);
-                if (cg->vex) x64_vxorps(b, reg, reg, X64_XMM5); else x64_xorps(b, reg, X64_XMM5);
-            } else {
-                x64_mov_abs(b, X64_R11, 0x8000000000000000ULL);
-                if (cg->vex) x64_vmovq_xr(b, X64_XMM5, X64_R11); else x64_movq_xr(b, X64_XMM5, X64_R11);
-                if (cg->vex) x64_vxorpd(b, reg, reg, X64_XMM5); else x64_xorpd(b, reg, X64_XMM5);
-            }
+        if (op == OP_LOAD_LOCAL) {
+            uint32_t slot = rd32(ip);
+            if (slot >= (uint32_t)argc || sp >= 8) return -1;
+            pushed[sp++] = (int)slot;
+        } else if (op == OP_CALL) {
+            uint32_t nidx = rd32(ip);
+            uint32_t argc2 = (ob >= 8) ? rd32(ip + 4) : 0;
+            if (depth >= 3 || argc2 == 0 || argc2 > 8 || sp != (int)argc2) return -1;
+            for (uint32_t k = 0; k < argc2; k++)
+                if (pushed[k] != (int)k) return -1; /* pass-through only */
+            int fi2 = v22_find_func_by_name(env, nidx);
+            if (fi2 < 0) return -1;
+            int p2 = v22_leaf_identity_param(env, fi2, (int)argc2, depth + 1);
+            if (p2 < 0) return -1;
+            sp = 0;
+            pushed[sp++] = p2;
+        } else if (op == OP_RET) {
+            return sp == 1 ? pushed[0] : -1;
+        } else {
+            return -1;
+        }
+        pc += 1 + ob;
+    }
+    return -1;
+}
+
+/* `s = leaf(s)` where leaf is the identity function: pure no-op. */
+static int v22_try_identity_call_assign(V22Cg *cg, int i, int *skip_n) {
+    V22Info *A = cg->A;
+    const V22LoopEnv *env = cg->env;
+    if (!env || !env->code || i + 2 >= A->ninsns) return 0;
+    const V22Insn *c0 = &A->insns[i], *call = &A->insns[i + 1], *st = &A->insns[i + 2];
+    if (c0->op != OP_LOAD_LOCAL || call->op != OP_CALL || call->b != 1 ||
+        st->op != OP_STORE_LOCAL || st->a != c0->a)
+        return 0;
+    if (call->is_target || st->is_target) return 0;
+    int s = (int)c0->a;
+    if (s < 0 || s >= V22_MAX_SLOTS) return 0;
+    int lt = A->slots[s].type;
+    if (!v22_is_fp(lt)) return 0;
+    if (A->f32_mode ? lt != VT_F32 : lt == VT_F32) return 0;
+    int D = c0->depth;
+    if (call->depth != D + 1 || st->depth != D + 1) return 0;
+    int fi = v22_find_func_by_name(env, call->a);
+    if (fi < 0) return 0;
+    if (v22_leaf_identity_param(env, fi, 1, 0) != 0) return 0;
+    *skip_n = 2;
+    return 1;
+}
+
+/* v23.8: a pure numeric leaf call whose result is discarded right away
+ * (call ...; POP) has no observable effect, so it is not emitted at all. */
+static int v22_try_discard_pure_call(V22Cg *cg, int i, int *skip_n) {
+    V22Info *A = cg->A;
+    const V22LoopEnv *env = cg->env;
+    if (!env || !env->code || i + 2 >= A->ninsns) return 0;
+    int D0 = A->insns[i].depth;
+    uint8_t at[8];
+    int argc = 0;
+    for (int k = 0; k < 8 && i + k < A->ninsns; k++) {
+        const V22Insn *in = &A->insns[i + k];
+        if (k > 0 && in->is_target) return 0;
+        if (in->depth != D0 + k) return 0;
+        if (in->op == OP_LOAD_LOCAL) {
+            int s = (int)in->a;
+            if (s < 0 || s >= V22_MAX_SLOTS) return 0;
+            at[argc++] = (uint8_t)A->slots[s].type;
+        } else if (in->op == OP_PUSH_F64) {
+            at[argc++] = (uint8_t)(A->f32_mode ? VT_F32 : VT_F64);
+        } else if (in->op == OP_CALL && argc > 0 && (int)in->b == argc) {
+            const V22Insn *pop = &A->insns[i + k + 1];
+            if (pop->op != OP_POP || pop->is_target || pop->depth != D0 + argc) return 0;
+            uint8_t rt = 0;
+            if (!v22_leaf_ret_type(env, in->a, argc, at, &rt)) return 0;
+            *skip_n = argc + 1;
+            return 1;
         } else {
             return 0;
         }
-        pc += 1 + ob;
     }
     return 0;
 }
@@ -4693,6 +4855,13 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
         V22Insn *in = &A->insns[i];
         int D = in->depth;
         {
+            int dn = 0;
+            if (v22_try_discard_pure_call(&cg, i, &dn)) {
+                for (int k = 1; k <= dn; k++) skip[i + k] = 1;
+                continue;
+            }
+        }
+        {
             int pn = 0;
             int fused = 0;
             if (in->op == OP_LOAD_LOCAL) {
@@ -4708,6 +4877,7 @@ int v22_emit_loop(const V22LoopEnv *env, uint32_t start, uint32_t end,
                 if (v22_try_index_load_fused(&cg, i)) continue;
                 if (v22_try_store_index_load_skip(&cg, i)) continue;
                 if (!fused && v22_try_inline_call_assign(&cg, i, &pn)) fused = 1;
+                if (!fused && v22_try_identity_call_assign(&cg, i, &pn)) fused = 1;
                 if (!fused && v22_try_scalar_chain(&cg, i, &pn)) fused = 1;
                 if (!fused && v22_try_cmp_loads(&cg, i, &pn)) fused = 1;
                 if (!fused && v22_try_inc_local(&cg, i, &pn)) fused = 1;

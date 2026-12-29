@@ -2657,7 +2657,10 @@ typedef struct MmJob {
     double *tail_bp;     /* v23.5: packed 8/4-column tail scratch (main thread only) */
     int band_mode;       /* v23.5: cooperative full-width pack + row-band NC compute */
     int tidx, nthreads;  /* v23.5: band-mode thread index / thread count */
+    void *elim;          /* v23.7: mode 4 = row-parallel elimination state (MmElim) */
 } MmJob;
+
+static void mm_elim_job(const MmJob *j); /* v23.7: defined in the LAPACK section */
 
 /* v22.3: persistent worker pool.  The workers are created once and reused;
  * every call publishes the job list and waits for the pending counter to
@@ -2764,8 +2767,11 @@ static int mm_threads(const Vm *vm, size_t rows, size_t inner, size_t cols, doub
     /* v23.5: small workloads (GEMV) are not worth a worker wake-up: threading
      * a 512x512 GEMV measured slower than the serial kernel even when called
      * back-to-back (pool wake + dispatch costs more than the 5 us of
-     * per-thread work), so small calls always stay serial. */
-    if (nt > 1 && work < 3.0e6) nt = 1;
+     * per-thread work), so small calls always stay serial.  v23.7: the cutoff
+     * moved from 3e6 to 1e6 - a 1024x1024 GEMV (1.05e6) now threads and runs
+     * ~1.3x faster than its own serial time (0.23 -> 0.17 ms); 512x512 (2.6e5)
+     * stays serial. */
+    if (nt > 1 && work < 1.0e6) nt = 1;
     return nt < 1 ? 1 : nt;
 }
 
@@ -2930,6 +2936,7 @@ static void mm_strip_tasks(const MmJob *j) {
 #endif
 
 static void mm_run_band(const MmJob *j) {
+    if (j->mode == 4) { mm_elim_job(j); return; }
 #if defined(__x86_64__) || defined(_M_X64)
     if (j->band_mode && j->nthreads > 0) { mm_band_tasks(j); return; }
     if (j->strip_mode) { mm_strip_tasks(j); return; }
@@ -3431,10 +3438,10 @@ static Value bi_matrix_vec_mul(Vm *vm, Value *args, int argc) {
         job.mode = 3;
 #endif
     /* v23.5: the aligned gemv kernel uses loadu for x (gbench: the per-call
-     * x copy + aligned malloc cost ~1-2% and bought nothing).  Small GEMV is
-     * bandwidth-bound; under threading the wake-up latency dwarfs the gain, so
-     * keep it serial (min_work 3e6) and let the kernel itself beat OpenBLAS. */
-    mm_run(&job, mm_threads(vm, m->rows, m->cols, 1, 3.0e6));
+     * x copy + aligned malloc cost ~1-2% and bought nothing).  v23.7: the
+     * serial cutoff is 1e6 (was 3e6) so 1024x1024 GEMV threads; 512x512 and
+     * smaller stay serial (wake-up latency dwarfs their ~5 us of work). */
+    mm_run(&job, mm_threads(vm, m->rows, m->cols, 1, 1.0e6));
     return v_array(r);
 }
 /* v23.5: AVX2 helpers for the scalar double loops of the array/matrix
@@ -3445,6 +3452,9 @@ static Value bi_matrix_vec_mul(Vm *vm, Value *args, int argc) {
  * changes the summation order and therefore needs #%reassoc; the fused row
  * update (fnmadd) and the fused dot/square-sum additionally need #%fma. */
 typedef void (*kd_submul_fn)(double *__restrict, const double *__restrict, double, size_t);
+typedef void (*kd_submul_rows_fn)(double *const *, const double *__restrict, const double *, size_t, size_t);
+typedef void (*kd_ger2_fn)(double *__restrict, double *__restrict, double *__restrict, double *__restrict,
+                           const double *__restrict, const double *__restrict, const double *, size_t);
 typedef void (*kd_div_fn)(double *__restrict, double, size_t);
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -3480,6 +3490,55 @@ static void kd_scale_avx2(double *__restrict r, const double *__restrict a, doub
         _mm256_storeu_pd(r + i, _mm256_mul_pd(_mm256_loadu_pd(a + i), kv));
     for (; i < n; i++) r[i] = a[i] * k;
 }
+
+/* v23.7: non-temporal stores for big out-of-place elementwise results.
+ * The result buffer is freshly allocated (not in any cache), so a normal store
+ * pays a read-for-ownership of the whole line before overwriting it.  A
+ * streaming store skips that read: matrix_add reads A, reads B, writes C
+ * (24 MB instead of 32 MB for 1024^2).  The arithmetic per element is the same
+ * IEEE operation, so the bits are identical; the head up to the next 64-byte
+ * line and the tail after the last full line use normal stores (no line is
+ * written both ways), and an sfence orders the streaming writes before the
+ * caller can load the result. */
+#define KD_NT_MIN 262144u /* >= 2 MB of output doubles */
+
+__attribute__((target("avx2")))
+static void kd_add_nt_avx2(double *__restrict r, const double *__restrict a, const double *__restrict b, size_t n) {
+    size_t i = 0;
+    size_t head = ((64u - ((uintptr_t)r & 63u)) & 63u) / 8u;
+    if (head > n) head = n;
+    for (; i < head; i++) r[i] = a[i] + b[i];
+    size_t end = i + ((n - i) & ~(size_t)7);
+    for (; i < end; i += 4)
+        _mm256_stream_pd(r + i, _mm256_add_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+    _mm_sfence();
+    for (; i < n; i++) r[i] = a[i] + b[i];
+}
+__attribute__((target("avx2")))
+static void kd_sub_nt_avx2(double *__restrict r, const double *__restrict a, const double *__restrict b, size_t n) {
+    size_t i = 0;
+    size_t head = ((64u - ((uintptr_t)r & 63u)) & 63u) / 8u;
+    if (head > n) head = n;
+    for (; i < head; i++) r[i] = a[i] - b[i];
+    size_t end = i + ((n - i) & ~(size_t)7);
+    for (; i < end; i += 4)
+        _mm256_stream_pd(r + i, _mm256_sub_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i)));
+    _mm_sfence();
+    for (; i < n; i++) r[i] = a[i] - b[i];
+}
+__attribute__((target("avx2")))
+static void kd_scale_nt_avx2(double *__restrict r, const double *__restrict a, double k, size_t n) {
+    size_t i = 0;
+    size_t head = ((64u - ((uintptr_t)r & 63u)) & 63u) / 8u;
+    if (head > n) head = n;
+    for (; i < head; i++) r[i] = a[i] * k;
+    size_t end = i + ((n - i) & ~(size_t)7);
+    __m256d kv = _mm256_set1_pd(k);
+    for (; i < end; i += 4)
+        _mm256_stream_pd(r + i, _mm256_mul_pd(_mm256_loadu_pd(a + i), kv));
+    _mm_sfence();
+    for (; i < n; i++) r[i] = a[i] * k;
+}
 __attribute__((target("avx2")))
 static double kd_dot_avx2(const double *__restrict a, const double *__restrict b, size_t n) {
     size_t i = 0;
@@ -3500,6 +3559,19 @@ __attribute__((target("avx2,fma")))
 static double kd_dot_fma(const double *__restrict a, const double *__restrict b, size_t n) {
     size_t i = 0;
     __m256d s0 = _mm256_setzero_pd(), s1 = s0, s2 = s0, s3 = s0;
+    __m256d s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+    for (; i + 32 <= n; i += 32) {
+        _mm_prefetch((const char *)(a + i + 64), _MM_HINT_T0);
+        _mm_prefetch((const char *)(b + i + 64), _MM_HINT_T0);
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), s0);
+        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 4), _mm256_loadu_pd(b + i + 4), s1);
+        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 8), _mm256_loadu_pd(b + i + 8), s2);
+        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 12), _mm256_loadu_pd(b + i + 12), s3);
+        s4 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 16), _mm256_loadu_pd(b + i + 16), s4);
+        s5 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 20), _mm256_loadu_pd(b + i + 20), s5);
+        s6 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 24), _mm256_loadu_pd(b + i + 24), s6);
+        s7 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 28), _mm256_loadu_pd(b + i + 28), s7);
+    }
     for (; i + 16 <= n; i += 16) {
         s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), s0);
         s1 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i + 4), _mm256_loadu_pd(b + i + 4), s1);
@@ -3508,7 +3580,9 @@ static double kd_dot_fma(const double *__restrict a, const double *__restrict b,
     }
     for (; i + 4 <= n; i += 4)
         s0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i), s0);
-    double s = kd_hsum256(_mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    double s = kd_hsum256(_mm256_add_pd(
+        _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)),
+        _mm256_add_pd(_mm256_add_pd(s4, s5), _mm256_add_pd(s6, s7))));
     for (; i < n; i++) s += a[i] * b[i];
     return s;
 }
@@ -3581,7 +3655,7 @@ static void kd_submul_fma(double *__restrict r, const double *__restrict p, doub
     __m256d fv = _mm256_set1_pd(f);
     for (; j + 4 <= n; j += 4)
         _mm256_storeu_pd(r + j, _mm256_fnmadd_pd(fv, _mm256_loadu_pd(p + j), _mm256_loadu_pd(r + j)));
-    for (; j < n; j++) r[j] -= f * p[j];
+    for (; j < n; j++) r[j] = fma(-f, p[j], r[j]);
 }
 __attribute__((target("avx2")))
 static void kd_div_avx2(double *__restrict r, double d, size_t n) {
@@ -3590,6 +3664,130 @@ static void kd_div_avx2(double *__restrict r, double d, size_t n) {
     for (; j + 4 <= n; j += 4)
         _mm256_storeu_pd(r + j, _mm256_div_pd(_mm256_loadu_pd(r + j), dv));
     for (; j < n; j++) r[j] /= d;
+}
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+/* v23.9: the same row update for up to four rows against one shared pivot row.
+ * Each element still computes exactly r[j] = fnmadd(f, p[j], r[j]) (or
+ * r[j] -= f * p[j] without FMA), so the result is bit-identical to four
+ * kd_submul calls; the gain is that p is loaded once for all four rows:
+ * 2 load / 1 FMA per element becomes 1.25 load / 1 FMA, and the row updates
+ * of a column in n = 64/128 elimination (len 32..127) stop being load-bound. */
+__attribute__((target("avx2,fma")))
+static void kd_submul4_fma(double *__restrict r0, double *__restrict r1,
+                           double *__restrict r2, double *__restrict r3,
+                           const double *__restrict p, double f0, double f1, double f2, double f3, size_t n) {
+    size_t j = 0;
+    __m256d v0 = _mm256_set1_pd(f0), v1 = _mm256_set1_pd(f1);
+    __m256d v2 = _mm256_set1_pd(f2), v3 = _mm256_set1_pd(f3);
+    for (; j + 8 <= n; j += 8) {
+        __m256d pa = _mm256_loadu_pd(p + j), pb = _mm256_loadu_pd(p + j + 4);
+        _mm256_storeu_pd(r0 + j, _mm256_fnmadd_pd(v0, pa, _mm256_loadu_pd(r0 + j)));
+        _mm256_storeu_pd(r1 + j, _mm256_fnmadd_pd(v1, pa, _mm256_loadu_pd(r1 + j)));
+        _mm256_storeu_pd(r2 + j, _mm256_fnmadd_pd(v2, pa, _mm256_loadu_pd(r2 + j)));
+        _mm256_storeu_pd(r3 + j, _mm256_fnmadd_pd(v3, pa, _mm256_loadu_pd(r3 + j)));
+        _mm256_storeu_pd(r0 + j + 4, _mm256_fnmadd_pd(v0, pb, _mm256_loadu_pd(r0 + j + 4)));
+        _mm256_storeu_pd(r1 + j + 4, _mm256_fnmadd_pd(v1, pb, _mm256_loadu_pd(r1 + j + 4)));
+        _mm256_storeu_pd(r2 + j + 4, _mm256_fnmadd_pd(v2, pb, _mm256_loadu_pd(r2 + j + 4)));
+        _mm256_storeu_pd(r3 + j + 4, _mm256_fnmadd_pd(v3, pb, _mm256_loadu_pd(r3 + j + 4)));
+    }
+    for (; j + 4 <= n; j += 4) {
+        __m256d pa = _mm256_loadu_pd(p + j);
+        _mm256_storeu_pd(r0 + j, _mm256_fnmadd_pd(v0, pa, _mm256_loadu_pd(r0 + j)));
+        _mm256_storeu_pd(r1 + j, _mm256_fnmadd_pd(v1, pa, _mm256_loadu_pd(r1 + j)));
+        _mm256_storeu_pd(r2 + j, _mm256_fnmadd_pd(v2, pa, _mm256_loadu_pd(r2 + j)));
+        _mm256_storeu_pd(r3 + j, _mm256_fnmadd_pd(v3, pa, _mm256_loadu_pd(r3 + j)));
+    }
+    for (; j < n; j++) {
+        double pj = p[j];
+        r0[j] = fma(-f0, pj, r0[j]); r1[j] = fma(-f1, pj, r1[j]);
+        r2[j] = fma(-f2, pj, r2[j]); r3[j] = fma(-f3, pj, r3[j]);
+    }
+}
+__attribute__((target("avx2"), always_inline))
+static inline void kd_submul4_avx2(double *__restrict r0, double *__restrict r1,
+                                   double *__restrict r2, double *__restrict r3,
+                                   const double *__restrict p, double f0, double f1, double f2, double f3, size_t n) {
+    size_t j = 0;
+    __m256d v0 = _mm256_set1_pd(f0), v1 = _mm256_set1_pd(f1);
+    __m256d v2 = _mm256_set1_pd(f2), v3 = _mm256_set1_pd(f3);
+    for (; j + 4 <= n; j += 4) {
+        __m256d pa = _mm256_loadu_pd(p + j);
+        _mm256_storeu_pd(r0 + j, _mm256_sub_pd(_mm256_loadu_pd(r0 + j), _mm256_mul_pd(v0, pa)));
+        _mm256_storeu_pd(r1 + j, _mm256_sub_pd(_mm256_loadu_pd(r1 + j), _mm256_mul_pd(v1, pa)));
+        _mm256_storeu_pd(r2 + j, _mm256_sub_pd(_mm256_loadu_pd(r2 + j), _mm256_mul_pd(v2, pa)));
+        _mm256_storeu_pd(r3 + j, _mm256_sub_pd(_mm256_loadu_pd(r3 + j), _mm256_mul_pd(v3, pa)));
+    }
+    for (; j < n; j++) {
+        double pj = p[j];
+        r0[j] -= f0 * pj; r1[j] -= f1 * pj; r2[j] -= f2 * pj; r3[j] -= f3 * pj;
+    }
+}
+#endif
+static void kd_submul_rows_scalar(double *const *rows, const double *__restrict p, const double *f, size_t k, size_t n) {
+    for (size_t r = 0; r < k; r++) {
+        double fr = f[r];
+        double *rr = rows[r];
+        for (size_t j = 0; j < n; j++) rr[j] -= fr * p[j];
+    }
+}
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
+static void kd_submul_rows_fma(double *const *rows, const double *__restrict p, const double *f, size_t k, size_t n) {
+    size_t r = 0;
+    for (; r + 4 <= k; r += 4)
+        kd_submul4_fma(rows[r], rows[r + 1], rows[r + 2], rows[r + 3], p,
+                       f[r], f[r + 1], f[r + 2], f[r + 3], n);
+    for (; r < k; r++) kd_submul_fma(rows[r], p, f[r], n);
+}
+__attribute__((target("avx2")))
+static void kd_submul_rows_avx2(double *const *rows, const double *__restrict p, const double *f, size_t k, size_t n) {
+    size_t r = 0;
+    for (; r + 4 <= k; r += 4)
+        kd_submul4_avx2(rows[r], rows[r + 1], rows[r + 2], rows[r + 3], p,
+                        f[r], f[r + 1], f[r + 2], f[r + 3], n);
+    for (; r < k; r++) kd_submul_avx2(rows[r], p, f[r], n);
+}
+/* v23.9: two rank-1 terms against four target rows in one pass.  Per 4
+ * elements it loads 4 target vectors + 2 pivot vectors, does 8 FMA and 4
+ * stores, so one element update costs 0.125 cycles (FMA/store bound) instead
+ * of the rank-1 0.21 (store-port bound).  Term order is k = 0 then k = 1 per
+ * element, the same sequence the per-column updates performed. */
+__attribute__((target("avx2,fma")))
+static void kd_ger2_fma(double *__restrict r0, double *__restrict r1,
+                        double *__restrict r2, double *__restrict r3,
+                        const double *__restrict u0, const double *__restrict u1,
+                        const double *f, size_t n) {
+    size_t j = 0;
+    __m256d a0 = _mm256_set1_pd(f[0]), a1 = _mm256_set1_pd(f[1]);
+    __m256d b0 = _mm256_set1_pd(f[2]), b1 = _mm256_set1_pd(f[3]);
+    __m256d c0 = _mm256_set1_pd(f[4]), c1 = _mm256_set1_pd(f[5]);
+    __m256d d0 = _mm256_set1_pd(f[6]), d1 = _mm256_set1_pd(f[7]);
+    for (; j + 4 <= n; j += 4) {
+        __m256d p0 = _mm256_loadu_pd(u0 + j), p1 = _mm256_loadu_pd(u1 + j);
+        __m256d x0 = _mm256_loadu_pd(r0 + j);
+        x0 = _mm256_fnmadd_pd(a0, p0, x0); x0 = _mm256_fnmadd_pd(a1, p1, x0);
+        _mm256_storeu_pd(r0 + j, x0);
+        __m256d x1 = _mm256_loadu_pd(r1 + j);
+        x1 = _mm256_fnmadd_pd(b0, p0, x1); x1 = _mm256_fnmadd_pd(b1, p1, x1);
+        _mm256_storeu_pd(r1 + j, x1);
+        __m256d x2 = _mm256_loadu_pd(r2 + j);
+        x2 = _mm256_fnmadd_pd(c0, p0, x2); x2 = _mm256_fnmadd_pd(c1, p1, x2);
+        _mm256_storeu_pd(r2 + j, x2);
+        __m256d x3 = _mm256_loadu_pd(r3 + j);
+        x3 = _mm256_fnmadd_pd(d0, p0, x3); x3 = _mm256_fnmadd_pd(d1, p1, x3);
+        _mm256_storeu_pd(r3 + j, x3);
+    }
+    for (; j < n; j++) {
+        /* the <= 3 element remainder is the same unfused mul+sub the per-row
+         * kernels do in their scalar tail, so it stays bit-identical */
+        double p0 = u0[j], p1 = u1[j], t;
+        t = fma(-f[0], p0, r0[j]); r0[j] = fma(-f[1], p1, t);
+        t = fma(-f[2], p0, r1[j]); r1[j] = fma(-f[3], p1, t);
+        t = fma(-f[4], p0, r2[j]); r2[j] = fma(-f[5], p1, t);
+        t = fma(-f[6], p0, r3[j]); r3[j] = fma(-f[7], p1, t);
+    }
 }
 #endif
 
@@ -3602,19 +3800,31 @@ static void kd_div_scalar(double *__restrict r, double d, size_t n) {
 
 static void kd_vec_add(double *r, const double *a, const double *b, size_t n) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) { kd_add_avx2(r, a, b, n); return; }
+    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) {
+        if (n >= KD_NT_MIN) kd_add_nt_avx2(r, a, b, n);
+        else kd_add_avx2(r, a, b, n);
+        return;
+    }
 #endif
     for (size_t i = 0; i < n; i++) r[i] = a[i] + b[i];
 }
 static void kd_vec_sub(double *r, const double *a, const double *b, size_t n) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) { kd_sub_avx2(r, a, b, n); return; }
+    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) {
+        if (n >= KD_NT_MIN) kd_sub_nt_avx2(r, a, b, n);
+        else kd_sub_avx2(r, a, b, n);
+        return;
+    }
 #endif
     for (size_t i = 0; i < n; i++) r[i] = a[i] - b[i];
 }
 static void kd_vec_scale(double *r, const double *a, double k, size_t n) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) { kd_scale_avx2(r, a, k, n); return; }
+    if (n >= 16 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) {
+        if (n >= KD_NT_MIN) kd_scale_nt_avx2(r, a, k, n);
+        else kd_scale_avx2(r, a, k, n);
+        return;
+    }
 #endif
     for (size_t i = 0; i < n; i++) r[i] = a[i] * k;
 }
@@ -3657,18 +3867,6 @@ static double kd_sumsq(const Vm *vm, const double *a, size_t n) {
     for (size_t i = 0; i < n; i++) s += a[i] * a[i];
     return s;
 }
-static kd_submul_fn kd_pick_submul(const Vm *vm, size_t n) {
-#if defined(__x86_64__) || defined(_M_X64)
-    if (n >= 8) {
-        int tier = cosmic_cpu_host_tier();
-        if (vm && vm->fma_allowed && tier >= COSMIC_CPU_V2A) return kd_submul_fma;
-        if (tier >= COSMIC_CPU_V2) return kd_submul_avx2;
-    }
-#else
-    (void)vm; (void)n;
-#endif
-    return kd_submul_scalar;
-}
 static kd_div_fn kd_pick_div(size_t n) {
 #if defined(__x86_64__) || defined(_M_X64)
     if (n >= 8 && cosmic_cpu_host_tier() >= COSMIC_CPU_V2) return kd_div_avx2;
@@ -3676,6 +3874,499 @@ static kd_div_fn kd_pick_div(size_t n) {
     (void)n;
 #endif
     return kd_div_scalar;
+}
+static kd_ger2_fn kd_pick_ger2(const Vm *vm) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (vm && vm->fma_allowed && cosmic_cpu_host_tier() >= COSMIC_CPU_V2A) return kd_ger2_fma;
+#else
+    (void)vm;
+#endif
+    return NULL;
+}
+static kd_submul_rows_fn kd_pick_submul_rows(const Vm *vm, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (n >= 8) {
+        int tier = cosmic_cpu_host_tier();
+        if (vm && vm->fma_allowed && tier >= COSMIC_CPU_V2A) return kd_submul_rows_fma;
+        if (tier >= COSMIC_CPU_V2) return kd_submul_rows_avx2;
+    }
+#else
+    (void)vm; (void)n;
+#endif
+    return kd_submul_rows_scalar;
+}
+
+/* v23.7: row-parallel Gaussian elimination for matrix_det / matrix_inverse.
+ *
+ * The elimination is sequential over columns, but a column's row updates
+ * (a[r] -= f * a[col], plus the same on the augmented block) are independent
+ * rows and every element keeps the exact same operation order, so the result
+ * is bit-identical for any thread count.  One pool dispatch per column would
+ * cost more than the column's work, so the workers stay inside one mode-4 job
+ * for the whole elimination and spin on a column generation counter: the main
+ * thread (tidx 0) does the pivot search / swap / row divide, publishes
+ * (col, d) and bumps gen, then does its own share of the rows and waits for
+ * the worker `done` counter. */
+typedef struct MmElim {
+    double *a;               /* n x n working copy (eliminated in place) */
+    double *inv;             /* n x n augmented block (matrix_inverse) or NULL */
+    size_t n;
+    int kind;                /* 1 = det (rows col+1..n-1), 2 = inverse (all r != col) */
+    int nt;                  /* threads incl. main */
+    int failed;              /* inverse: singular; det: zero pivot (det = 0) */
+    size_t npar;             /* columns done in parallel; the short tail runs serial */
+    kd_submul_rows_fn rowsf; /* v23.9: rows sharing one pivot, up to 4 at a time */
+    kd_ger2_fn ger2;         /* v23.9: two rank-1 terms against four rows (NULL = per-row) */
+    double *lf, *ua, *ui;    /* v23.9 blocked path scratch (panel factors / pivot rows) */
+    kd_div_fn rowdiv;
+    volatile mm_atomic_t gen;  /* columns published so far */
+    volatile mm_atomic_t done; /* workers finished the current column */
+    volatile mm_atomic_t stop;
+    double d;                /* published pivot for the det row factors */
+    double det;              /* determinant accumulator (det) */
+} MmElim;
+
+/* Rows of one column are split over `nt` threads; thread `tidx` gets an even
+ * share of the *active* rows (for det those are col+1..n-1, so the split stays
+ * balanced as the column grows). */
+static void mm_elim_rows(const MmElim *e, size_t col, int tidx, int nt) {
+    size_t n = e->n, nts = (size_t)nt;
+    size_t len = n - col - 1;
+    if (e->kind == 1) {
+        if (!len) return;
+        size_t chunk = (len + nts - 1) / nts;
+        size_t r0 = col + 1 + (size_t)tidx * chunk;
+        if (r0 >= n) return;
+        size_t r1 = r0 + chunk < n ? r0 + chunk : n;
+        const double *piv = e->a + col * n + col + 1;
+        double d = e->d;
+        double *brows[4], bf[4];
+        size_t nb = 0;
+        /* v23.9: hand four rows sharing this column's pivot row to one call so
+         * the pivot is loaded once per four rows (see kd_submul4_fma). */
+        for (size_t r = r0; r < r1; r++) {
+            double f = e->a[r * n + col] / d;
+            if (f == 0.0) continue;
+            brows[nb] = e->a + r * n + col + 1;
+            bf[nb] = f;
+            if (++nb == 4) { e->rowsf(brows, piv, bf, nb, len); nb = 0; }
+        }
+        if (nb) e->rowsf(brows, piv, bf, nb, len);
+    } else {
+        size_t m = n - 1; /* every row except col */
+        size_t chunk = (m + nts - 1) / nts;
+        size_t i0 = (size_t)tidx * chunk;
+        if (i0 >= m) return;
+        size_t i1 = i0 + chunk < m ? i0 + chunk : m;
+        const double *pa = e->a + col * n;
+        const double *pb = e->inv + col * n;
+        double *arows[4], *irows[4], bf[4];
+        size_t nb = 0;
+        for (size_t i = i0; i < i1; i++) {
+            size_t r = i < col ? i : i + 1;
+            double f = e->a[r * n + col];
+            if (f == 0.0) continue;
+            /* columns left of col are already the identity: a[col][k] = 0
+             * there, so the update starts at col+1 and column col is set to
+             * 0.0 directly (identical to f - f*1.0). */
+            if (len) arows[nb] = e->a + r * n + col + 1;
+            irows[nb] = e->inv + r * n;
+            bf[nb] = f;
+            e->a[r * n + col] = 0.0;
+            if (++nb == 4) {
+                if (len) e->rowsf(arows, pa + col + 1, bf, nb, len);
+                e->rowsf(irows, pb, bf, nb, n);
+                nb = 0;
+            }
+        }
+        if (nb) {
+            if (len) e->rowsf(arows, pa + col + 1, bf, nb, len);
+            e->rowsf(irows, pb, bf, nb, n);
+        }
+    }
+}
+
+/* v23.9: four-column blocked elimination (single thread).
+ *
+ * The column-at-a-time code was store-port bound: every element update read
+ * two vectors and wrote one, so 4 elements per cycle was the ceiling no matter
+ * how wide the vector was.  Here a panel of four columns is factored first
+ * (pivot search / swap / row divide / panel-column update only) and the
+ * trailing rectangle is updated once with the four rank-1 terms, four target
+ * rows at a time: one load and one store per four term applications.
+ *
+ * Per element the terms are still applied in ascending k with one rounded
+ * fnmadd each, and the pivot rows are snapshotted right after they are
+ * finalised, so every element sees the exact same operation sequence as the
+ * column-at-a-time code -- the result is bit-identical. */
+#if defined(__x86_64__) || defined(_M_X64)
+/* v23.9: the panel lives in a compact column-major buffer P[k*n + r] (four
+ * columns), so the multiplier column f[r] = P[k][r] / d and the rank-1 update
+ * P[j][r] -= f[r] * u are whole-column vector loops over r.  Without it the
+ * panel work was one division plus a <= 3 element scalar update per row per
+ * column, which at n = 64/128 cost more than the trailing update itself. */
+__attribute__((target("avx2,fma")))
+static void kd_panel_fdiv_fma(double *f, const double *c, double d, size_t r0, size_t r1) {
+    size_t r = r0;
+    __m256d dv = _mm256_set1_pd(d);
+    for (; r + 4 <= r1; r += 4)
+        _mm256_storeu_pd(f + r, _mm256_div_pd(_mm256_loadu_pd(c + r), dv));
+    for (; r < r1; r++) f[r] = c[r] / d;
+}
+__attribute__((target("avx2,fma")))
+static void kd_panel_rank1_fma(double *col, const double *f, double u, size_t r0, size_t r1) {
+    size_t r = r0;
+    __m256d uv = _mm256_set1_pd(u);
+    for (; r + 4 <= r1; r += 4)
+        _mm256_storeu_pd(col + r, _mm256_fnmadd_pd(_mm256_loadu_pd(f + r), uv, _mm256_loadu_pd(col + r)));
+    for (; r < r1; r++) col[r] = fma(-f[r], u, col[r]);
+}
+#endif
+static void kd_panel_fdiv_plain(double *f, const double *c, double d, size_t r0, size_t r1) {
+    for (size_t r = r0; r < r1; r++) f[r] = c[r] / d;
+}
+static void kd_panel_rank1_plain(double *col, const double *f, double u, size_t r0, size_t r1) {
+    for (size_t r = r0; r < r1; r++) col[r] -= f[r] * u;
+}
+static void kd_panel_fdiv(double *f, const double *c, double d, size_t r0, size_t r1, int usefma) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (usefma) { kd_panel_fdiv_fma(f, c, d, r0, r1); return; }
+#else
+    (void)usefma;
+#endif
+    kd_panel_fdiv_plain(f, c, d, r0, r1);
+}
+static void kd_panel_rank1(double *col, const double *f, double u, size_t r0, size_t r1, int usefma) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (usefma) { kd_panel_rank1_fma(col, f, u, r0, r1); return; }
+#else
+    (void)usefma;
+#endif
+    kd_panel_rank1_plain(col, f, u, r0, r1);
+}
+
+static void mm_elim_ger(MmElim *e, double *base, size_t r0, size_t r1,
+                        const double *u, const double *lf, size_t nb, size_t n,
+                        size_t j0, size_t len) {
+    if (len == 0 || r0 >= r1) return;
+    size_t r = r0;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (e->ger2 && nb == 4) {
+        double f[8];
+        for (; r + 4 <= r1; r += 4) {
+            for (size_t h = 0; h < 2; h++) {
+                size_t k = h * 2;
+                for (size_t i = 0; i < 4; i++) {
+                    f[i * 2 + 0] = lf[k * n + r + i];
+                    f[i * 2 + 1] = lf[(k + 1) * n + r + i];
+                }
+                e->ger2(base + (r + 0) * n + j0, base + (r + 1) * n + j0,
+                        base + (r + 2) * n + j0, base + (r + 3) * n + j0,
+                        u + k * n + j0, u + (k + 1) * n + j0, f, len);
+            }
+        }
+    }
+#endif
+    for (; r < r1; r++) {
+        for (size_t k = 0; k < nb; k++) {
+            double fk = lf[k * n + r];
+            if (fk == 0.0) continue;
+            double *rp = base + r * n + j0;
+            e->rowsf(&rp, u + k * n + j0, &fk, 1, len);
+        }
+    }
+}
+
+/* Columns [col0, n) of the column-at-a-time elimination (used for the panel
+ * tail and as the out-of-memory fallback). */
+static void mm_elim_cols_plain(MmElim *e, size_t col0) {
+    size_t n = e->n;
+    double *a = e->a;
+    if (e->kind == 1) {
+        for (size_t col = col0; col < n; col++) {
+            size_t piv = col;
+            double best = fabs(a[col * n + col]);
+            for (size_t r = col + 1; r < n; r++) {
+                double v = fabs(a[r * n + col]);
+                if (v > best) { best = v; piv = r; }
+            }
+            if (best == 0.0) { e->det = 0.0; return; }
+            if (piv != col) {
+                for (size_t jj = 0; jj < n; jj++) {
+                    double t = a[col * n + jj];
+                    a[col * n + jj] = a[piv * n + jj];
+                    a[piv * n + jj] = t;
+                }
+                e->det = -e->det;
+            }
+            double d = a[col * n + col];
+            e->det *= d;
+            e->d = d;
+            mm_elim_rows(e, col, 0, 1);
+        }
+        return;
+    }
+    for (size_t col = col0; col < n; col++) {
+        size_t piv = col;
+        double best = fabs(a[col * n + col]);
+        for (size_t r = col + 1; r < n; r++) {
+            double v = fabs(a[r * n + col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best < 1e-300) { e->failed = 1; return; }
+        if (piv != col) {
+            for (size_t jj = 0; jj < n; jj++) {
+                double t = a[col * n + jj];
+                a[col * n + jj] = a[piv * n + jj];
+                a[piv * n + jj] = t;
+                t = e->inv[col * n + jj];
+                e->inv[col * n + jj] = e->inv[piv * n + jj];
+                e->inv[piv * n + jj] = t;
+            }
+        }
+        double d = a[col * n + col];
+        e->d = d;
+        e->rowdiv(a + col * n, d, n);
+        e->rowdiv(e->inv + col * n, d, n);
+        mm_elim_rows(e, col, 0, 1);
+    }
+}
+
+/* Deferred rank-4 update of the panel at c0, for thread tidx of nt. */
+static void mm_elim_blocked_deferred(MmElim *e, size_t c0, int tidx, int nt) {
+    size_t n = e->n, j0 = c0 + 4, len = n - j0;
+    size_t t = (size_t)tidx, nts = (size_t)nt;
+    double *a = e->a, *inv = e->inv;
+    double *lf = e->lf, *ua = e->ua, *ui = e->ui;
+    if (e->kind == 1) {
+        size_t chunk = (len + nts - 1) / nts;
+        size_t r0 = j0 + t * chunk;
+        size_t r1 = r0 + chunk < n ? r0 + chunk : n;
+        if (r0 < r1) mm_elim_ger(e, a, r0, r1, ua, lf, 4, n, j0, len);
+        return;
+    }
+    size_t chunk = (n + nts - 1) / nts;
+    size_t r0 = t * chunk, r1 = r0 + chunk < n ? r0 + chunk : n;
+    if (r0 >= r1) return;
+    size_t e1 = r1 < c0 ? r1 : c0;      /* rows above the panel */
+    if (r0 < e1) {
+        mm_elim_ger(e, a, r0, e1, ua, lf, 4, n, j0, len);
+        mm_elim_ger(e, inv, r0, e1, ui, lf, 4, n, 0, n);
+    }
+    size_t s2 = r0 > c0 + 4 ? r0 : c0 + 4;   /* rows below the panel */
+    if (s2 < r1) {
+        mm_elim_ger(e, a, s2, r1, ua, lf, 4, n, j0, len);
+        mm_elim_ger(e, inv, s2, r1, ui, lf, 4, n, 0, n);
+    }
+}
+
+static void mm_elim_stop_workers(MmElim *e) {
+    if (e->nt > 1) {
+        mm_atomic_store(&e->stop, 1);
+        mm_atomic_store(&e->gen, (long)e->n + 2);
+    }
+}
+
+static int mm_elim_blocked(MmElim *e, int nt) {
+    /* COSMIC_NO_ELIMBLOCK=1 forces the column-at-a-time path (test knob). */
+    {
+        const char *nb_env = getenv("COSMIC_NO_ELIMBLOCK");
+        if (nb_env && *nb_env && *nb_env != '0') return 0;
+    }
+    size_t n = e->n;
+    double *a = e->a, *inv = e->inv;
+    double *blk = (double *)malloc((inv ? 17 : 13) * n * sizeof(double));
+    if (!blk) return 0;
+    double *lf = blk;                 /* multipliers: lf[k*n + r] */
+    double *ua = lf + 4 * n;          /* pivot rows of a */
+    double *ui = ua + 4 * n;          /* pivot rows of inv (kind 2) */
+    double *pv = inv ? ui + 4 * n : ui; /* panel columns P[k*n + r] */
+    double *fv = pv + 4 * n;          /* current column's multipliers */
+    e->lf = lf;
+    e->ua = ua;
+    e->ui = inv ? ui : NULL;
+    int usefma = e->ger2 != NULL;
+    size_t npanels = n / 4;
+    for (size_t p = 0; p < npanels; p++) {
+        size_t c0 = p * 4, t0 = c0 + 4, tlen = n - t0;
+        for (size_t r = 0; r < n; r++) {
+            const double *ar = a + r * n + c0;
+            pv[0 * n + r] = ar[0]; pv[1 * n + r] = ar[1];
+            pv[2 * n + r] = ar[2]; pv[3 * n + r] = ar[3];
+        }
+        for (size_t k = 0; k < 4; k++) {
+            size_t col = c0 + k;
+            double *pk = pv + k * n;
+            size_t piv = col;
+            double best = fabs(pk[col]);
+            for (size_t r = col + 1; r < n; r++) {
+                double v = fabs(pk[r]);
+                if (v > best) { best = v; piv = r; }
+            }
+            if (e->kind == 1) {
+                if (best == 0.0) { e->det = 0.0; goto out; }
+            } else if (best < 1e-300) {
+                e->failed = 1;
+                goto out;
+            }
+            if (piv != col) {
+                for (size_t jj = 0; jj < n; jj++) {
+                    double s = a[col * n + jj];
+                    a[col * n + jj] = a[piv * n + jj];
+                    a[piv * n + jj] = s;
+                    if (inv) {
+                        s = inv[col * n + jj];
+                        inv[col * n + jj] = inv[piv * n + jj];
+                        inv[piv * n + jj] = s;
+                    }
+                }
+                for (size_t kk = 0; kk < 4; kk++) {
+                    double s = pv[kk * n + col];
+                    pv[kk * n + col] = pv[kk * n + piv];
+                    pv[kk * n + piv] = s;
+                }
+                for (size_t kk = 0; kk < k; kk++) {
+                    double s = lf[kk * n + col];
+                    lf[kk * n + col] = lf[kk * n + piv];
+                    lf[kk * n + piv] = s;
+                }
+                if (e->kind == 1) e->det = -e->det;
+            }
+            double d = pk[col];
+            if (e->kind == 1) {
+                e->det *= d;
+            } else {
+                e->rowdiv(a + col * n, d, n);
+                e->rowdiv(inv + col * n, d, n);
+                for (size_t j = 0; j < 4; j++) pv[j * n + col] /= d;
+            }
+            memcpy(ua + k * n, a + col * n, n * sizeof(double));
+            if (inv) memcpy(ui + k * n, inv + col * n, n * sizeof(double));
+            if (e->kind == 1) {
+                kd_panel_fdiv(fv, pk, d, col + 1, n, usefma);
+                memcpy(lf + k * n + col + 1, fv + col + 1, (n - col - 1) * sizeof(double));
+                for (size_t r = col + 1; r < t0 && r < n; r++) {
+                    double f = fv[r];
+                    if (f == 0.0) continue;
+                    double *rp = a + r * n + t0;
+                    e->rowsf(&rp, ua + k * n + t0, &f, 1, tlen);
+                }
+                for (size_t j = k + 1; j < 4; j++)
+                    kd_panel_rank1(pv + j * n, fv, pv[j * n + col], col + 1, n, usefma);
+            } else {
+                memcpy(fv, pk, n * sizeof(double));
+                fv[col] = 0.0;
+                memcpy(lf + k * n, fv, n * sizeof(double));
+                for (size_t r = c0; r < c0 + 4; r++) {
+                    if (r == col) continue;
+                    double f = fv[r];
+                    if (f == 0.0) continue;
+                    double *rp = a + r * n + t0;
+                    e->rowsf(&rp, ua + k * n + t0, &f, 1, tlen);
+                    rp = inv + r * n;
+                    e->rowsf(&rp, ui + k * n, &f, 1, n);
+                }
+                for (size_t j = k + 1; j < 4; j++) {
+                    double uj = pv[j * n + col];
+                    kd_panel_rank1(pv + j * n, fv, uj, 0, col, usefma);
+                    kd_panel_rank1(pv + j * n, fv, uj, col + 1, n, usefma);
+                }
+            }
+        }
+        if (nt > 1) {
+            mm_atomic_store(&e->gen, (long)p + 1);
+            mm_elim_blocked_deferred(e, c0, 0, nt);
+            while (mm_atomic_load(&e->done) < (long)(nt - 1)) mm_cpu_pause();
+            mm_atomic_store(&e->done, 0);
+        } else {
+            mm_elim_blocked_deferred(e, c0, 0, 1);
+        }
+    }
+    mm_elim_stop_workers(e);
+    if (npanels * 4 < n) mm_elim_cols_plain(e, npanels * 4);
+out:
+    mm_elim_stop_workers(e);
+    free(blk);
+    e->lf = e->ua = e->ui = NULL;
+    return 1;
+}
+
+static int mm_elim_threads(const Vm *vm, size_t n) {
+    if (n < 96) return 1;
+    int req = mm_env_threads();
+    if (req < 0) req = vm ? vm->threads_req : 0;
+    int host = mm_num_cpus();
+    int nt = req > 0 ? req : mm_auto_threads(host);
+    if (nt > host) nt = host;
+    if ((size_t)nt > n / 32) nt = (int)(n / 32); /* keep >= 32 rows per thread */
+    return nt < 1 ? 1 : nt;
+}
+
+static void mm_elim_blocked_worker(MmElim *e, int tidx, int nt) {
+    size_t npanels = e->n / 4;
+    for (size_t p = 0; p < npanels; p++) {
+        while (mm_atomic_load(&e->gen) < (long)p + 1) {
+            if (mm_atomic_load(&e->stop)) return;
+            mm_cpu_pause();
+        }
+        if (mm_atomic_load(&e->stop)) return;
+        mm_elim_blocked_deferred(e, p * 4, tidx, nt);
+        mm_atomic_inc(&e->done);
+    }
+}
+
+static void mm_elim_job(const MmJob *j) {
+    MmElim *e = (MmElim *)j->elim;
+    if (j->tidx != 0) { mm_elim_blocked_worker(e, j->tidx, e->nt); return; }
+    if (mm_elim_blocked(e, e->nt)) return;
+    mm_elim_stop_workers(e);
+    mm_elim_cols_plain(e, 0);
+}
+
+static void mm_elim_run(MmElim *e, int nt) {
+    if (nt > 1 && mm_atomic_cas(&g_mm_pool.busy, 0, 1)) {
+        if (mm_pool_ensure(nt - 1)) {
+            /* mm_wake bumps gen for every pool worker, so *all* of them must
+             * have a valid job slot: workers beyond nt-1 get an empty mode-0
+             * job (0 rows) and decrement pending without touching memory.
+             * (Leaving a stale slot made a surplus worker run a previous call's
+             * job - with an elim pointer to a dead stack frame.) */
+            int nw = g_mm_pool.nworkers;
+            e->nt = nt;
+            MmJob main_job;
+            memset(&main_job, 0, sizeof(main_job));
+            main_job.mode = 4;
+            main_job.elim = e;
+            main_job.tidx = 0;
+            main_job.nthreads = nt;
+            for (int t = 1; t <= nw; t++) {
+                MmJob job = main_job;
+                if (t < nt) {
+                    job.tidx = t;
+                } else {
+                    job.mode = 0;
+                    job.elim = NULL;
+                    job.rows = 0;
+                    job.inner = 0;
+                    job.cols = 0;
+                }
+                g_mm_pool.jobs[t - 1] = job;
+            }
+            mm_dispatch(&main_job, nw + 1);
+            mm_atomic_store(&g_mm_pool.busy, 0);
+            return;
+        }
+        mm_atomic_store(&g_mm_pool.busy, 0);
+    }
+    e->nt = 1;
+    if (mm_elim_blocked(e, 1)) return;
+    MmJob job;
+    memset(&job, 0, sizeof(job));
+    job.mode = 4;
+    job.elim = e;
+    job.tidx = 0;
+    job.nthreads = 1;
+    mm_elim_job(&job);
 }
 
 /* v23: general n x n determinant / inverse (Gaussian elimination with partial
@@ -3697,33 +4388,18 @@ static Value bi_matrix_det(Vm *vm, Value *args, int argc) {
     ArrayVal *m = need_matrix(vm, args, argc, 0, "matrix_det");
     size_t n = 0;
     double *a = matrix_copy_square(vm, m, "matrix_det", &n);
-    kd_submul_fn submul = kd_pick_submul(vm, n);
-    double det = 1.0;
-    for (size_t col = 0; col < n; col++) {
-        size_t piv = col;
-        double best = fabs(a[col * n + col]);
-        for (size_t r = col + 1; r < n; r++) {
-            double v = fabs(a[r * n + col]);
-            if (v > best) { best = v; piv = r; }
-        }
-        if (best == 0.0) { det = 0.0; break; }
-        if (piv != col) {
-            for (size_t j = 0; j < n; j++) {
-                double t = a[col * n + j]; a[col * n + j] = a[piv * n + j]; a[piv * n + j] = t;
-            }
-            det = -det;
-        }
-        double d = a[col * n + col];
-        det *= d;
-        for (size_t r = col + 1; r < n; r++) {
-            double f = a[r * n + col] / d;
-            if (f == 0.0) continue;
-            if (col + 1 < n)
-                submul(a + r * n + col + 1, a + col * n + col + 1, f, n - col - 1);
-        }
-    }
+    MmElim e;
+    memset(&e, 0, sizeof(e));
+    e.a = a;
+    e.n = n;
+    e.kind = 1;
+    e.rowsf = kd_pick_submul_rows(vm, n);
+    e.ger2 = kd_pick_ger2(vm);
+    e.det = 1.0;
+    e.npar = n > 64 ? n - 64 : 0; /* the short trailing columns are serial */
+    mm_elim_run(&e, mm_elim_threads(vm, n));
     free(a);
-    return v_float(det);
+    return v_float(e.det);
 }
 
 static Value bi_matrix_inverse(Vm *vm, Value *args, int argc) {
@@ -3731,44 +4407,25 @@ static Value bi_matrix_inverse(Vm *vm, Value *args, int argc) {
     ArrayVal *m = need_matrix(vm, args, argc, 0, "matrix_inverse");
     size_t n = 0;
     double *a = matrix_copy_square(vm, m, "matrix_inverse", &n);
-    double *inv = (double *)calloc(n * n, sizeof(double));
-    if (!inv) { free(a); vm_fail_or_warn(vm, "matrix_inverse: out of memory"); }
-    kd_submul_fn submul = kd_pick_submul(vm, n);
-    kd_div_fn rowdiv = kd_pick_div(n);
-    for (size_t i = 0; i < n; i++) inv[i * n + i] = 1.0;
-    for (size_t col = 0; col < n; col++) {
-        size_t piv = col;
-        double best = fabs(a[col * n + col]);
-        for (size_t r = col + 1; r < n; r++) {
-            double v = fabs(a[r * n + col]);
-            if (v > best) { best = v; piv = r; }
-        }
-        if (best < 1e-300) {
-            free(a); free(inv);
-            vm_fail_or_warn(vm, "matrix_inverse requires an invertible matrix");
-        }
-        if (piv != col) {
-            for (size_t j = 0; j < n; j++) {
-                double t = a[col * n + j]; a[col * n + j] = a[piv * n + j]; a[piv * n + j] = t;
-                t = inv[col * n + j]; inv[col * n + j] = inv[piv * n + j]; inv[piv * n + j] = t;
-            }
-        }
-        double d = a[col * n + col];
-        rowdiv(a + col * n, d, n);
-        rowdiv(inv + col * n, d, n);
-        for (size_t r = 0; r < n; r++) {
-            if (r == col) continue;
-            double f = a[r * n + col];
-            if (f == 0.0) continue;
-            submul(a + r * n, a + col * n, f, n);
-            submul(inv + r * n, inv + col * n, f, n);
-        }
-    }
-    free(a);
+    /* v23.7: build the inverse directly in the result array (array_new zero
+     * fills it) instead of a separate calloc block + memcpy. */
     ArrayVal *res = array_new(n * n);
     res->rows = n; res->cols = n; res->is_matrix = 1;
-    memcpy(res->data, inv, n * n * sizeof(double));
-    free(inv);
+    double *inv = res->data;
+    MmElim e;
+    memset(&e, 0, sizeof(e));
+    e.a = a;
+    e.inv = inv;
+    e.n = n;
+    e.kind = 2;
+    e.rowsf = kd_pick_submul_rows(vm, n);
+    e.ger2 = kd_pick_ger2(vm);
+    e.rowdiv = kd_pick_div(n);
+    e.npar = n > 16 ? n - 16 : 0;
+    for (size_t i = 0; i < n; i++) inv[i * n + i] = 1.0;
+    mm_elim_run(&e, mm_elim_threads(vm, n));
+    free(a);
+    if (e.failed) vm_fail_or_warn(vm, "matrix_inverse requires an invertible matrix");
     return v_array(res);
 }
 

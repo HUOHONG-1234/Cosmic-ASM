@@ -142,7 +142,7 @@ static double now_ms(void) {
 int main(void) {
     volatile uint64_t sink;
     uint64_t n = 400000000ULL;
-    double best = 0.0;
+    double best = 0.0, best_tsc = 0.0;
     for (int rep = 0; rep < 3; rep++) {
         double a = now_ms();
         uint64_t t0 = rdtsc();
@@ -160,18 +160,29 @@ int main(void) {
         double core_ghz = (double)n / (ms * 1e6);
         double tsc_ghz = (double)(t1 - t0) / (ms * 1e6);
         double ratio = tsc_ghz > 0 ? core_ghz / tsc_ghz : 1.0;
-        if (ratio > best) best = ratio;
+        if (ratio > best) { best = ratio; best_tsc = tsc_ghz; }
     }
     if (best <= 0) best = 1.0;
-    printf("%.6f\n", best);
+    printf("%.6f %.6f\n", best, best_tsc);
     return 0;
 }
 """
 
 
-def _core_per_tsc(tmp: Path) -> float:
-    """Measure the core-clock / TSC ratio with a dependent 1-cycle add chain.
-    Returns 1.0 when no C compiler is available (then core cycles == TSC)."""
+_CALIB_CACHE = None
+
+
+def _calib_c(tmp: Path):
+    """Run _CALIB_C; return (core_per_tsc, tsc_ghz) or None without a C compiler.
+
+    v23.5: the same run also reports the TSC frequency measured against QPC
+    (100 ns ticks) instead of GetTickCount64.  The old cosmic-based method
+    divided rdtsc by monotonic_ms() (15.6 ms ticks on Windows), so a ~200 ms
+    spin read 31 or 47 ms and the implied TSC swung 2.6-4.0 GHz (+-15% error
+    on every ns/op)."""
+    global _CALIB_CACHE
+    if _CALIB_CACHE is not None:
+        return _CALIB_CACHE
     exe_suffix = ".exe" if sys.platform == "win32" else ""
     cfile = tmp / "calib_core.c"
     exe = tmp / f"calib_core{exe_suffix}"
@@ -184,16 +195,32 @@ def _core_per_tsc(tmp: Path) -> float:
         if run.returncode != 0:
             continue
         try:
-            ratio = float(run.stdout.decode().strip().splitlines()[-1])
+            parts = run.stdout.decode().strip().splitlines()[-1].split()
+            ratio = float(parts[0])
+            tsc_ghz = float(parts[1]) if len(parts) > 1 else 0.0
         except (ValueError, IndexError):
             continue
         if 0.2 < ratio < 10.0:
-            return ratio
+            _CALIB_CACHE = (ratio, tsc_ghz)
+            return _CALIB_CACHE
+    _CALIB_CACHE = (1.0, 0.0)
+    return _CALIB_CACHE
+
+
+def _core_per_tsc(tmp: Path) -> float:
+    """Measure the core-clock / TSC ratio with a dependent 1-cycle add chain.
+    Returns 1.0 when no C compiler is available (then core cycles == TSC)."""
+    got = _calib_c(tmp)
+    if got and 0.2 < got[0] < 10.0:
+        return got[0]
     return 1.0
 
 
 def _tsc_info(cosmic, tmp):
     """Return (tsc_mhz, core_per_tsc)."""
+    got = _calib_c(tmp)
+    if got and 100.0 < got[1] * 1000.0 < 10000.0:
+        return got[1] * 1000.0, got[0]
     src = tmp / "calib.cos"
     src.write_text(CALIB_COS, encoding="utf-8")
     r = _run([cosmic, "run", src, "--no-cache", "--jit-threshold", "1", "-O2"])

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -183,6 +184,42 @@ def _run(cmd, cwd=ROOT):
     return subprocess.run([str(c) for c in cmd], capture_output=True, cwd=cwd)
 
 
+def _best_wall_ms(cmd, reps, cwd):
+    """Best-of-N wall time of a whole process (startup + exit), in ms."""
+    best = None
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        r = _run(cmd, cwd)
+        dt = (time.perf_counter() - t0) * 1e3
+        if r.returncode != 0:
+            return None
+        if best is None or dt < best:
+            best = dt
+    return best
+
+
+def startup_report(luajit, cosmic, tmp, reps=9):
+    """Empty-program startup cost and binary size: the part of the comparison
+    that the numeric kernels do not cover."""
+    lua = tmp / "hello.lua"
+    lua.write_text('print("hello")\n', encoding="utf-8")
+    cos = tmp / "hello.cos"
+    cos.write_text('print("hello")\n', encoding="utf-8")
+    exe = tmp / ("hello.exe" if sys.platform == "win32" else "hello")
+    r = _run([cosmic, "build", cos, "--x64", "-O2", "-q", "-o", exe], tmp)
+    if r.returncode != 0:
+        return None
+    return {
+        "reps": reps,
+        "luajit_ms": _best_wall_ms([luajit, lua], reps, tmp),
+        "cosmic_run_ms": _best_wall_ms([cosmic, "run", cos, "--no-cache",
+                                        "--jit-threshold", "1", "-O2"], reps, tmp),
+        "cosmic_aot_ms": _best_wall_ms([exe], reps, tmp),
+        "luajit_bytes": Path(luajit).stat().st_size,
+        "cosmic_aot_bytes": exe.stat().st_size,
+    }
+
+
 def cosmic_sources(extra: str) -> dict[str, str]:
     return {
         "scalar_f64": b22.SCALAR_COS.format(mode="float64", extra=extra, iters=20000000),
@@ -205,6 +242,8 @@ def main(argv=None) -> int:
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--luajit", default=None, help="path to luajit(.exe); default: search PATH")
     ap.add_argument("--aot", action="store_true", help="also build and time AOT executables (--x64)")
+    ap.add_argument("--no-startup", action="store_true",
+                    help="skip the empty-program startup / binary-size section")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -258,9 +297,11 @@ def main(argv=None) -> int:
                     row[label.replace("_ns", "_aot_ns")] = ans
             results[name] = row
 
+        startup = None if args.no_startup else startup_report(luajit, cosmic, tmp)
+
     if args.json:
         print(json.dumps({"tsc_mhz": tsc_mhz, "core_per_tsc": core_per_tsc,
-                          "kernels": results}, indent=2))
+                          "kernels": results, "startup": startup}, indent=2))
         return 0
 
     print(f"tsc={tsc_mhz:.1f} MHz  core/tsc={core_per_tsc:.3f}  core={core_ghz:.2f} GHz")
@@ -279,6 +320,13 @@ def main(argv=None) -> int:
     for name, row in results.items():
         print(f"{name:<11} {row['luajit_ns'] * core_ghz:>9.2f}" +
               "".join(f"{row[k] * core_ghz:>10.2f}" for k, _ in keys))
+    if startup:
+        print(f"empty-program startup, best of {startup['reps']} (ms): "
+              f"luajit={startup['luajit_ms']:.1f}  "
+              f"cosmic run={startup['cosmic_run_ms']:.1f}  "
+              f"cosmic AOT={startup['cosmic_aot_ms']:.1f}")
+        print(f"binary size (bytes): luajit={startup['luajit_bytes']}  "
+              f"cosmic AOT hello={startup['cosmic_aot_bytes']}")
     return 0
 
 

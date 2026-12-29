@@ -247,11 +247,78 @@ def _run(cmd, cwd=ROOT):
 
 _TSC_MHZ = None
 
+# v23.5: TSC frequency measured against QPC (100 ns resolution) in C.
+# The old method divided rdtsc by monotonic_ms() (GetTickCount64 on Windows),
+# which ticks every 15.6 ms: a ~200 ms spin gave 31/47 ms readings and the
+# implied TSC swung between 2.6 and 4.0 GHz, so every ns/op number carried up
+# to +-15% scaling noise (enough to flip scalar/call against LuaJIT).
+_TSC_C = r"""
+#include <stdio.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+#ifdef _WIN32
+static double now_s(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+#else
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+#endif
+int main(void) {
+    double best = 0.0;
+    for (int r = 0; r < 3; r++) {
+        double a = now_s();
+        uint64_t t0 = __rdtsc();
+        while (now_s() - a < 0.2) { }
+        uint64_t t1 = __rdtsc();
+        double dt = now_s() - a;
+        if (dt > 0) {
+            double mhz = (double)(t1 - t0) / dt / 1e6;
+            if (mhz > best) best = mhz;
+        }
+    }
+    printf("%.3f\n", best);
+    return 0;
+}
+"""
+
 
 def calibrate_tsc(cosmic, tmp):
     global _TSC_MHZ
     if _TSC_MHZ:
         return _TSC_MHZ
+    for cc in ("gcc", "clang", shutil.which("gcc"),
+               r"C:\Users\Admin\AppData\Local\GnuCOBOL\mingw64\bin\gcc.exe"):
+        if not cc:
+            continue
+        exe_suffix = ".exe" if sys.platform == "win32" else ""
+        cfile = tmp / "tsc_calib.c"
+        exe = tmp / f"tsc_calib{exe_suffix}"
+        cfile.write_text(_TSC_C, encoding="utf-8")
+        r = _run([cc, "-O2", cfile, "-o", exe])
+        if r.returncode != 0:
+            continue
+        run = _run([exe])
+        if run.returncode != 0:
+            continue
+        try:
+            mhz = float(run.stdout.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            continue
+        if 100.0 < mhz < 10000.0:
+            _TSC_MHZ = mhz
+            return _TSC_MHZ
     src = tmp / "calib.cos"
     src.write_text(
         "#%math = float64\n"

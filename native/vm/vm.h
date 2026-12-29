@@ -287,6 +287,7 @@ typedef struct Vm {
     int builtin_depth;
     char *self_path;
     void *jit; /* JitState*（v12 混合 JIT），见 jit.h */
+    void *funcjit; /* v23.8 数值函数原生编译状态，见 funcjit.h */
     /* atomic locks (simple depth counter per block) */
     int lock_depth;
     /* native DLL state (calldll / cdll) */

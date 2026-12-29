@@ -149,3 +149,51 @@ def test_v235_builtins_simd_strict_and_reassoc_fma(tmp_path):
         assert len(got) == len(ref), (mode, got)
         for name, g, w in zip(names, got, ref):
             assert abs(g - w) <= 1e-9 * max(1.0, abs(w)), (mode, name, g, w)
+
+
+NT_SRC = """#%math = float64
+@FLAGS@function main()
+{
+    let n = 513
+    let len = n * n
+    let a = matrix_identity(n)
+    let i = 0
+    while (i < len)
+    {
+        set a[i] = ((i * 7 + 3) % 23) * 0.125 - 1.0
+        set i = i + 1
+    }
+    let half = 131584
+    let b = matrix_scale(a, 2.0)
+    let s = matrix_add(a, b)
+    let d = matrix_sub(b, a)
+    print(s[0])
+    print(s[len - 1])
+    print(s[half])
+    print(d[0])
+    print(d[len - 1])
+    print(b[half])
+}
+main()
+"""
+
+
+def test_v237_builtins_nt_store_path(tmp_path):
+    """v23.7: >= 2 MB results take the non-temporal store path of
+    matrix_add/sub/scale.  The destination is only 16-byte aligned (GC data),
+    so the head/tail up to the 64-byte line boundary use normal stores; the
+    values must still be bit-identical to the scalar order."""
+    src = NT_SRC.replace("@FLAGS@", "")
+    path = tmp_path / "simd_nt.cos"
+    path.write_text(src, encoding="utf-8")
+    r = subprocess.run([str(COSMIC), "run", str(path), "--no-cache", "--no-jit", "-O2"],
+                       capture_output=True, cwd=ROOT)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    got = [float(x) for x in r.stdout.decode().split()]
+    n = 513
+    length = n * n
+    assert length >= 262144
+    a = [((i * 7 + 3) % 23) * 0.125 - 1.0 for i in range(length)]
+    expect = [3.0 * a[0], 3.0 * a[length - 1], 3.0 * a[length // 2],
+              a[0], a[length - 1], 2.0 * a[length // 2]]
+    assert got == expect, (got, expect)

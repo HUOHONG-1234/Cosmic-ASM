@@ -69,8 +69,8 @@ static int parse_cpu_flag(const char *value, int *tier_out) {
     return 0;
 }
 
-#define COSMIC_VERSION "6.8.6"
-#define COSMIC_CODENAME "Youmu"
+#define COSMIC_VERSION "6.8.9"
+#define COSMIC_CODENAME "Flandre"
 
 /* ---------- terminal colours (TTY only, disabled by --no-color or NO_COLOR) ---------- */
 static int stream_is_tty(FILE *f) {

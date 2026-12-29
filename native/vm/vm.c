@@ -2,6 +2,7 @@
 #include "typeinfo.h"
 #include "feedback.h"
 #include "jit.h"
+#include "funcjit.h"
 #include "boot.h"
 #include "cpu.h"
 #include "crypto.h"
@@ -1176,9 +1177,9 @@ static void frame_locals_alloc(Vm *vm, Frame *f, int nlocals) {
     for (int i = 0; i < need; i++) f->locals[i] = v_none();
 }
 
-static Value vm_call_func(Vm *vm, int func_index, Value *args, int argc) {
-    if (vm->stop_requested) { vm->stopped = 1; return v_none(); }
-    if (vm->call_depth >= 1024) vm_fail(vm, "function recursion depth exceeded");
+/* v23.7: frame push/pop split out of vm_call_func so exec_loop can run a user
+ * function call without recursing back into exec_loop (interpreter fast path). */
+static void vm_frame_push(Vm *vm, int func_index, const Value *args, int argc) {
     FuncInfo *fn = &vm->funcs[func_index];
     int grew_frames = 0;
     if (vm->nframes == vm->frames_cap) {
@@ -1196,6 +1197,21 @@ static Value vm_call_func(Vm *vm, int func_index, Value *args, int argc) {
     if (grew_frames) frame_refresh_parents(vm);
     else frame_set_parent(vm, frame_idx);
     for (int i = 0; i < argc && i < (int)fn->argc; i++) f->locals[i] = args[i];
+}
+
+static size_t vm_frame_pop(Vm *vm) {
+    int frame_idx = vm->nframes - 1;
+    size_t ret_pc = vm->frames[frame_idx].ret_pc;
+    vm->locals_pool_used = vm->frames[frame_idx].locals_base;
+    vm->nframes--;
+    return ret_pc;
+}
+
+static Value vm_call_func(Vm *vm, int func_index, Value *args, int argc) {
+    if (vm->stop_requested) { vm->stopped = 1; return v_none(); }
+    if (vm->call_depth >= 1024) vm_fail(vm, "function recursion depth exceeded");
+    FuncInfo *fn = &vm->funcs[func_index];
+    vm_frame_push(vm, func_index, args, argc);
     size_t save_pc = vm->pc;
     vm->pc = fn->entry;
     vm->call_depth++;
@@ -1204,8 +1220,7 @@ static Value vm_call_func(Vm *vm, int func_index, Value *args, int argc) {
     exec_loop(vm, 1, &ret, 0);
     gc_set_current_heap(gc_prev);
     vm->call_depth--;
-    vm->locals_pool_used = vm->frames[frame_idx].locals_base;
-    vm->nframes--;
+    vm_frame_pop(vm);
     vm->pc = save_pc;
     return ret;
 }
@@ -1305,6 +1320,7 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
         }
     }
     size_t pc = vm->pc;
+    int base_frames = vm->nframes; /* v23.7: frames at/above this are this loop's own */
     for (;;) {
         if (vm->exiting) { vm->pc = pc; return 0; }
         if (vm->stop_requested) { vm->stopped = 1; vm->pc = pc; return 0; }
@@ -1499,21 +1515,48 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
                         if (args != stack_args) free(args);
                         vm_fail(vm, "function '%s' expects %u argument(s), got %u", name, vm->funcs[ufi].argc, argc);
                     }
-                    vm->pc = pc;
+                    /* v23.7: push the frame in place and stay in this dispatch
+                     * loop (no nested exec_loop); OP_RET pops the frame and
+                     * pushes the return value.  vm_call_func stays for host
+                     * callers (run_block / vm_call_function / builtin callbacks). */
+                    if (vm->stop_requested) {
+                        if (args != stack_args) free(args);
+                        vm->stopped = 1;
+                        vm_push(vm, v_none());
+                        break;
+                    }
+                    if (vm->call_depth >= 1024) {
+                        if (args != stack_args) free(args);
+                        vm_fail(vm, "function recursion depth exceeded");
+                    }
+                    if (!vm->stop_requested && (int)argc == need &&
+                        funcjit_call_value(vm, (uint32_t)ufi, args, (int)argc, &result)) {
+                        if (args != stack_args) free(args);
+                        vm_push(vm, result);
+                        break;
+                    }
+                    Value *call_args = args;
+                    Value *padded = NULL;
+                    int call_argc = (int)argc;
                     if ((int)argc < need) {
                         if (need <= 16) {
                             for (int i = (int)argc; i < need; i++) stack_args[i] = v_none();
-                            result = vm_call_func(vm, ufi, stack_args, need);
+                            call_args = stack_args;
                         } else {
-                            Value *padded = (Value *)xcalloc((size_t)need, sizeof(Value));
+                            padded = (Value *)xcalloc((size_t)need, sizeof(Value));
                             for (int i = 0; i < (int)argc; i++) padded[i] = args[i];
                             for (int i = (int)argc; i < need; i++) padded[i] = v_none();
-                            result = vm_call_func(vm, ufi, padded, need);
-                            free(padded);
+                            call_args = padded;
                         }
-                    } else {
-                        result = vm_call_func(vm, ufi, args, (int)argc);
+                        call_argc = need;
                     }
+                    vm->pc = pc;
+                    vm_frame_push(vm, ufi, call_args, call_argc);
+                    if (padded) free(padded);
+                    if (args != stack_args) free(args);
+                    vm->call_depth++;
+                    pc = vm->funcs[ufi].entry;
+                    break;
                 } else if (rk == 2) {
                     result = vm_builtin_call(vm, bf, args, (int)argc);
                 } else if (vm->host.call &&
@@ -1597,11 +1640,23 @@ static int exec_loop(Vm *vm, int until_ret, Value *ret_out, int one_step) {
             case OP_RET: {
                 Value r = *vm_pop(vm);
                 vm->pc = pc;
+                if (vm->nframes > base_frames) { /* return from an inline call */
+                    pc = vm_frame_pop(vm);
+                    vm->call_depth--;
+                    vm_push(vm, r);
+                    break;
+                }
                 if (until_ret) { *ret_out = r; return 0; }
                 break;
             }
             case OP_RET_NONE: {
                 vm->pc = pc;
+                if (vm->nframes > base_frames) {
+                    pc = vm_frame_pop(vm);
+                    vm->call_depth--;
+                    vm_push(vm, v_none());
+                    break;
+                }
                 if (until_ret) { *ret_out = v_none(); return 0; }
                 break;
             }
@@ -2450,6 +2505,14 @@ int vm_do_call_direct(Vm *vm, uint32_t fi, uint32_t argc) {
     FuncInfo *fn = &vm->funcs[fi];
     if ((int)argc > (int)fn->argc || (vm->strict && (int)fn->argc != (int)argc)) return -1;
     if (vm->call_depth >= 1024) return -1;
+    if (!vm->stop_requested && (int)argc == (int)fn->argc && argc <= 3) {
+        Value r;
+        if (funcjit_call_value(vm, fi, &vm->stack[vm->sp - (int)argc], (int)argc, &r)) {
+            vm->sp -= (int)argc;
+            vm_push(vm, r);
+            return 1;
+        }
+    }
     if (vm->strict) {
         for (uint32_t i = 0; i < argc && i < (uint32_t)vm->sp; i++) {
             if (vm->stack[vm->sp - 1 - (int)i].tag == V_NONE) return -1;
@@ -2688,6 +2751,7 @@ const struct TypeGlobalInfo *vm_typeinfo_global(Vm *vm, uint32_t name_const) {
 static void intern_free(Vm *vm);
 static void free_vm_partial(Vm *vm) {
     if (!vm) return;
+    funcjit_free(vm);
     if (vm->typeinfo) {
         typeinfo_free((TypeInfo *)vm->typeinfo);
         free(vm->typeinfo);
